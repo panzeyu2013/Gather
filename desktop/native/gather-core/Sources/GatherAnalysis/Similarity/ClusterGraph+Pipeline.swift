@@ -12,8 +12,8 @@ import GatherProtocol
 /// - 趟数：旧路径对同一批输入做两次 O(n²) 邻接构建（clusterByHash + buildState），
 ///   本实现只做一次——result 与 state 同源。
 ///
-/// 超过 defaultMaxBitsetEntries 时自动切 streaming 图：度数预扫一遍 + BFS 按需扫描
-/// 邻接，额外空间 O(n)。
+/// 超过 defaultMaxBitsetEntries 时自动切 streaming 图：一趟并查集同时得到度数 +
+/// 连通分量，分组阶段只在分量内枚举邻接（额外空间 O(n)）。
 ///
 /// global = 阈值图分量 + 度门控分组；sequential = 相邻条目连续段（无图、无 state）。
 public enum ClusterGraphPipeline {
@@ -41,11 +41,15 @@ public enum ClusterGraphPipeline {
             _ = DegreeGatedBFS.groups(
                 of: graph, minGroupSize: minGroupSize, into: &workspace)
         } else {
-            let degrees = table.degreesByTier(
-                thresholds: [threshold], onProgress: onProgress)[0]
+            // streaming：一趟同时得到度数 + 连通分量（并查集），随后把分组阶段的邻接
+            // 枚举限定在节点所属分量内。任一条边两端必同分量 ⇒ 枚举集合与升序都不变，
+            // 但代价从每组 O(n^2) 降到 Σ(分量大小^2)。原实现为度数、分量、分组各扫一趟。
+            let (degrees, components) = table.degreesAndComponents(
+                threshold: threshold, onProgress: onProgress)
+            workspace.beginComponents(nodeCount: entries.count)
+            workspace.setComponents(components)
             let graph = StreamingNeighborhoodGraph(
-                table: table, threshold: threshold, degrees: degrees)
-            _ = DegreeGatedBFS.components(of: graph, into: &workspace)
+                table: table, threshold: threshold, degrees: degrees, components: components)
             _ = DegreeGatedBFS.groups(
                 of: graph, minGroupSize: minGroupSize, into: &workspace)
         }
@@ -57,8 +61,9 @@ public enum ClusterGraphPipeline {
         )
     }
 
-    /// 多档位全量：一次共享并集位图（或一遍度数预扫）+ 每档一次 BFS。
-    /// 返回值与调用方 thresholds 同序（允许未排序 / 重复）。
+    /// 多档位全量：位集档一次共享并集位图 + 每档一次 BFS；streaming 档每档各跑一次
+    /// 单档快路径（一趟并查集出度数 + 分量，分组只在分量内枚举——分量随档位变化，
+    /// 不能跨档共享）。返回值与调用方同序（允许未排序 / 重复）。
     /// - Parameter maxBitsetEntries: 位集上限注入（默认 32,768；0/负数强制 streaming）。
     public static func runTiers(
         entries: [HashEntry],
@@ -85,11 +90,16 @@ public enum ClusterGraphPipeline {
                 byThreshold[tier] = result(from: groups, ids: ids)
             }
         } else {
-            let degreesByTier = table.degreesByTier(
-                thresholds: unique, onProgress: onProgress)
+            // streaming：每档各跑一次单档快路径（一趟并查集出度数 + 分量），分组只在
+            // 该档自己的分量内枚举邻接。分量随档位变化、不能跨档共享，故按档各扫一趟；
+            // 原实现是「度数一趟 + 每档一趟全表 BFS」，后者是每档 O(n^2) 的主因。
+            // 进度只在首档上报（每档都扫全表，重复上报会让进度条跳 5 次）。
             for (index, tier) in unique.enumerated() {
+                let (degrees, components) = table.degreesAndComponents(
+                    threshold: tier, onProgress: index == 0 ? onProgress : nil)
                 let graph = StreamingNeighborhoodGraph(
-                    table: table, threshold: tier, degrees: degreesByTier[index])
+                    table: table, threshold: tier,
+                    degrees: degrees, components: components)
                 let groups = DegreeGatedBFS.groups(of: graph, minGroupSize: minGroupSize)
                 byThreshold[tier] = result(from: groups, ids: ids)
             }

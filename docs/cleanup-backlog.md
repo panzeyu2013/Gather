@@ -534,6 +534,24 @@ grep -rn 'class LockedBox\|class AsyncGate' --include=*.swift desktop/native/*/T
   **基线最终态**：module-size → core Sources 102,837、GatherAnalysis 5,816、GatherApplication 37,965、GatherCoreBenchmarks 1,016；
   public-surface-app → GatherUI 1,512 声明（含 public extension 隐式 33，口径修正）；protocol-surface → persistence 2,030；test-catalog → 3,219 @Test / 421 @Suite / 14,870 断言 / 17 skip。
   验证上限：Linux 侧 `swiftc -parse` + 23 道门禁 + Protocol/Persistence/Delivery 类型检查 + 各路桩探针（语义 12/12、bench 6/6、dHash 400 万对 0 mismatch）；**未编译、未跑 swift test**，36 个新用例待 macOS 首跑。
+- **2026-11-24 streaming 聚类快路径（performance，allow-growth 记账）**：`ClusterGraphPipeline`
+  的 streaming 分支（n > 32,768）原本三趟 O(n²)——度数预扫 + 分量 BFS + 分组 BFS，50k dHash
+  实测 1497 / 1781 / 1954 ms（合计 5.24 s）。改为「一趟并查集同时出度数 + 连通分量」+
+  「分组阶段的邻接只在节点所属分量内枚举」（任一条边两端必同分量 ⇒ 枚举集合与升序都不变）。
+  实测 50k 五次采样 0.65–0.77 s（中位 0.73 s）→ **5.24 s → 0.73 s（7.2x）**；20k 位集路径不变（115→109 ms）；
+  `gather-core-benchmarks` check=PASS、groups=50/ungrouped=0 与改前逐位一致。
+  同批治理多档位：`runTiers` 的 streaming 分支原为「度数一趟 + 每档一趟全表 BFS」，改成分量
+  随档位各自计算（分量与阈值有关、不能跨档共享），50k 五档实测 **11.82 s → 6.21 s（1.90x）**
+  （`--multi-bench` 新增 50,000 档覆盖 streaming；`identical=true` 自校验与逐档单跑逐位一致）。
+  另修多档位位集倒挂（原 20k 五档 shared 比逐档单跑慢 1.3 倍，speedup=0.72）：并集建图内层每对
+  都过 5 档比较且 `degreesByTier[tier][a] += 1` 是二维数组写（两层 COW + 边界检查），在 200M 次
+  迭代里放大成 464 ms。改为「先与最高档比一次早退」+ 度数扁平表累积 → build 464 ms → **121 ms**，
+  整体 603 ms → **289 ms**，speedup **0.72x → 1.82x**（`identical=true` 与逐档单跑逐位一致）。
+  新增约 175 行 Sources（并查集 + 等价性论证注释）→ module-size 显式 `--allow-growth` 重钉：
+  GatherAnalysis 5,816→5,988、core Sources 102,837→103,011、GatherCoreBenchmarks 1,016→1,018；
+  同批新增 `StreamingClusteringEquivalenceTests`（6 用例：度数+分量 / 分量限定图 / pipeline
+  result+state / 多档位 / 多档并集度数 / 退化阈值），core 测试 1,966→1,972 全绿。
+  新 API 保持 internal，public 面零增长。
 ---
 
 *本文件由 Cut 0 盘点产出；任何删除动作前先在本表把对应项改为 in-progress 并写明目标 Cut 与 owner。*

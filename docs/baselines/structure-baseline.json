@@ -122,15 +122,15 @@
       "note": "每 target 文件数/LOC/最大文件 LOC + 包级 Sources/Tests LOC。Sources LOC 合计与最大文件 LOC 只降不升（上涨需 --allow-growth 并记账）；Tests 规模只告警；文件数上涨只告警不失败（拆文件是合法重构）；Tests/Sources 行比只记录、不参与 ratchet。",
       "scan": {
         "target_dirs": 18,
-        "swift_files": 1110
+        "swift_files": 1111
       },
       "packages": {
         "desktop/native/gather-core": {
-          "sources_loc": 102837,
-          "tests_loc": 63069,
+          "sources_loc": 103011,
+          "tests_loc": 63243,
           "sources_files": 427,
-          "tests_files": 209,
-          "tests_to_sources_ratio": 0.6133
+          "tests_files": 210,
+          "tests_to_sources_ratio": 0.6139
         },
         "desktop/native/gather-app": {
           "sources_loc": 74809,
@@ -149,7 +149,7 @@
         },
         "GatherAnalysis": {
           "files": 20,
-          "loc": 5816,
+          "loc": 5988,
           "max_file_loc": 781,
           "max_file": "desktop/native/gather-core/Sources/GatherAnalysis/Face/EmbeddingModel.swift"
         },
@@ -173,13 +173,13 @@
         },
         "GatherCoreBenchmarks": {
           "files": 1,
-          "loc": 1016,
-          "max_file_loc": 1016,
+          "loc": 1018,
+          "max_file_loc": 1018,
           "max_file": "desktop/native/gather-core/Sources/GatherCoreBenchmarks/main.swift"
         },
         "GatherCoreTests": {
-          "files": 202,
-          "loc": 62201,
+          "files": 203,
+          "loc": 62375,
           "max_file_loc": 2113,
           "max_file": "desktop/native/gather-core/Tests/GatherCoreTests/Services/CullingServiceTests.swift"
         },

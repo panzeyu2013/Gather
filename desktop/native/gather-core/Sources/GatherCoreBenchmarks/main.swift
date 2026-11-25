@@ -974,7 +974,9 @@ if CommandLine.arguments.contains("--face-10k") {
 // 多档位单趟基准（§4.2 P1 性能证据）：只跑该阶段并以非零码报告结果不一致。
 if CommandLine.arguments.contains("--multi-bench") {
     do {
-        for size in [2_000, 20_000] {
+        // 50,000 覆盖 streaming 档（> defaultMaxBitsetEntries）：多档 streaming 的
+        // 度数/分量是否合并成一趟，只有这一档能量出来。
+        for size in [2_000, 20_000, 50_000] {
             try benchDHashClusterMulti(size: size, seed: 0xD4A5)
         }
     } catch {

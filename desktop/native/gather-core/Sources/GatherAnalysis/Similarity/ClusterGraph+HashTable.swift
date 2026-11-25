@@ -122,6 +122,106 @@ public struct HashGraphTable: Sendable {
         return result
     }
 
+    /// streaming 快路径：**一趟** O(n²) 同时算出节点度与连通分量（并查集）。
+    ///
+    /// 与「degreesByTier(thresholds: [t]) 一趟 + DegreeGatedBFS.components 一趟」的
+    /// 结果逐位相同，但只扫一遍距离：streaming（n > defaultMaxBitsetEntries）原本为
+    /// 度数、分量各扫一趟，本函数把两趟合成一趟。
+    ///
+    /// 规范化与 componentsImpl 一致：分量内成员升序、分量按首成员升序。
+    /// - Parameter threshold: 负值 = 空图（各节点自成一分量、度 0）；
+    ///   >= maxDistance = 完全图（单分量、度 = count - 1）。两者都不做距离扫描。
+    func degreesAndComponents(
+        threshold: Int,
+        onProgress: ((Int, Int) -> Void)? = nil
+    ) -> (degrees: [Int], components: [[Int]]) {
+        guard count > 0 else { return ([], []) }
+        if threshold < 0 {
+            return ([Int](repeating: 0, count: count), (0..<count).map { [$0] })
+        }
+        if threshold >= maxDistance {
+            return ([Int](repeating: count - 1, count: count), [Array(0..<count)])
+        }
+
+        var degrees = [Int](repeating: 0, count: count)
+        var parent = Array(0..<count)
+        var sizes = [Int](repeating: 1, count: count)
+        let step = max(512, Int(Double(count) * 0.02))
+        // width 分派在循环外（与 HashNeighborhoodGraph 同口径）：dHash 常态 64 位
+        // 走 xor + popcount，内层不再每次重判宽度。
+        let words = self.words
+        if width == 8 {
+            for a in 0..<count {
+                if (a + 1) % step == 0 || a + 1 == count {
+                    onProgress?(a + 1, count)
+                }
+                let wordA = words[a]
+                for b in (a + 1)..<count where (wordA ^ words[b]).nonzeroBitCount <= threshold {
+                    degrees[a] += 1
+                    degrees[b] += 1
+                    Self.union(a, b, &parent, &sizes)
+                }
+            }
+        } else {
+            for a in 0..<count {
+                if (a + 1) % step == 0 || a + 1 == count {
+                    onProgress?(a + 1, count)
+                }
+                for b in (a + 1)..<count where distance(a, b) <= threshold {
+                    degrees[a] += 1
+                    degrees[b] += 1
+                    Self.union(a, b, &parent, &sizes)
+                }
+            }
+        }
+
+        return (degrees, Self.componentsFromUnionFind(&parent, count: count))
+    }
+
+
+    /// 并查集 -> 规范序分量（成员升序、分量按首成员升序，与 componentsImpl 一致）。
+    private static func componentsFromUnionFind(
+        _ parent: inout [Int], count: Int
+    ) -> [[Int]] {
+        // 按首个成员出现的顺序归并（i 升序 => 成员升序、分量按首成员升序）。
+        var segmentByRoot: [Int: Int] = [:]
+        segmentByRoot.reserveCapacity(64)
+        var components: [[Int]] = []
+        components.reserveCapacity(64)
+        for node in 0..<count {
+            let root = findRoot(node, &parent)
+            if let segment = segmentByRoot[root] {
+                components[segment].append(node)
+            } else {
+                segmentByRoot[root] = components.count
+                components.append([node])
+            }
+        }
+        return components
+    }
+
+    /// 并查集查找：路径减半（迭代实现，无递归；深树不会爆栈）。
+    @inline(__always)
+    private static func findRoot(_ node: Int, _ parent: inout [Int]) -> Int {
+        var current = node
+        while parent[current] != current {
+            parent[current] = parent[parent[current]]
+            current = parent[current]
+        }
+        return current
+    }
+
+    /// 并查集合并：按大小把小树挂到大树上（find 保持近似 O(α)）。
+    @inline(__always)
+    private static func union(_ a: Int, _ b: Int, _ parent: inout [Int], _ sizes: inout [Int]) {
+        var rootA = findRoot(a, &parent)
+        var rootB = findRoot(b, &parent)
+        guard rootA != rootB else { return }
+        if sizes[rootA] < sizes[rootB] { swap(&rootA, &rootB) }
+        parent[rootB] = rootA
+        sizes[rootA] += sizes[rootB]
+    }
+
     private static func hexValue(_ value: UInt8) throws -> UInt8 {
         switch value {
         case 48...57: return value - 48            // '0'-'9'
