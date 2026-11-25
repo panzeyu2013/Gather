@@ -10,7 +10,6 @@
 "模型目录不可用" = "Model directory unavailable";
 "模型路径不可用" = "Model path unavailable";
 "设置已恢复默认值" = "Settings restored to defaults";
-"模型下载地址无效" = "Invalid model download URL";
 "检测敏感度" = "Detection Sensitivity";
 "低于此置信度的人脸将被忽略" = "Faces below this confidence are ignored";
 "同一人相似度下限" = "Same-person similarity threshold";
@@ -39,7 +38,6 @@
 "自动（RAW 附属文件，成品格式内嵌）" = "Automatic (RAW sidecar, embedded in rendered formats)";
 "写入方式" = "Write Method";
 "auto=自动（RAW 附属文件，成品格式内嵌）, sidecar=XMP Sidecar, embedded=Embedded" = "auto=Automatic (RAW sidecar, embedded in rendered formats), sidecar=XMP Sidecar, embedded=Embedded";
-"模型下载返回了非 2xx 状态码" = "Model download returned a non-2xx status code";
 "重新检测" = "Check Again";
 "恢复默认" = "Restore Defaults";
 "取消" = "Cancel";
@@ -59,8 +57,6 @@
 "未找到" = "Not Found";
 "保存" = "Save";
 "打开模型文件夹" = "Open Model Folder";
-"下载人脸模型" = "Download Face Model";
-"正在解压…" = "Extracting…";
 "人脸模型已安装" = "Face Model Installed";
 "Capture One 健康" = "Capture One Health";
 "四层连接预检" = "Four-Layer Connection Check";
@@ -775,7 +771,6 @@
 "未处理 %lld" = "Unprocessed %lld";
 "标记 %lld" = "Marked %lld";
 "检测失败 %lld 张，编码失败 %lld 个人脸" = "%lld photos failed detection, %lld faces failed encoding";
-"模型下载失败：%@" = "Model download failed: %@";
 "正在索引 %lld / %lld" = "Indexing %lld / %lld";
 "正在索引 %lld / %lld（%lld%%）" = "Indexing %lld / %lld (%lld%%)";
 "正在索引 %lld…" = "Indexing %lld…";
@@ -794,7 +789,6 @@
 "第 %lld/%lld 张%@" = "Photo %lld of %lld%@";
 "第 %lld–%lld 张" = "Photos %lld–%lld";
 "至少 %lld 星" = "At least %lld stars";
-"解压工具执行失败：%@" = "Failed to run the extraction tool: %@";
 "评分 %lld" = "Rated %lld";
 "请选择当前相似度组中 1 至 %lld 张照片" = "Select 1 to %lld photos from the current similar group";
 "质量 %lld" = "Quality %lld";
@@ -825,7 +819,6 @@
 "在灯箱中比较" = "Compare in Lightbox";
 "导出目录" = "Export Directory";
 "导出进度" = "Export Progress";
-"已下载 %d%%（%@）" = "Downloaded %d%% (%@)";
 "已请求取消质量分析" = "Quality analysis cancellation requested";
 "取消质量分析" = "Cancel Quality Analysis";
 "已请求取消重复扫描" = "Duplicate scan cancellation requested";
@@ -1180,7 +1173,6 @@
 "丢弃「%@」" = "Discard “%@”";
 "确认处理这个重复组？" = "Resolve this duplicate group?";
 "确认更改这张照片的保留状态？" = "Change this photo's keep status?";
-"将从网络下载模型包并解压到 %@；同名模型文件会被覆盖，旧文件不可恢复。取消不会下载任何内容。" = "Download the model package and extract it to %@; files with the same names are overwritten and the old files cannot be recovered. Cancelling downloads nothing.";
 "恢复默认设置" = "Restore default settings";
 "选择要重置的范围。未勾选的内容会保留。" = "Choose what to reset. Anything unchecked is kept.";
 "偏好设置（%lld 项）" = "Preferences (%lld)";
@@ -1191,9 +1183,6 @@
 "同时重置界面语言" = "Also reset the interface language";
 "已恢复默认设置并清除所选用户内容" = "Defaults restored and selected user content removed";
 "查看影响范围后选择要重置的内容（会先确认）" = "Review the impact and choose what to reset (confirmation required)";
-"确认下载并安装人脸模型？" = "Download and install the face model?";
-"下载并覆盖" = "Download and Overwrite";
-"下载并安装人脸模型" = "Download and install the face model";
 "已取消删除「%@」，未执行任何更改" = "Cancelled deleting “%@”; nothing was changed";
 "确定要删除「%@」吗？将从人脸库移除该人物及其 %lld 张关联照片、%lld 个工作区的人脸绑定数据。此操作不可撤销。" = "Delete “%@”? This removes the person from the face library along with %lld linked photos and face-binding data in %lld workspaces. This cannot be undone.";
 "未确认，已取消删除人物" = "Not confirmed; deleting the person was cancelled";
@@ -1511,8 +1500,6 @@
 "将写入 %lld 张照片 + %lld 个 XMP 附属文件，共 %lld 个文件。" = "Will write %lld photos + %lld XMP sidecars, %lld files in total.";
 "其中 %lld 项存在问题，导出时会失败。" = "%lld items have issues and will fail to export.";
 "未在当前工作区找到这张照片（可能已被移除或不在本工作区）。" = "This photo was not found in the current workspace (it may have been removed or belong to another workspace).";
-"模型包缺少必需文件：%@" = "The model package is missing required files: %@";
-"模型包中的文件为空：%@" = "The model package contains an empty file: %@";
 "XMP Sidecar" = "XMP Sidecar";
 "Embedded" = "Embedded";
 "显示侧栏" = "Show Sidebar";

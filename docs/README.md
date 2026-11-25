@@ -57,7 +57,7 @@ WorkflowRegistry 的 8 条 workflow）；交付在 GatherDelivery，持久层是
   `check-public-surface-app.sh`（app public 面 + API protocol requirement 行 ratchet）；Wave 5 新增 G6
   `check-port-row-surface.sh`（端口准入台账 + 行类型表面 ratchet；无**有效** fake 端口数、行类型数、Application 行引用数只降不升），基线统一在 docs/baselines/（见 [DEVELOPMENT.md](DEVELOPMENT.md)「门禁基线布局」）；清单见
   [DEVELOPMENT.md](DEVELOPMENT.md)）；
-  en 2,682 键 / zh-Hans 9 占位键。
+  en 2,669 键 / zh-Hans 9 占位键。
 
 ## 文档
 

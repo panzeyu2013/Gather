@@ -226,7 +226,7 @@ struct SettingsServiceTests {
         // 默认值取其此前的调用点硬编码值（行为不变，只是从此可写）。
         // Wave3 / task-21：导出后命令钩子两个键（模板 + 超时）→ 75。
         // Wave5 batch3 / task-19：导入预设 + 最近使用两个键 → 77。
-        #expect(defaults.count == 77)
+        #expect(defaults.count == 76)
         #expect(defaults["output.deliveryRoot"] == "")
         #expect(defaults["grid_default_sort"] == "import")
         #expect(defaults["grid_density"] == "m")

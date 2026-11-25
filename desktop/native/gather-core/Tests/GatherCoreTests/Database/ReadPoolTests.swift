@@ -206,6 +206,8 @@ struct ReadPoolTests {
         defer { cleanup(path) }
         let conn = try DBConnection(path: path, readPoolSize: 1)
         defer { conn.close() }
+        // 先落一次写：WAL 的 -wal/-shm 只在首次写后存在，只读池连接要能打开它。
+        try conn.exec("CREATE TABLE t (id INTEGER PRIMARY KEY);")
         // 事务外 prepare → 池连接（只有池化语句带跨作用域守卫）。
         let pooled = try conn.prepare("WITH c AS (SELECT 1 AS n) SELECT n FROM c")
         #expect(try pooled.get()?[0].intValue == 1)
