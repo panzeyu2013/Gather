@@ -18,8 +18,9 @@
 //      `gather-models-*`（原模型下载包/解压目录前缀，P1-6 删除下载器后已无
 //      创建点）仍显式跳过：旧机器上可能留有历史残留。
 //
-// 已知边界：atexit 不覆盖 SIGKILL；-9 中断仍可能漏。跨进程并发测试不在设计内
-// （scripts/test.sh 与 CI 都是单进程串行/并行一次）。
+// 已知边界：atexit 不覆盖 SIGKILL；-9 中断仍可能漏。跨进程并发（scripts/test.sh all
+// 默认 core ∥ app）时由 test.sh 置 GATHER_TEST_TEMP_MULTIPROCESS=1，sweep 只删本进程
+// 登记项；未登记残留交给 test.sh 的 EXIT trap。串行/CI 行为不变（全量扫描）。
 
 import Darwin
 import Foundation
@@ -78,7 +79,14 @@ public enum TempHygiene {
         for path in trackedPaths {
             try? fileManager.removeItem(atPath: path)
         }
-        let tempDir = fileManager.temporaryDirectory
+        // 跨进程并行（scripts/test.sh all 默认 core∥app）：macOS 的 Foundation 不认
+        // TMPDIR，两包共享 /var/folders/T，各自 atexit 的"未登记 gather-*"扫描会误删
+        // 另一包正在用的目录。此时只清本进程显式登记项，未登记残留由 test.sh 的
+        // EXIT trap 统一清理；串行/CI 行为不变。
+        if ProcessInfo.processInfo.environment["GATHER_TEST_TEMP_MULTIPROCESS"] == "1" {
+            return
+        }
+        let tempDir = testTempRoot()
         let names = (try? fileManager.contentsOfDirectory(atPath: tempDir.path)) ?? []
         for name in names {
             guard name.hasPrefix("gather-"), !name.hasPrefix("gather-models") else { continue }

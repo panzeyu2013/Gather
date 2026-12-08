@@ -371,7 +371,15 @@ public final class WebDAVPublisher: Sendable {
             }
             let remoteFile = Self.joinRemote(remoteDirectory, (file.relative as NSString).lastPathComponent)
             do {
-                var data = try Data(contentsOf: URL(fileURLWithPath: file.local))
+                var data: Data
+                do {
+                    data = try Data(contentsOf: URL(fileURLWithPath: file.local))
+                } catch {
+                    // 本地读失败必须带 LOCAL_IO 前缀：分类器据此避免把路径里的 401/403 误判成 auth。
+                    failures.append(WebDAVPublishFailure(
+                        path: file.relative, reason: "LOCAL_IO: \(String(describing: error))"))
+                    continue
+                }
                 // Wave4c（task-47）：严格发布时给 proof.html 打“已声明分享策略”标记；
                 // legacy 发布（share=nil）保持 0/缺省 → proof.js 旧回退。
                 if share != nil {

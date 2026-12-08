@@ -15,6 +15,7 @@
 import Darwin
 import Foundation
 import GatherPersistence
+import GatherProtocol
 
 /// replay 抢占（P2-4）：同一 intent 同时只允许一个回放者。
 ///
@@ -30,7 +31,7 @@ final class DeliveryReplayClaims: @unchecked Sendable {
         defer { lock.unlock() }
         let key = "\(scope)#\(xmpPath)#\(id)"
         if fds[key] != nil { return false }
-        let file = FileManager.default.temporaryDirectory
+        let file = TemporaryPaths.directory()
             .appendingPathComponent("gather-replay-\(Self.fnv1a(key)).lock").path
         let fd = Darwin.open(file, O_CREAT | O_RDWR, 0o600)
         guard fd >= 0 else { return false }

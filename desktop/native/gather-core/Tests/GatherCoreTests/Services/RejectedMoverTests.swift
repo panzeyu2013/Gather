@@ -13,7 +13,7 @@ struct RejectedMoverTests {
     @Test("移动照片时 sidecar 跟着走，photos.filepath 同步改到 _rejects")
     func movesPhotoAndSidecar() throws {
         let db = try makeTestDB()
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-reject-" + UUID().uuidString, isDirectory: true).path
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: dir) }
@@ -44,7 +44,7 @@ struct RejectedMoverTests {
     @Test("移出提交走宿主迁移闭包；闭包失败时文件回滚")
     func relocationClosureAndRollback() throws {
         let db = try makeTestDB()
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-reject-" + UUID().uuidString, isDirectory: true).path
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: dir) }
@@ -270,7 +270,7 @@ struct RejectedMoverTests {
     @Test("同名淘汰件已存在：加序号，绝不覆盖")
     func neverOverwritesExistingReject() throws {
         let db = try makeTestDB()
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-reject-" + UUID().uuidString, isDirectory: true).path
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: dir) }

@@ -4,6 +4,7 @@
 import Foundation
 import Testing
 import GatherProtocol
+import GatherTestSupport
 @testable import GatherApplication
 
 private actor FakeWebDAVTransport: WebDAVTransport {
@@ -46,7 +47,7 @@ private actor FakeHeadProbe: WebDAVRemoteProbe {
 @Suite("WebDAV 发布")
 struct WebDAVPublisherTests {
     private func makeTree() throws -> String {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-webdav-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(
             at: root.appendingPathComponent("thumbs"), withIntermediateDirectories: true)
@@ -90,7 +91,7 @@ struct WebDAVPublisherTests {
 
     @Test("MKCOL 405（已存在）视为成功")
     func existingDirectoryIsSuccess() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-webdav-flat-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try Data("x".utf8).write(to: root.appendingPathComponent("a.jpg"))
@@ -108,7 +109,7 @@ struct WebDAVPublisherTests {
 
     @Test("瞬态 500 会重试，第二次成功")
     func retriesTransientFailures() async throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-webdav-retry-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try Data("x".utf8).write(to: root.appendingPathComponent("a.jpg"))

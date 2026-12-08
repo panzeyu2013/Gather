@@ -55,7 +55,7 @@ private struct ExportAPIFixture {
         let sessionRepo = SessionRepo(connection: db)
         let session = try sessionRepo.create(name: "B6a", source: "test")
 
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-b6a-export-\(UUID().uuidString)", isDirectory: true)
         let sourceDir = root.appendingPathComponent("source", isDirectory: true)
         let destinationDir = root.appendingPathComponent("destination", isDirectory: true)
@@ -499,7 +499,7 @@ private struct MetadataAPIFixture {
         let sessionRepo = SessionRepo(connection: db)
         let session = try sessionRepo.create(name: "B6a metadata", source: "test")
 
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-b6a-metadata-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 

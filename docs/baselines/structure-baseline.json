@@ -21,8 +21,8 @@
       "note": "Package.swift 声明的 target 内部依赖边（a+b）与实际 import 图。allowlist 只登记「实际 import 的模块不在该 target dependencies 里」的存量例外；新增 target / 新增依赖边需 --write-baseline --allow-growth 并记账。",
       "scan": {
         "targets": 18,
-        "swift_files": 1108,
-        "internal_imports": 1941
+        "swift_files": 1113,
+        "internal_imports": 1981
       },
       "targets": {
         "CSQLite": [],
@@ -122,22 +122,22 @@
       "note": "每 target 文件数/LOC/最大文件 LOC + 包级 Sources/Tests LOC。Sources LOC 合计与最大文件 LOC 只降不升（上涨需 --allow-growth 并记账）；Tests 规模只告警；文件数上涨只告警不失败（拆文件是合法重构）；Tests/Sources 行比只记录、不参与 ratchet。",
       "scan": {
         "target_dirs": 18,
-        "swift_files": 1111
+        "swift_files": 1113
       },
       "packages": {
         "desktop/native/gather-core": {
-          "sources_loc": 103011,
-          "tests_loc": 63243,
-          "sources_files": 427,
-          "tests_files": 210,
-          "tests_to_sources_ratio": 0.6139
+          "sources_loc": 103077,
+          "tests_loc": 63330,
+          "sources_files": 428,
+          "tests_files": 211,
+          "tests_to_sources_ratio": 0.6144
         },
         "desktop/native/gather-app": {
-          "sources_loc": 74809,
-          "tests_loc": 36842,
+          "sources_loc": 74818,
+          "tests_loc": 36871,
           "sources_files": 342,
           "tests_files": 132,
-          "tests_to_sources_ratio": 0.4925
+          "tests_to_sources_ratio": 0.4928
         }
       },
       "targets": {
@@ -161,14 +161,14 @@
         },
         "GatherAppTests": {
           "files": 132,
-          "loc": 36842,
+          "loc": 36871,
           "max_file_loc": 1707,
           "max_file": "desktop/native/gather-app/Tests/GatherAppTests/CullingViewModelAPITests.swift"
         },
         "GatherApplication": {
           "files": 119,
-          "loc": 37965,
-          "max_file_loc": 917,
+          "loc": 37975,
+          "max_file_loc": 919,
           "max_file": "desktop/native/gather-core/Sources/GatherApplication/Services/Output/S3ShareTransport.swift"
         },
         "GatherCoreBenchmarks": {
@@ -179,15 +179,15 @@
         },
         "GatherCoreTests": {
           "files": 203,
-          "loc": 62375,
+          "loc": 62436,
           "max_file_loc": 2113,
           "max_file": "desktop/native/gather-core/Tests/GatherCoreTests/Services/CullingServiceTests.swift"
         },
         "GatherDelivery": {
           "files": 22,
-          "loc": 7124,
-          "max_file_loc": 649,
-          "max_file": "desktop/native/gather-core/Sources/GatherDelivery/Coordinator/DeliveryCoordinator.swift"
+          "loc": 7125,
+          "max_file_loc": 650,
+          "max_file": "desktop/native/gather-core/Sources/GatherDelivery/Coordinator/DeliveryReplayFlow.swift"
         },
         "GatherFaceBenchmarks": {
           "files": 1,
@@ -197,19 +197,19 @@
         },
         "GatherHost": {
           "files": 53,
-          "loc": 13789,
+          "loc": 13796,
           "max_file_loc": 862,
           "max_file": "desktop/native/gather-app/Sources/GatherHost/Startup/SceneAssembly.swift"
         },
         "GatherMetadataIO": {
           "files": 12,
-          "loc": 4364,
+          "loc": 4366,
           "max_file_loc": 987,
           "max_file": "desktop/native/gather-core/Sources/GatherMetadataIO/SidecarXMPProvider+Patching.swift"
         },
         "GatherPersistence": {
           "files": 134,
-          "loc": 26384,
+          "loc": 26402,
           "max_file_loc": 1330,
           "max_file": "desktop/native/gather-core/Sources/GatherPersistence/Database/Queries/PhotoFilterQuery.swift"
         },
@@ -220,8 +220,8 @@
           "max_file": "desktop/native/gather-app/Sources/GatherPreviewData/PreviewAPIs.swift"
         },
         "GatherProtocol": {
-          "files": 112,
-          "loc": 17574,
+          "files": 113,
+          "loc": 17609,
           "max_file_loc": 784,
           "max_file": "desktop/native/gather-core/Sources/GatherProtocol/Protocol/DescriptiveMetadata.swift"
         },
@@ -232,8 +232,8 @@
           "max_file": "desktop/native/gather-core/Sources/GatherSchema/main.swift"
         },
         "GatherTestSupport": {
-          "files": 7,
-          "loc": 868,
+          "files": 8,
+          "loc": 894,
           "max_file_loc": 386,
           "max_file": "desktop/native/gather-core/Tests/GatherTestSupport/ServiceConstructionTestSupport.swift"
         },
@@ -245,7 +245,7 @@
         },
         "GatherUI": {
           "files": 279,
-          "loc": 58994,
+          "loc": 58996,
           "max_file_loc": 1152,
           "max_file": "desktop/native/gather-app/Sources/GatherUI/Export/ExportView+Delivery.swift"
         }

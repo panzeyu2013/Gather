@@ -54,7 +54,7 @@ struct MetadataServiceTests {
 
     private func makeFixture() throws -> Fixture {
         let db = try makeTestDB()
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-metadata-service-\(UUID().uuidString)", isDirectory: true).path
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let sessionId = "s-\(UUID().uuidString)"
@@ -350,7 +350,7 @@ struct MetadataGeoDateServiceTests {
 
     private func makeFixture(dropGeoDateOnRead: Bool = false) throws -> Fixture {
         let db = try makeTestDB()
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-geodate-\(UUID().uuidString)", isDirectory: true).path
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let sessionId = "s-\(UUID().uuidString)"
@@ -450,7 +450,7 @@ struct MetadataGeoDateServiceTests {
 @Suite("sidecar GPS/拍摄时间写盘（真实 SidecarXMPProvider）")
 struct SidecarGeoDatePatchingTests {
     private func makeTempPhoto() throws -> (dir: String, path: String) {
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-sidecar-geodate-\(UUID().uuidString)", isDirectory: true).path
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let path = dir + "/IMG_0001.cr3"
@@ -618,7 +618,7 @@ struct MetadataDualSourceConflictTests {
     }
 
     private func makeIOFixture(ext: String = "jpg", withSidecar: Bool = true) throws -> IOFixture {
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-dual-\(UUID().uuidString)", isDirectory: true).path
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let path = dir + "/IMG_1." + ext
@@ -689,7 +689,7 @@ struct MetadataDualSourceConflictTests {
         behavior: StubExif.Behavior
     ) throws -> ServiceFixture {
         let db = try makeTestDB()
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-dual-service-\(UUID().uuidString)", isDirectory: true).path
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let sessionId = "s-\(UUID().uuidString)"

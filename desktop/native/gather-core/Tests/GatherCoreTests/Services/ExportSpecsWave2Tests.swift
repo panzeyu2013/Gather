@@ -110,15 +110,17 @@ private func pixel(
 private enum Wave2TestError: Error { case contextFailed }
 #endif
 
-@Suite("Wave2 导出规格（图片水印/子目录/配方参数）")
+// WatermarkLogoCache 是进程级 static 缓存：套件内水印测试与导出测试并行时会互相
+// 清空/填充（entryCount==1 偶发假红，2026-12-08 all-par2.log 实测）。套件串行执行。
+@Suite("Wave2 导出规格（图片水印/子目录/配方参数）", .serialized)
 struct ExportSpecsWave2Tests {
     private func makeFixture(
         fileCount: Int = 1
     ) throws -> (db: DBConnection, sessionId: String, source: URL, destination: URL, files: [URL]) {
         let db = try makeTestDB()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-wave2-src-" + UUID().uuidString, isDirectory: true)
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-wave2-dst-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         let session = try SessionRepo(connection: db).create(
@@ -464,7 +466,7 @@ struct ExportSpecsWave2Tests {
     @Test("水印 logo 缓存：path+size+mtime 键与容量上限（Wave4b）")
     func watermarkLogoCacheKeyedAndBounded() throws {
         WatermarkLogoCache.removeAll()
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-logo-cache-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer {

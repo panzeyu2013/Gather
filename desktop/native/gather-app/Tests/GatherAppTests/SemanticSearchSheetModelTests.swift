@@ -4,6 +4,7 @@
 import Foundation
 import Testing
 import GatherProtocol
+import GatherTestSupport
 @testable import GatherUI
 
 private enum SemanticSheetStubError: Error { case unavailable }
@@ -156,7 +157,7 @@ struct SemanticSearchSheetModelTests {
 
     @Test("写回批次持久化：新模型（模拟重启）加载后 undo 用持久化 scope（E2 收尾）")
     func undoScopePersistsAcrossModels() async throws {
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-batch-\(UUID().uuidString)", isDirectory: true)
         defer { do { try FileManager.default.removeItem(at: dir) } catch {} }
         let store = FileSemanticKeywordBatchStore(directory: dir)
@@ -197,7 +198,7 @@ struct SemanticSearchSheetModelTests {
 
     @Test("持久化文件损坏 → 回退无批次：不崩、undo 不调 API（E2 收尾）")
     func corruptedBatchFileFallsBack() async throws {
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-batch-\(UUID().uuidString)", isDirectory: true)
         defer { do { try FileManager.default.removeItem(at: dir) } catch {} }
         let store = FileSemanticKeywordBatchStore(directory: dir)

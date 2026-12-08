@@ -9,6 +9,12 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" || exit 2
 cd "$ROOT" || exit 2
 
+# 默认把本轮一次性写入面搬进一次性内存卷（与 scripts/test.sh 同口径；参考 dsh-chamber）。
+# 这是手工验收夹具，只在显式调用时跑；GATHER_TEST_RAM=0 可回退真实 $TMPDIR。
+if [ "${GATHER_TEST_RAM_INHERITED:-0}" != "1" ] && [ "${GATHER_TEST_RAM:-1}" != "0" ]; then
+    exec python3 "$ROOT/scripts/lib/test_ram.py" "$0" "$@"
+fi
+
 FIXTURES="${1:-$ROOT/.build/validation/fixtures-matrix}"
 SOURCE="$ROOT/scripts/validation/V1FixtureRoundTripTests.swift"
 TARGET="$ROOT/desktop/native/gather-app/Tests/GatherAppTests/V1FixtureRoundTripTests.swift"

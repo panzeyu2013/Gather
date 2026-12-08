@@ -77,7 +77,7 @@ struct AppCompositionTests {
             let sessionRepo = SessionRepo(connection: fixture.db)
             let session = try sessionRepo.create(name: "2b-2 manual", source: "test")
             let photoRepo = PhotoRepo(connection: fixture.db)
-            let root = FileManager.default.temporaryDirectory
+            let root = testTempRoot()
                 .appendingPathComponent("gather-2b2-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }

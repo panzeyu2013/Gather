@@ -132,7 +132,7 @@ private struct WritebackFixture {
 
     init(fileNames: [String]) throws {
         let db = try makeTestDB()
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-writeback-delivery-\(UUID().uuidString)", isDirectory: true)
             .path
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)

@@ -56,14 +56,14 @@ docs/                                # 当前文档（历史快照已清理，�
 
 ```bash
 # 本地入口：core 并行主批 + 进程级状态套件串行批；app 并行
-CLANG_MODULE_CACHE_PATH=/private/tmp/gather-clang-module-cache ./scripts/test.sh core
-CLANG_MODULE_CACHE_PATH=/private/tmp/gather-clang-module-cache ./scripts/test.sh app
+./scripts/test.sh core
+./scripts/test.sh app
 ./scripts/test.sh all
 
 # 排障/串行：--no-parallel；超时与日志：TEST_TIMEOUT / TEST_LOG
 ./scripts/test.sh core --no-parallel
 TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
-# 清理 >1 天的测试临时残留（只统计加 --apply 才删）
+# 清理 >1 天的测试残留：gather-*/SFace_*、工具链 scratch、测试 UserDefaults plist（只统计，--apply 才删）
 ./scripts/test.sh --clean-temp [--apply]
 ```
 
@@ -71,14 +71,57 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
   `LogFileSinkTests` / `ReadPoolTests` 改动进程级日志或慢事务阈值，脚本自动扫描后放进
   第二遍串行跑（`--skip-build`）；其余并行，app 也并行。`scripts/test.sh` 与 CI 共用
   `scripts/run-swift-tests.sh` 的参数/日志/看门狗口径（拒绝本地绿、CI 红）。
+- `test.sh all` **默认两个包并行**（core ∥ app，各自 `.build`；总墙钟 ≈ max(core, app) + 督导开销，
+  实测 14.2–14.4 s → 11.4–11.7 s）。回退串行：`GATHER_TEST_SERIAL_PACKAGES=1`（或 `--no-parallel`）。
+  两包同时在跑时 `GATHER_TEST_TEMP_MULTIPROCESS=1` 会让 `TempHygiene` 的退出清理只删本进程登记项，
+  避免先退出的包误删另一包正在用的临时目录；未登记残留由 `test.sh` 的 EXIT trap 兜底。
 - 单例或共享状态排障用 `./scripts/test.sh <core|app> --no-parallel`（或 `TEST_SERIAL=1`），不必记两套命令。
+- **默认跑在一次性内存卷里**（2026-12-08 起，参考 dsh-chamber 的 `scripts/lib/test-ram.mjs`）：
+  `scripts/test.sh` / `scripts/run-swift-tests.sh` / `scripts/test-shard.sh` / `scripts/profile-tests.sh`
+  （手工验收入口 `scripts/validation/run-v1-fixtures.sh` 同口径）先把入口整体交给 `scripts/lib/test_ram.py` 督导——macOS 上建一块 APFS 内存盘（默认 256 MiB），把
+  `$TMPDIR` / `TMP` / `TEMP`、`CLANG_MODULE_CACHE_PATH` 与 `GATHER_TEMP_ROOT` 指进去；正常退出与
+  Ctrl-C 都会强制 detach（最多重试 5 次），因此本轮**一次性写入面**
+  （clang 模块缓存、测试临时目录、跨进程锁/导出钩子/打印预览等运行时临时文件）零落盘、零残留。
+  模型编译缓存**固定落 `.build/gather-model-cache`**（跨轮复用）：CoreML 每编译一次会把约 37 MB
+  e5rt 图缓存写到 `~/Library/Caches/swiftpm-testing-helper`（卷外），卷内缓存每轮冷 = 每轮重编译；
+  固定磁盘后只写一次（详见 docs/design/coreml-cache-analysis-2026-12-08.md）。
+  `GATHER_TEMP_ROOT` 是 2026-12-08 补的口子：macOS Foundation 的 `FileManager.default.temporaryDirectory`
+  不读 `TMPDIR`（恒为 `/var/folders/.../T`），所以生产与测试统一走 `GatherProtocol.TemporaryPaths.directory()`
+  （测试侧再包一层 `GatherTestSupport.testTempRoot()`；已迁移 152 处测试调用与 5 处生产临时路径），
+  `/var/folders` 下的写入因此也进卷。仍不可重定向的：CoreML/Espresso 图缓存
+  （`~/Library/Caches/swiftpm-testing-helper`）、UserDefaults plist、AppKit 系统缓存。Gather 受控的
+  临时路径（测试临时目录 + `TemporaryPaths`）零落盘；工具链 scratch 与 CoreML 仍会写系统盘。
+  CI 的 gather-core/gather-app 默认设 `GATHER_TEST_RAM=0`（runner 磁盘一次性、收益≈0，且 hosted
+  runner 的 hdiutil 权限未验证）；本地默认开卷，CI 需要复现内存卷时改回 `1`。细则：
+  - 回退：`GATHER_TEST_RAM=0 ./scripts/test.sh core`（整轮走真实 `$TMPDIR`）。
+  - 扩容：`GATHER_TEST_RAM_MIB=1024 ./scripts/test.sh core`（必须为正整数且小于物理内存；并行套件
+    报 ENOSPC 时调大）。
+  - 构建产物（两个包的 `.build`）**固定留磁盘**：完整构建/全量重建永不进内存卷（256 MiB 也装不下
+    1 GB 级构建；增量构建的写入远小于全量重建）。督导器只搬一次性写入面。
+  - 只打印/只清理不建卷：`--clean-temp`、`--help`、`--dry-run`、`--self-test`。
+  - 自测：`python3 scripts/lib/test_ram.py --self-test`（32 项断言：解析/校验/继承负样本/信号退出码/采样线程/构建不注入卷/临时根注入/模型缓存不注入卷；不建卷；已在 Python 3.9.6 与 3.14.5 验证）。
+  - 峰值：督导器每次退出打印 `[test-ram] peak X MiB / Y MiB（Z%）`。实测（2026-12-08，18 核
+    M 系列）：core 全量 38–72 MiB、app 2–34 MiB、`test.sh all` 13–70 MiB——默认 256 MiB 下约
+    15–28% / 1–14% / 5–28%，仍有 3–4× 余量；峰值 ≥80% 时督导器自动提示扩容。
+  - 失败日志：内存卷会随督导卸载，缺省日志（`test.sh` 的 TEST_LOG 缺省、`run-swift-tests.sh` 无
+    `RUNNER_TEMP`、`test-shard.sh` 失败保留、`profile-tests.sh` 保留现场）统一落
+    `$ROOT/.gather/{test-logs,shard-logs,profile-logs}/`（已 gitignore），失败后仍可复核。
+    `test.sh all` 并行时显式 `TEST_LOG` 会派生 `<name>-core.log` / `<name>-app.log`；
+    非督导（`GATHER_TEST_RAM=0`）并行会在两包退出后兜底一次系统 temp/plist 清理；该兜底会扫
+    共享系统 temp，同机并发非督导 run 不推荐（可能互删，需串行或改用内存卷）。
+  - 残留恢复（SIGKILL 等无法清理时）：`hdiutil info | grep GatherTests` 找设备后
+    `hdiutil detach <device> -force`。
 - **CI 与本地共用同一个测试执行器**：CI 两步只调 `scripts/run-swift-tests.sh core|app`（固定串行 +
   `--explicit-target-dependency-import-check error` + 日志落盘 + 20 分钟看门狗 + 失败摘要）；
   `scripts/test.sh` 复用同一套 env 口径。CI 串行的原因：macOS runner 只有 3–4 vCPU，进程内
-  并行 + 阻塞型锁会耗尽协作线程池（2026-10-29 复盘见 ci.yml Core tests 步骤注释）。gather-core /
-  gather-app 两个测试 job 并行执行（无依赖），release 依赖 gates + 两个测试 job。
-- 默认套件只验证正确性；CoreML/Vision/真实照片与质量基线是手动 opt-in：
+  并行 + 阻塞型锁会耗尽协作线程池（2026-10-29 复盘见 ci.yml Core tests 步骤注释）。`warnings`
+  （Sources `-warnings-as-errors`，2026-12-08 从测试 job 拆出）、gather-core / gather-app 三个 job
+  并行执行（无依赖），release 依赖 gates + warnings + 两个测试 job。拆出的原因：warnings 与
+  `swift test` 编译 flags 不同，同 job 串跑会让 SwiftPM 全量重编两遍（实测 core job 543 s 中 452 s 是构建）。
+- 默认套件只验证正确性；CoreML/Vision 模型推理/真实照片与质量基线是手动 opt-in：
   `GATHER_MODEL_TESTS=1`、`GATHER_FACE_FIXTURE`、`GATHER_TEST_MATRIX_STEPS=200`；
+  例外：`FaceKwService.analyze` 集成测试默认会跑，首次经 `.build/gather-model-cache` 编译一次 SFace
+  （不再每轮重编译；见 docs/design/coreml-cache-analysis-2026-12-08.md）；
   benchmark 用 `gather-core-benchmarks --quality/--margin/--smoke/--incremental`
   （内置阈值，退出码即结论）。
 - `swift test` 的 `N tests passed` 包含 skip；报告口径写成「声明 N / skip S / 有效执行
@@ -129,7 +172,7 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
 - `release/Gather.app/Contents/Resources/build-info.json` 记录 version / build /
   commit / dirty / archs / plugin / minos / sdk 等固定键序字段，不含时间戳。
 - 发布产物是 universal + 签名 + 公证。CI release job 只在 `v*` tag 或
-  `workflow_dispatch` 时运行（`needs: [gates, gather-core, gather-app]`，要求 macOS 26 SDK）。
+  `workflow_dispatch` 时运行（`needs: [gates, warnings, gather-core, gather-app]`，要求 macOS 26 SDK）。
   授权 SDK 不在仓库内；release job 先跑 `Preflight licensed Capture One SDK`（缺 SDK/Makefile
   直接 fail-fast 并指向 self-hosted runner），真实签名、公证与 Gatekeeper 验收只能在具备
   条件的机器或 release runner 上完成。release job 的实际运行环境需 self-hosted macOS 26 +
@@ -325,8 +368,8 @@ GatherApplication（服务编排；交付在 GatherDelivery）
 
 ## 门禁
 
-CI 的 `boundary` / `gates` / 两个测试 job 执行以下命令（本地手动跑同一组；
-`check-warnings` 在两个测试 job 内）：
+CI 的 `boundary` / `gates` / `warnings` / 两个测试 job 执行以下命令（本地手动跑同一组；
+`check-warnings` 在独立的 warnings job 内，与两个测试 job 并行）：
 
 ```bash
 ./scripts/check-no-legacy.sh             # 无 Legacy/兼容层、WebKit/JS、Electron；app 无 JSONSerialization
@@ -352,8 +395,8 @@ CI 的 `boundary` / `gates` / 两个测试 job 执行以下命令（本地手动
 ./scripts/check-layer-symbols.sh --strict # G4 Application 符号级越界：DBConnection/Database(/SQLite3/CSQLite 白名单（MaintenanceService 的 VACUUM 按 ADR-035 登记例外，其余新增即红）
 ./scripts/check-public-surface-app.sh --strict # G5 app public 面：四 target 的 public 类型数（含缩进/嵌套与属性前缀声明）/声明行 + API protocol requirement 行只降不升
 ./scripts/check-port-row-surface.sh --strict # G6 端口/行类型表面：Persistence 端口与 requirement 方法数（增长需 --allow-growth）、无**有效** fake 端口数（fake 需被测试引用）/ public 行类型数 / Application 对 Persistence 行类型引用数只降不升、DBRow 外溢必须 0；台账 docs/baselines/port-row-surface-baseline.json
-./scripts/check-warnings.sh core        # core Sources -warnings-as-errors（CI 的 gather-core job）
-./scripts/check-warnings.sh app         # app Sources -warnings-as-errors（CI 的 gather-app job）
+./scripts/check-warnings.sh core        # core Sources -warnings-as-errors（CI 的 warnings job）
+./scripts/check-warnings.sh app         # app Sources -warnings-as-errors（CI 的 warnings job）
 ```
 
 门禁与扫描以当前工作树为准；未暂存的删除仍会被 `git ls-files` 列出，不能据此判断
@@ -365,7 +408,7 @@ CI 的 `boundary` / `gates` / 两个测试 job 执行以下命令（本地手动
 ./scripts/report-baseline.sh  # 只读事实报告（非门禁）：targets / API / 测试声明 / 本地化 / schema / protocol / cleanup / 性能 ratchet（9 指标）基线
 ```
 
-### 门禁基线布局（2026-11-18 精简：12 → 6 文件）
+### 门禁基线布局（2026-11-18 精简：12 → 7 文件）
 
 所有 ratchet 门禁的冻结快照集中在 `docs/baselines/`（不再散落在 `docs/` 根目录）；它们是**机器输入而非文档**，不要手工编辑，统一用对应门禁的 `--write-baseline`（默认拒涨；确需扩张加 `--allow-growth` 并在 `docs/cleanup-backlog.md` 记账）。统一 schema=2，不再写 `generated_at`（减少重钉 diff 噪声）。
 

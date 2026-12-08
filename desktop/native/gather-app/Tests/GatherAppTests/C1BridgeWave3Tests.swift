@@ -162,7 +162,7 @@ private func makeWave3Bridge(
     scriptOutput: @escaping @Sendable (String) throws -> String
 ) -> CaptureOneBridge {
     CaptureOneBridge(
-        recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
+        reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
         appleScriptRunner: { script in
             if script.contains("System Events") { return "Capture One" }
             // R1 写前回读：必须是只读的变体数脚本（写回脚本没有这个表达式）。
@@ -331,7 +331,7 @@ struct C1BridgeWave3WritebackTests {
         let ack = LockedBox(Wave3AckState())
         let scripts = LockedBox(Wave3ScriptLog())
         let bridge = CaptureOneBridge(
-            recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
+            reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
             appleScriptRunner: { script in
                 scripts.lock.withLock { scripts.scripts.append(script) }
                 if script.contains("System Events") { return "Capture One" }
@@ -391,7 +391,7 @@ struct C1BridgeWave3WritebackTests {
         let ack = LockedBox(Wave3AckState())
         let logs = LockedBox(Wave3ScriptLog())
         let bridge = CaptureOneBridge(
-            recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
+            reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
             appleScriptRunner: { script in
                 logs.lock.withLock { logs.scripts.append(script) }
                 if script.contains("System Events") { return "Capture One" }
@@ -430,7 +430,7 @@ struct C1BridgeWave3WritebackTests {
         let ack = LockedBox(Wave3AckState())
         let logs = LockedBox(Wave3ScriptLog())
         let bridge = CaptureOneBridge(
-            recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
+            reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
             appleScriptRunner: { script in
                 logs.lock.withLock { logs.scripts.append(script) }
                 if script.contains("System Events") { return "Capture One" }
@@ -649,7 +649,7 @@ private func makeRejectedColorTagBridge(
     reportLines: (@Sendable (String) -> String)? = nil
 ) -> CaptureOneBridge {
     CaptureOneBridge(
-        recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
+        reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
         appleScriptRunner: { script in
             if let scripts { scripts.lock.withLock { scripts.scripts.append(script) } }
             if script.contains("System Events") { return "Capture One" }
@@ -783,7 +783,7 @@ struct C1BridgeWave6RejectedColorTagWriteTests {
         let ack = LockedBox(Wave3AckState())
         let scripts = LockedBox(Wave3ScriptLog())
         let bridge = CaptureOneBridge(
-            recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
+            reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
             appleScriptRunner: { script in
                 scripts.lock.withLock { scripts.scripts.append(script) }
                 if script.contains("System Events") { return "Capture One" }

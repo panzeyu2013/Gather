@@ -174,7 +174,7 @@ private func cleanUp(_ url: URL) {
 @MainActor
 struct C1BridgeWave4SessionPlanTests {
     private func makeSessionRoot() throws -> URL {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-wave4-session-\(UUID().uuidString)")
         try FileManager.default.createDirectory(
             at: root.appendingPathComponent("Capture"), withIntermediateDirectories: true)
@@ -193,7 +193,7 @@ struct C1BridgeWave4SessionPlanTests {
         #expect(ScanPath.canonical(plan?.scanRoot ?? "") == ScanPath.canonical(
             root.appendingPathComponent("Capture").path))
         #expect(plan?.scansCaptureOnly == true)
-        let plain = FileManager.default.temporaryDirectory
+        let plain = testTempRoot()
             .appendingPathComponent("gather-wave4-plain-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
         defer { cleanUp(plain) }

@@ -7,6 +7,7 @@
 import Foundation
 import Testing
 import GatherProtocol
+import GatherTestSupport
 @testable import GatherApplication
 
 // MARK: - 假传输
@@ -82,7 +83,7 @@ private actor RecordingShareTransport: OutputShareTransport {
 @Suite("Wave3 交付分享（S3 传输 / 口令 / 到期）")
 struct OutputShareTests {
     private func makeTree() throws -> String {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-share-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(
             at: root.appendingPathComponent("thumbs"), withIntermediateDirectories: true)
@@ -109,11 +110,14 @@ struct OutputShareTests {
         #expect(OutputSharePassword.hex(two)
                 == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
 
-        let derived = OutputSharePassword.derive(password: "wedding-2026")
+        // 默认 100k 由 share.json 值断言端到端覆盖（S3 发布用例）；本表派生/校验用 1k 次
+        // （向量正确性已由上面 1/2 次覆盖），避免重复付 2×100k 的 CPU。
+        #expect(OutputSharePassword.defaultIterations == 100_000)
+        let derived = OutputSharePassword.derive(password: "wedding-2026", iterations: 1_000)
         #expect(derived.algorithm == "pbkdf2-sha256")
         #expect(derived.saltHex.count == 32)
         #expect(derived.hashHex.count == 64)
-        #expect(derived.iterations == OutputSharePassword.defaultIterations)
+        #expect(derived.iterations == 1_000)
         #expect(OutputSharePassword.verify(password: "wedding-2026", derived: derived))
         #expect(!OutputSharePassword.verify(password: "wedding-2027", derived: derived))
         // 盐/哈希的 hex 解析必须拒绝奇数长度与非法字符。
@@ -292,6 +296,10 @@ struct OutputShareTests {
         #expect(manifestText.contains("\"passwordHash\""))
         #expect(manifestText.contains("\"passwordSalt\""))
         #expect(manifestText.contains("\"passwordIterations\""))
+        // 默认 100k 的端到端值断言（派生本身走 1k 的表内单测，发布仍用生产默认）。
+        #expect(manifestText.range(
+            of: "\"passwordIterations\"\\s*:\\s*100000(?:[^0-9]|$)", options: .regularExpression) != nil,
+            "share.json 必须写生产默认 iterations=100000")
         #expect(!manifestText.contains("wedding-pass"), "share.json 绝不能出现明文口令")
         #expect(!manifestText.contains("TOP-SECRET-KEY"), "share.json 绝不能出现 secret")
         #expect(manifestText.contains("client/wedding"))
@@ -660,11 +668,25 @@ struct OutputShareTests {
         #expect(filePuts.isEmpty, "本地读失败不得上传该文件")
     }
 
+    @Test("失败分类：生产者前缀优先于错误串里的数字（UUID 含 401 不得误判 auth）")
+    func failureCategoryHonorsProducerPrefix() {
+        // 回归：临时路径/UUID 里碰巧出现 401/403 时，LOCAL_IO 仍必须是 localIO。
+        #expect(OutputShareFailureCategory.infer(
+            fromReason: "LOCAL_IO: /tmp/gather-share-EC403A0D-401B/thumbs/0001.jpg") == .localIO)
+        #expect(OutputShareFailureCategory.infer(
+            fromReason: "NETWORK: -1009 offline 401B") == .network)
+        #expect(OutputShareFailureCategory.infer(fromReason: "HTTP 403") == .auth)
+        #expect(OutputShareFailureCategory.infer(
+            fromReason: "VALIDATION: EXPORT_PARAMS_INVALID") == .validation)
+    }
+
     // MARK: AWS 官方固定向量 + clock skew/重复头失败用例（Wave4c / task-51）
 
     @Test("SigV4：AWS 官方 PUT Object 固定向量（canonical request / 签名密钥逐步 / 签名）")
     func sigV4AWSPutObjectFixedVector() {
         let payloadHash = "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+        // 官方向量里的 body 哈希必须由 S3SigV4.sha256Hex 复算得到（CryptoKit 快路径同输出）。
+        #expect(S3SigV4.sha256Hex(Data("Welcome to Amazon S3.".utf8)) == payloadHash)
         let headers = [
             "date": "Fri, 24 May 2013 00:00:00 GMT",
             "host": "examplebucket.s3.amazonaws.com",
@@ -793,7 +815,7 @@ host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-storage-class
 
     /// 带 `gallery/index.html` 的本地发布树；withEntry=false 时故意不给入口文件。
     private func makeGalleryTree(withEntry: Bool) throws -> String {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-gallery-" + UUID().uuidString, isDirectory: true)
         let gallery = root.appendingPathComponent("gallery")
         try FileManager.default.createDirectory(
@@ -975,7 +997,7 @@ host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-storage-class
 
     @Test("Wave5 发布记录：round-trip / 最多 5 条 / endpoint 摘要无凭据")
     func publishRecordRoundTrip() throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-record-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer {

@@ -5,8 +5,9 @@
 //   - macOS：FileHasher.sha256File 走 CryptoKit 4MB 分块流式（内存与文件大小无关）；
 //   - Linux：FileHasher.sha256File 回退到本文件的 SHA256.hash(Data)（整块）；
 //   两条路径同算法、同输出（FileHasherTests 的分块注入用例守护）。
-// 生产调用：FileHasher、DuplicateService、ExportService、NavigationService、
-// MetadataFingerprint、PhotoAssetResolver。
+// 生产调用（macOS）：小字符串指纹（TriageRepo / PhotoAssetResolver / SchemaShape /
+// FacePreviewToken / CullingSelectionHash）；大块走 FileHasher 的 CryptoKit 快路径；
+// 行级大载荷（ExportService+Plan / NavigationService / ProofFeedback）见 backlog §11。
 //
 // 原 ImageCache 磁盘缩略图缓存（含 SerialChain、元数据 SQLite 持久化与淘汰）
 // 已按架构审计裁决删除（生产零实例化，唯一使用者是其专属测试）；本文件因此

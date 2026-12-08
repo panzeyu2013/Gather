@@ -100,7 +100,16 @@ public extension OutputShareFailureCategory {
     /// 只做**报告分类**，不改变中止/重试语义（语义仍在 publisher 里）。
     static func infer(fromReason reason: String) -> OutputShareFailureCategory {
         let text = reason.uppercased()
-        if text.contains("401") || text.contains("403")
+        // 生产者已带前缀的失败必须先按前缀分类：错误串里可能包含临时路径/UUID
+        // （如 ".../gather-share-EC403A0D-401B.../x.jpg"），通用的 401/403 子串
+        // 会把本地读失败误判成 .auth（实测 CI 偶发）。
+        if text.hasPrefix("LOCAL_IO") { return .localIO }
+        if text.hasPrefix("NETWORK") { return .network }
+        if text.hasPrefix("VALIDATION") { return .validation }
+        // 只认 HTTP 状态/显式 401/403 串：错误描述里的临时路径/UUID 可能碰巧含 401/403，
+        // 裸子串会把本地读失败误判成 auth（2026-12-08 实测）。
+        if text.contains("HTTP 401") || text.contains("HTTP 403")
+            || text.contains("401/403")
             || text.contains("AUTH") || text.contains("UNAUTHORIZED")
             || text.contains("FORBIDDEN") || text.contains("KEYCHAIN") {
             return .auth
@@ -338,4 +347,3 @@ public extension OutputShareOptions {
         return formatter.date(from: text)
     }
 }
-

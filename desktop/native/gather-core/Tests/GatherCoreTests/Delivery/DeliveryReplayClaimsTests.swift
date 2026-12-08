@@ -15,6 +15,7 @@
 import Foundation
 import Testing
 import GatherPersistence
+import GatherTestSupport
 @testable import GatherDelivery
 
 struct DeliveryReplayClaimsTests {
@@ -130,7 +131,7 @@ struct DeliveryReplayClaimsTests {
             hash ^= UInt64(byte)
             hash = hash &* 1_099_511_628_211
         }
-        return FileManager.default.temporaryDirectory
+        return testTempRoot()
             .appendingPathComponent("gather-replay-\(String(hash, radix: 16)).lock")
     }
 

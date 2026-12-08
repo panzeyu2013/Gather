@@ -364,7 +364,9 @@ struct JPEGDocument {
 
     /// scan 的 SHA256（写前写后必须相等）。
     var scanDigest: String {
-        SHA256.hash(data: scan).map { String(format: "%02x", $0) }.joined()
+        // 大块（scan 可达 MB 级）直接用 CryptoKit：与 FileHasher.sha256Hex 同算法同输出，
+        // 不为一行哈希引入跨模块 import（也避免裸 SHA256 类型歧义）。
+        CryptoKit.SHA256.hash(data: scan).map { String(format: "%02x", $0) }.joined()
     }
 
     /// 重建整份文件（头部 + scan）。未编辑的段逐字节保留。

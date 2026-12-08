@@ -29,6 +29,14 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE_PY="$ROOT/scripts/lib/test-profile.py"
+# 默认把本轮剖析的一次性写入面搬进一次性内存卷（与 scripts/test.sh 同口径；参考 dsh-chamber）。
+# --dry-run / --self-test / --help 只装配或自测，不建卷；GATHER_TEST_RAM=0 回退真实 $TMPDIR。
+if [ "${GATHER_TEST_RAM_INHERITED:-0}" != "1" ] && [ "${GATHER_TEST_RAM:-1}" != "0" ]; then
+    case " $* " in
+        *" --dry-run "*|*" --self-test "*|*" -h "*|*" --help "*) ;;
+        *) exec python3 "$ROOT/scripts/lib/test_ram.py" "$0" "$@" ;;
+    esac
+fi
 
 usage() {
     # 标记行定界（>>> usage/<<< usage），不依赖固定 sed 行号。
@@ -105,7 +113,9 @@ if [ -n "${PROFILE_TIMEOUT:-}" ]; then
 fi
 
 # 临时目录在两种模式下都先建出来，保证 --dry-run 打印的是本次真实路径。
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/gather-profile-XXXXXX")"
+# 前缀用 .gather- 而不是 gather-：测试进程的 TempHygiene 会清同根下"本进程启动后
+# 新建的 gather-*"，否则剖析工作目录会在测试退出时被顺带删掉（2026-12-08 实测）。
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/.gather-profile-XXXXXX")"
 EVENTS="$WORK/events.jsonl"
 TIME_FILE="$WORK/time.txt"
 LOG="$WORK/test.log"
@@ -116,6 +126,14 @@ CLEAN=1
 cleanup() {
     if [ "$CLEAN" = 1 ]; then
         rm -rf "$WORK"
+    elif [ -n "${GATHER_TEST_RAM_ROOT:-}" ]; then
+        # 内存卷随督导退出卸载：保留现场时先复制到 .gather/（gitignored）。
+        DURABLE="$ROOT/.gather/profile-logs/$(date +%Y%m%d-%H%M%S)-$$"
+        if mkdir -p "$DURABLE" && cp -R "$WORK"/. "$DURABLE"/ 2>/dev/null; then
+            echo "剖析原始文件保留在: ${DURABLE}（清理：rm -rf ${DURABLE}）" >&2
+        else
+            echo "剖析原始文件保留在: ${WORK}（内存卷即将卸载；复制失败）" >&2
+        fi
     else
         echo "剖析原始文件保留在: ${WORK}（清理：rm -rf ${WORK}）" >&2
     fi

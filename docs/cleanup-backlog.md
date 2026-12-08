@@ -554,4 +554,65 @@ grep -rn 'class LockedBox\|class AsyncGate' --include=*.swift desktop/native/*/T
   新 API 保持 internal，public 面零增长。
 ---
 
+## 13. 测试耗时优化延后项（2026-12-08）
+
+> 背景：本轮已落地 SHA-256 大输入 CryptoKit、C1 reload settle 注入、PBKDF2 1k、失败分类前缀修复、
+> 本地 core∥app 并行与临时目录 RAM 化（core 串行 18.7 s→12.2 s、并行 5.1 s→1.2 s，all 墙钟 14.3→11.5 s）。
+> 以下为评审确认、但需要生产时钟/事件接缝或跨 target 重构，本轮未做；收益为实测/静态估算。
+>
+> 本轮 ratchet 重钉（2026-12-08，--write-baseline --allow-growth）：
+> module-size：core Sources 103,011→103,077、GatherPersistence 26,384→26,402、GatherProtocol 17,574→17,609、
+> GatherMetadataIO 4,364→4,366、GatherApplication 37,965→37,975、GatherHost 13,789→13,796、GatherDelivery 7,124→7,125、
+> GatherUI 58,994→58,996、app Sources 74,809→74,818；surface：GatherProtocol public_types 522→523、
+> public_declarations 3,220→3,222（TemporaryPaths 运行时临时根）。均为哈希快路径/临时根接缝与回归用例的必要增量。
+
+- **app 轮询等待地板（≈10.9 s，53–55%）**：`awaitStableCount`（Tests/GatherAppTests/Support/TestHelpers.swift:156）
+  22 次 × 300 ms = 6.6 s；5 个 `setVisible` 用例实测 8.33 s。建议把 VM 的取消/停止改成可观察完成事件（或 gate），
+  测试不再靠固定窗口；退路 20–30 ms ×2。预估 app 串行 −4.6~6.0 s、并行 −1.5~2.0 s。
+- **JobServiceTests 负向窗口（≈2.75 s / suite 3.4 s）**：13 处固定窗口（:273,488,518,579,599,608,725,778,803,849,903,939,955）。
+  建议给 JobService 注入时钟/tick hook。预估 core −1.8~2.4 s。
+- **三条全仓静态门禁重复 walk（≈1.3 s）**：PhotoVisibilityGate 0.41 s、LocalizationParity 0.69 s、ButtonStylePolicy 0.20 s
+  各自遍历 Sources。建议 core 侧提供一次文件快照或合并到同一进程。收益 −1.3 s，风险低-中。
+- **proof.js 每用例 spawn node（0.53 s）与 ExportPost 超时地板（1.0 s）**：建议 proof.js 合并为单进程/单脚本场景，
+  ExportPost 改可注入超时（0.2 s 级）。
+- **纯 Swift 大载荷（评审 P2）**：`NavigationService.fingerprintHash`（全会话 rows，1–2 MB+）、
+  `ExportService+Plan.deliveryFingerprint`（全部导出 rows，数 MB）、`ProofFeedbackService.batchId`
+  （selection.json KB–MB）仍走纯 Swift `SHA256.hash`；改走 `FileHasher.sha256Hex`（需定 package/internal 可见性）
+  后预计各降 1–2 个数量级 CPU。
+- **测试临时目录 RAM 化（2026-12-08 已闭环）**：macOS Foundation 的 `FileManager.default.temporaryDirectory` /
+  `NSTemporaryDirectory()` 不读 `TMPDIR`（恒为 `/var/folders/.../T`）。现新增 `GatherProtocol.TemporaryPaths.directory()`
+  （读 `GATHER_TEMP_ROOT`）+ `GatherTestSupport.testTempRoot()`，已迁移 152 处测试调用与 5 处生产运行时临时路径
+  （跨进程锁、导出钩子、打印预览等）；督导器把 `GATHER_TEMP_ROOT` 指进卷。仍不可重定向：CoreML/Espresso 图缓存、
+  UserDefaults plist、AppKit 系统缓存。
+
+---
+
+### 2026-12-08 全量审计修复（三份 audit）
+
+- P0 已修：ExportSpecsWave2Tests 套件加 .serialized —— WatermarkLogoCache 是进程级 static，
+  水印测试与导出测试并行会互清/互填（entryCount==1 偶发假红，all-par2.log:3039）。
+- P1 已修：test.sh EXIT trap 在督导下只清 GATHER_TEMP_ROOT（不再扫共享系统 temp，避免误删
+  同机其他 run）；并行两包日志按 GATHER_TEST_LOG_SUFFIX=-core/-app 分离（显式 TEST_LOG
+  也派生）；run_swift_test 失败改 return 1 + 子 shell set +e 捕获真实 rc；CI 的 gather-core/gather-app 显式
+  GATHER_TEST_RAM=0（runner 一次性盘 + hdiutil 权限未验证；本地默认仍开卷）。
+- P1 已修（清理）：--clean-temp 扩展 >1 天工具链 scratch（TemporaryDirectory.* /
+  swift-generated-sources）与测试 UserDefaults plist；EXIT trap 每轮清本次新建的测试 plist
+  （实测 549 个 → 0；每轮不再累积）。
+- P1 延后：看门狗 perl alarm 只杀 swift 驱动、不杀测试进程组（需 setsid/进程组 kill）；
+  SIGKILL 后没有 GatherTests* 卷回收（需 token 校验的 stale-volume 扫描）。
+- P2 延后（CI 审计 Top1/2）：test job 源感知/滚动 cache（sha + restore-keys + v2 salt，先
+  main-only save）；清 114 条测试告警后单次 swift test -Xswiftc -warnings-as-errors 并删
+  warnings job（当前拆分只并行化，不省 runner-min）。
+- P3 已修：删死变量 GATHER_TEST_TEMP_ROOT；TestTempRoot 注释对齐 GATHER_TEMP_ROOT；
+  check-docs-facts.sh 注释「warnings 在测试 job」改为独立 job。
+
+---
+
+- **CoreML e5rt 每轮 37 MB（2026-12-08 已修）**：旧督导把 GATHER_MODEL_CACHE_DIR 指进一次性卷，
+  每轮 test.sh core 冷编译新增 ~36.8 MiB / 6 文件到 ~/Library/Caches/swiftpm-testing-helper；
+  改固定 .build/gather-model-cache 后连续两轮 core 的 e5rt delta=0。剩余可选：FaceKwService 注入
+  fake embedder（默认套件零编译）、随包预编译 .mlmodelc；历史 2.8 GB 可手动清（见
+  docs/design/coreml-cache-analysis-2026-12-08.md）。
+
+---
 *本文件由 Cut 0 盘点产出；任何删除动作前先在本表把对应项改为 in-progress 并写明目标 Cut 与 owner。*

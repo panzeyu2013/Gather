@@ -33,7 +33,7 @@ private struct WorkflowFixture {
     let registeredTypes: [AnalysisJobType]
 
     init() throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-executor-registry-\(UUID().uuidString)", isDirectory: true)
         let exportRoot = root.appendingPathComponent("export", isDirectory: true)
         try FileManager.default.createDirectory(at: exportRoot, withIntermediateDirectories: true)

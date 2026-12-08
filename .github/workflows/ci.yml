@@ -135,8 +135,42 @@ jobs:
       - name: Test shard self-test
         run: ./scripts/test-shard.sh --self-test
 
+  warnings:
+    name: Sources warnings
+    # 拆独立 job：check-warnings 与 swift test 的编译 flags 不同，同一 job 串跑会让
+    # SwiftPM 全量重编两遍（实测 core job 543 s 中 452 s 是构建）。独立 job 与两个
+    # 测试 job 并行，测试 job 只构建一次；它的 .build 命中自己的 key，不与测试共享。
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Toolchain version
+        id: toolchain
+        run: |
+          SWIFT_INFO="$(swift --version)"
+          XCODE_INFO="$(xcodebuild -version 2>/dev/null || true)"
+          printf '%s\n' "$SWIFT_INFO" "$XCODE_INFO"
+          echo "fingerprint=$(printf '%s\n' "$SWIFT_INFO" "$XCODE_INFO" | shasum -a 256 | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      - name: Cache SwiftPM (warnings)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            desktop/native/gather-core/.build
+            desktop/native/gather-app/.build
+            ~/Library/Caches/org.swift.swiftpm
+          key: warnings-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('desktop/native/gather-core/Package.swift', 'desktop/native/gather-app/Package.swift') }}
+          restore-keys: warnings-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-
+      - name: Core warnings
+        run: ./scripts/check-warnings.sh core
+      - name: App warnings
+        run: ./scripts/check-warnings.sh app
+
   gather-core:
     name: gather-core tests
+    # CI runner 磁盘是一次性的，内存卷收益≈0 且 hdiutil/diskutil 权限在 hosted
+    # macos-26 未验证；默认走真实临时目录，失败面更小。需要复现内存卷时改 "1"。
+    env:
+      GATHER_TEST_RAM: '0'
     # 只在 macOS 26+ 上验证（2026-10-29 移除 macos-14）：工具链需 Swift 6.0+
     # 且 SDK ≥26，macos-14 镜像默认是 Xcode 15.4/Swift 5.10，包都无法解析。
     runs-on: macos-26
@@ -162,9 +196,6 @@ jobs:
           # key = OS + 架构 + 工具链指纹 + manifest 哈希；restore 只在前三者相同时匹配。
           key: core-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('desktop/native/gather-core/Package.swift') }}
           restore-keys: core-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-
-      - name: Sources warnings
-        # P3-5：只对 Sources 开 -warnings-as-errors；测试 target 告警不阻断。
-        run: ./scripts/check-warnings.sh core
       - name: Core tests
         # 串行 + 输出落盘 + 1200s 看门狗（2026-10-29 假死复盘）：swift-testing 的
         # --parallel 是同进程并发（worker≈核数），本仓大量阻塞型锁（GatherLogger /
@@ -187,8 +218,10 @@ jobs:
 
   gather-app:
     name: gather-app tests
+    env:
+      GATHER_TEST_RAM: '0'
     # 与 gather-core 同口径：只在 macOS 26+ 验证。两 job 无 artifact 依赖，去掉
-    # needs 后并行（T12：少一轮排队墙钟；release 仍是 needs [gates, gather-app]）。
+    # needs 后并行（T12：少一轮排队墙钟；release needs [gates, warnings, gather-core, gather-app]）。
     runs-on: macos-26
     timeout-minutes: 35
     steps:
@@ -211,13 +244,10 @@ jobs:
           # .build 失效，所以 manifest 哈希同时包含两个包的 Package.swift。
           key: app-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('desktop/native/gather-app/Package.swift', 'desktop/native/gather-core/Package.swift') }}
           restore-keys: app-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-
-      # T8：原独立 "App executable build" 已删——它与 Sources warnings 重复：
-      # swift build 默认构建全部 target（含 GatherApp 可执行），而 warnings 步骤还多了
-      # -warnings-as-errors，菜单/场景装配的编译回归仍会被拦下。
-      # 测试只构建 test target；.app 组装与 SDK/linker flags 仍由 release 覆盖。
-      - name: Sources warnings
-        # P3-5：GatherUI/GatherHost/GatherApp 的 Sources 告警即失败。
-        run: ./scripts/check-warnings.sh app
+      # T8：原独立 "App executable build" 已删——swift build 默认构建全部 target
+      # （含 GatherApp 可执行）。Sources 告警由独立 warnings job 统一执行（避免 flags
+      # 不同导致本 job 全量重编两遍）；本 job 只构建 test target，.app 组装与 SDK/linker
+      # flags 仍由 release 覆盖。
       - name: App tests
         # 与 gather-core 同口径：串行 + 输出落盘 + 1200s 看门狗（细节统一在
         # scripts/run-swift-tests.sh）。并行 SIGSEGV 已于 2026-10-29 修掉，但并行仍
@@ -259,7 +289,7 @@ jobs:
     # Package.swift）。发布固定在 macos-26；换 self-hosted runner 时若没有 SDK 26，
     # "Resolve release SDK and version" 会 fail closed，而不是静默产出无 Liquid Glass 的包。
     runs-on: macos-26
-    needs: [gates, gather-core, gather-app]
+    needs: [gates, warnings, gather-core, gather-app]
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     timeout-minutes: 120
     env:

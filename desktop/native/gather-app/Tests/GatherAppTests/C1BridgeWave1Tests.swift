@@ -97,7 +97,7 @@ private func makeWave1Bridge(
     scriptOutput: @escaping @Sendable (String) throws -> String
 ) -> CaptureOneBridge {
     CaptureOneBridge(
-        recordReloadAck: { sessionId in
+        reloadSettleDelay: .zero, recordReloadAck: { sessionId in
             ack.lock.withLock { ack.ids.append(sessionId) }
         },
         appleScriptRunner: { script in
@@ -111,8 +111,35 @@ private struct Wave1AckState {
     var ids: [String] = []
 }
 
+private struct Wave1AckStamp {
+    var at: Date?
+}
+
 @Suite("C1BridgeWave1 reload 语义（G2）")
 struct C1BridgeWave1ReloadTests {
+    @Test("reloadSettleDelay：生产默认 500ms，测试接缝可注入 .zero")
+    func reloadSettleDelayIsInjectable() {
+        #expect(CaptureOneBridge().reloadSettleDelay == .milliseconds(500))
+        #expect(CaptureOneBridge(reloadSettleDelay: .zero).reloadSettleDelay == .zero)
+    }
+
+    @Test("settle 窗口先于 durable ack（顺序回归）")
+    func reloadSettlesBeforeWritingAck() async throws {
+        let start = Date()
+        let ack = LockedBox(Wave1AckStamp())
+        let bridge = CaptureOneBridge(
+            reloadSettleDelay: .milliseconds(80),
+            recordReloadAck: { _ in ack.lock.withLock { ack.at = Date() } },
+            appleScriptRunner: { script in
+                if script.contains("System Events") { return "Capture One" }
+                return "1"
+            })
+        try await bridge.reloadMetadata(sessionId: "s")
+        let ackAt = try #require(ack.lock.withLock { ack.at })
+        let elapsed = ackAt.timeIntervalSince(start)
+        #expect(elapsed >= 0.05, "ack 必须在 settle 窗口之后写入（实测 \(elapsed) s）")
+    }
+
     @Test("无选中（脚本回 0）→ 抛 .noSelection，且不写 durable ack")
     func noSelectionDoesNotWriteAck() async {
         let ack = LockedBox(Wave1AckState())
@@ -177,7 +204,7 @@ struct C1BridgeWave1ReloadTests {
 struct C1BridgeWave1SelectionReadTests {
     @Test("只返回存在且绝对路径；不存在的条目被过滤")
     func filtersMissingAndRelativePaths() async throws {
-        let existing = FileManager.default.temporaryDirectory
+        let existing = testTempRoot()
             .appendingPathComponent("gather-c1-\(UUID().uuidString).cr2").path
         #expect(FileManager.default.createFile(atPath: existing, contents: Data()))
         defer { try? FileManager.default.removeItem(atPath: existing) }

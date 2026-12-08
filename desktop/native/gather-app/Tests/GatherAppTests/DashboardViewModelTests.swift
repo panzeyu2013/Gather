@@ -399,7 +399,7 @@ struct DashboardViewModelTests {
             jobAPI: jobStub
         )
         let apiViewModel = DashboardViewModel(provider: provider)
-        let directory = NSTemporaryDirectory() + "/gather-dir-create-" + UUID().uuidString
+        let directory = testTempPath() + "/gather-dir-create-" + UUID().uuidString
         try FileManager.default.createDirectory(
             atPath: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: directory) }
@@ -470,7 +470,7 @@ struct DashboardViewModelTests {
     // 扫描范围由 job checkpoint["requestedPaths"] 显式携带本次选中集合。
     @Test func fileImportKeepsSourcePathEmptyAndPersistsRequestedPaths() async throws {
         let (provider, _) = try makeLiveProvider()
-        let dir = NSTemporaryDirectory() + "/gather-file-import-" + UUID().uuidString
+        let dir = testTempPath() + "/gather-file-import-" + UUID().uuidString
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: dir) }
         let a = dir + "/a.jpg"

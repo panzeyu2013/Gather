@@ -3,6 +3,7 @@
 // 只测备份服务（VACUUM INTO + 校验 + SHA-256 + sidecar），不测恢复/诊断。
 import Foundation
 import Testing
+import GatherTestSupport
 @testable import GatherProtocol
 @testable import GatherPersistence
 @testable import GatherApplication
@@ -17,7 +18,7 @@ struct BackupPerfTests {
     // 手动条件：GATHER_BACKUP_PERF=1 swift test --filter BackupPerf
     @Test(.enabled(if: backupPerfEnabled))
     func twoGigabyteBackupWithinBudget() async throws {
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-b0-perf-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }

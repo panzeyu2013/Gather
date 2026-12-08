@@ -31,7 +31,7 @@ private final class ChangeBox: @unchecked Sendable {
 struct DirectoryWatcherTests {
     @Test("新文件触发父目录回调，eventId 可用于续传")
     func deliversDirectoryChange() async throws {
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-watch-" + UUID().uuidString, isDirectory: true).path
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         defer {

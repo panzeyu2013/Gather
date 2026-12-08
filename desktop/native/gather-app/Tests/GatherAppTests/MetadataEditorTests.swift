@@ -339,7 +339,7 @@ struct MetadataDualSourceConflictUITests {
     ) throws -> LiveFixture {
         let db = try makeTestDB()
         let session = try SessionRepo(connection: db).create(name: "dual", source: "test")
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-dual-live-(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let photoURL = dir.appendingPathComponent("IMG_DUAL.jpg")

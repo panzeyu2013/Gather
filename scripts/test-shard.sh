@@ -25,6 +25,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# 默认把本轮运行的一次性写入面搬进一次性内存卷（与 scripts/test.sh 同口径；参考 dsh-chamber）。
+# --dry-run / --self-test / --help 只打印或自测，不建卷；GATHER_TEST_RAM=0 回退真实 $TMPDIR。
+if [ "${GATHER_TEST_RAM_INHERITED:-0}" != "1" ] && [ "${GATHER_TEST_RAM:-1}" != "0" ]; then
+    case " $* " in
+        *" --dry-run "*|*" --self-test "*|*" -h "*|*" --help "*) ;;
+        *) exec python3 "$ROOT/scripts/lib/test_ram.py" "$0" "$@" ;;
+    esac
+fi
 
 usage() {
     # 标记行定界（>>> usage/<<< usage），不依赖固定 sed 行号。
@@ -525,14 +533,26 @@ fi
 command -v swift >/dev/null 2>&1 \
     || die "缺少 swift（macOS 需安装 Xcode 或 Command Line Tools）"
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/gather-shard-XXXXXX")"
+# 与 profile-tests.sh 同因：TempHygiene 会清 gather-*，分片工作目录改用 .gather- 前缀。
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/.gather-shard-XXXXXX")"
 KEEP=0
+# 内存卷会随督导退出卸载：保留日志时先复制到 .gather/（gitignored），再报可用路径。
 cleanup() {
-    if [ "$KEEP" = 1 ] || [ "${SHARD_KEEP:-0}" = "1" ]; then
-        echo "分片日志保留: ${WORK}（清理：rm -rf ${WORK}）" >&2
-    else
+    if [ "$KEEP" != 1 ] && [ "${SHARD_KEEP:-0}" != "1" ]; then
         rm -rf "$WORK"
+        return 0
     fi
+    if [ -n "${GATHER_TEST_RAM_ROOT:-}" ]; then
+        local durable
+        durable="$ROOT/.gather/shard-logs/$(date +%Y%m%d-%H%M%S)-$$"
+        if mkdir -p "$durable" && cp -R "$WORK"/. "$durable"/ 2>/dev/null; then
+            echo "分片日志保留: ${durable}（内存卷已卸载；清理：rm -rf ${durable}）" >&2
+            return 0
+        fi
+        echo "分片日志保留失败（内存卷即将卸载）：${WORK}" >&2
+        return 0
+    fi
+    echo "分片日志保留: ${WORK}（清理：rm -rf ${WORK}）" >&2
 }
 trap cleanup EXIT
 
@@ -597,7 +617,7 @@ while [ "$shard" -lt "$SHARDS" ]; do
 done
 if [ "$FAILED" -ne 0 ]; then
     KEEP=1
-    echo "test-shard.sh: 有分片失败（日志保留在 ${WORK}）" >&2
+    echo "test-shard.sh: 有分片失败" >&2
     exit 1
 fi
 echo "全部分片通过（$SHARDS 片，合计 ${TOTAL_SECONDS}s）"

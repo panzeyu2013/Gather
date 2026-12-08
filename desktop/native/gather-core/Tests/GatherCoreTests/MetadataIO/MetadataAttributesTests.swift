@@ -15,6 +15,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import GatherAnalysis
 import GatherProtocol
+import GatherTestSupport
 @testable import GatherMetadataIO
 
 /// 夹具在测试内用 ImageIO 生成，不依赖仓库二进制文件。
@@ -98,7 +99,7 @@ struct MetadataAttributesTests {
 
     @Test("JPEG 内嵌往返：四字段写完 ImageIO 读得回（写后校验不会回滚）")
     func embeddedJPEGRoundTrip() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-wave5-embedded-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -248,7 +249,7 @@ struct MetadataEmbeddedGeoDateTests {
 
     @Test("真实 JPEG：内嵌写 GPS 后 ImageIO 读得回（无相机 GPS 时不与原生值冲突）")
     func embeddedGPSRoundTripThroughImageIO() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-b7-geo-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -70,8 +70,10 @@ extension CaptureOneBridge {
                 "unexpected reload metadata report: \(output)")
         }
         guard reloaded > 0 else { throw CaptureOneBridgeError.noSelection }
-        // C1 需要一个短暂窗口读取 XMP；只有脚本成功且确有变体被重载才写入 durable ack。
-        try await Task.sleep(for: .milliseconds(500))
+        // C1 需要一个短暂窗口读取 XMP；窗口由 reloadSettleDelay 注入（生产 500 ms，
+        // 测试 .zero）。等待必须发生在 ack 之前——否则 confirm/finalize 会在 C1 尚未
+        // 重新读取时推进。
+        try await Task.sleep(for: reloadSettleDelay)
         try recordReloadAck(sessionId)
     }
 

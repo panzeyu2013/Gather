@@ -239,7 +239,7 @@ struct LiveMetadataGeoDateWiringTests {
     ) throws -> Fixture {
         let db = try makeTestDB()
         let session = try SessionRepo(connection: db).create(name: "geo-date", source: "test")
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-geodate-live-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var inputs: [PhotoAddInput] = []

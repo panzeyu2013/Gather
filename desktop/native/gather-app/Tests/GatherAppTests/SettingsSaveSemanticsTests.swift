@@ -180,7 +180,7 @@ struct SettingsSaveSemanticsTests {
 
     @Test("模型扩展名错误同样走固定模板：en 含 .onnx 且无 CJK（R5-P1-1）")
     func unsupportedExtensionLocalizesInEnglish() throws {
-        let url = URL(fileURLWithPath: NSTemporaryDirectory())
+        let url = URL(fileURLWithPath: testTempPath())
             .appendingPathComponent("gather-\(UUID().uuidString).onnx")
         try Data([0x00]).write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -249,7 +249,7 @@ struct SettingsSaveSemanticsTests {
 
     @Test("廉价校验：垃圾 .mlmodelc 包（存在 + 扩展名合法）放行，不做加载/哈希")
     func junkModelPackageIsAcceptedWithoutLoading() async throws {
-        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = URL(fileURLWithPath: testTempPath())
             .appendingPathComponent("gather-junk-\(UUID().uuidString).mlmodelc", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try Data([0x00]).write(to: dir.appendingPathComponent("model.mil"))
@@ -288,7 +288,7 @@ struct SettingsSaveSemanticsTests {
 
     @Test("廉价校验：扩展名不是 .mlmodel/.mlmodelc → 固定模板拒绝")
     func unsupportedExtensionIsRejected() throws {
-        let url = URL(fileURLWithPath: NSTemporaryDirectory())
+        let url = URL(fileURLWithPath: testTempPath())
             .appendingPathComponent("gather-\(UUID().uuidString).onnx")
         try Data([0x00]).write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -300,7 +300,7 @@ struct SettingsSaveSemanticsTests {
 
     @Test("廉价校验：空目录 .mlmodelc 按『模型不存在』拒绝（core 指纹为空语义）")
     func emptyModelDirectoryIsRejected() throws {
-        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = URL(fileURLWithPath: testTempPath())
             .appendingPathComponent("gather-empty-\(UUID().uuidString).mlmodelc", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -312,11 +312,11 @@ struct SettingsSaveSemanticsTests {
 
     @Test("廉价校验：软链解析后合法路径放行（指向真实 .mlmodelc 目录）")
     func symlinkToModelDirectoryIsAccepted() throws {
-        let target = URL(fileURLWithPath: NSTemporaryDirectory())
+        let target = URL(fileURLWithPath: testTempPath())
             .appendingPathComponent("gather-target-\(UUID().uuidString).mlmodelc", isDirectory: true)
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
         try Data([0x00]).write(to: target.appendingPathComponent("coremldata.bin"))
-        let link = URL(fileURLWithPath: NSTemporaryDirectory())
+        let link = URL(fileURLWithPath: testTempPath())
             .appendingPathComponent("gather-link-\(UUID().uuidString).mlmodelc")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
         defer {

@@ -155,7 +155,7 @@ struct AITriageImportTriggerTests {
 
     @Test("AppImport 加照片到已有工作区 → afterAdd 收到 sessionId")
     func importIntoSessionInvokesAfterAdd() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-ai-triage-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }

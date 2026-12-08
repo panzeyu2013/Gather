@@ -93,6 +93,7 @@ public final class CaptureOneBridge: CaptureOneBridging, @unchecked Sendable {
         set { sharedStorage.current = newValue }
     }
 
+    let reloadSettleDelay: Duration
     let recordReloadAck: (String) throws -> Void
     /// AppleScript 执行接缝（nil = 真跑 osascript）。
     ///
@@ -110,13 +111,17 @@ public final class CaptureOneBridge: CaptureOneBridging, @unchecked Sendable {
     ///   写库语义）；测试可注入空实现/闭包。B8.3b-2b 起不再接收命令面。
     /// - Parameter appleScriptRunner：AppleScript 执行接缝（仅测试注入）。
     /// - Parameter isC1Installed：本机是否安装 Capture One（默认走进程级快照）。
+    /// - Parameter reloadSettleDelay：脚本成功后等待 C1 读取 XMP 的窗口（生产默认 500 ms；
+    ///   注入 appleScriptRunner 的测试传 .zero，避免每个用例白等半秒）。
     /// - Parameter writtenPhotoPaths：本会话已写盘照片路径（默认不起作用 = 旧行为）。
     public init(
+        reloadSettleDelay: Duration = .milliseconds(500),
         recordReloadAck: @escaping (String) throws -> Void = { _ in },
         appleScriptRunner: (@Sendable (String) async throws -> String)? = nil,
         isC1Installed: (() -> Bool)? = nil,
         writtenPhotoPaths: @escaping (String) throws -> [String] = { _ in [] }
     ) {
+        self.reloadSettleDelay = reloadSettleDelay
         self.recordReloadAck = recordReloadAck
         self.appleScriptRunner = appleScriptRunner
         self.isC1Installed = isC1Installed ?? { C1Installation.isInstalled() }

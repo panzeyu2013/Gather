@@ -15,6 +15,7 @@
 
 import Foundation
 import Testing
+import GatherTestSupport
 @testable import GatherProtocol
 @testable import GatherPersistence
 @testable import GatherAnalysis
@@ -47,7 +48,7 @@ private struct MutationFixture {
             VALUES (?, '', 'draft', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
             """).run([.text(sessionId)])
 
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-2b2-mutation-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let photoPath = root.appendingPathComponent("IMG_1.jpg").path

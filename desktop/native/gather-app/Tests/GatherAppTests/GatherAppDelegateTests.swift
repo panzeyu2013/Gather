@@ -28,7 +28,7 @@ import GatherTestSupport
 @MainActor
 struct GatherAppDelegateTests {
     @Test func deepLinkFiltersFilesAndDeduplicates() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-deeplink-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -52,7 +52,7 @@ struct GatherAppDelegateTests {
     }
 
     @Test func finderFileURLIsAcceptedAndDirectoryIsExpanded() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-file-url-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -70,7 +70,7 @@ struct GatherAppDelegateTests {
 
     /// 扩展名匹配大小写不敏感（.JPG）；不存在的路径被过滤。
     @Test func deepLinkAcceptsUppercaseExtensionAndDropsMissingPaths() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-deeplink-case-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -93,7 +93,7 @@ struct GatherAppDelegateTests {
     /// importFiles 成功建库后 post importCompleted，userInfo 携带
     /// sessionId/failedCount/addedCount（RootView 导航 + Toast 契约）。
     @Test func importFilesPostsImportCompletedWithCounts() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-import-completed-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -147,7 +147,7 @@ struct GatherAppDelegateTests {
 
     /// P1-1：目录导入必须建出带 sourcePath 的目录工作区，否则之后无法重扫/摄取。
     @Test func importDirectoryCreatesWorkspaceWithSourcePath() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-import-dir-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -171,7 +171,7 @@ struct GatherAppDelegateTests {
 
     /// P1-1：多文件导入保持 path-scope（source_path 为空），根只能由用户显式设置。
     @Test func importMultipleFilesStaysPathScope() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-import-files-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -196,7 +196,7 @@ struct GatherAppDelegateTests {
 
     /// P1-2：建库失败必须 post importFailed，而不是只写日志。
     @Test func importFailurePostsVisibleNotification() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-import-failed-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -235,7 +235,7 @@ struct GatherAppDelegateTests {
     /// C1 文件统一入口：capture-one 来源标 + 「Capture One 文件」来源标签 +
     /// 判断数据按导入路径集合调度落库（三个 C1 入口共用同一份语义）。
     @Test func captureOneImportEntryMarksSourceAndSchedulesJudgements() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-c1-entry-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -291,7 +291,7 @@ struct GatherAppDelegateTests {
 
     /// 普通本地导入不触发 C1 判断通道（source=local、无判断调度）。
     @Test func localImportDoesNotTouchC1Judgements() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-local-entry-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -361,7 +361,7 @@ struct GatherAppDelegateTests {
 @MainActor
 struct GatherDeepLinkCaptureOneSourceTests {
     private func makePhoto(_ name: String) throws -> (directory: URL, url: URL) {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-c1-deeplink-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let photo = directory.appendingPathComponent(name)

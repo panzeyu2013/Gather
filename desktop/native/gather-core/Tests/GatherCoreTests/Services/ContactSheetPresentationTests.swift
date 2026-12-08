@@ -7,6 +7,7 @@ import Testing
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+import GatherTestSupport
 @testable import GatherProtocol
 @testable import GatherApplication
 
@@ -131,7 +132,7 @@ struct ContactSheetPresentationTests {
 
     @Test("带元数据的联系表：照常出页，且多行 caption 不压图")
     func rendersWithMetadata() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-sheet-meta-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -166,7 +167,7 @@ struct ContactSheetPresentationTests {
 
     @Test("默认 fields：版式与升级前一致（captionHeight 仍 18）")
     func defaultLayoutUnchanged() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-sheet-default-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -255,7 +256,7 @@ struct ContactSheetPresentationTests {
 
     @Test("画廊产物：data.json v2 + index 叠星条/色标 + proof 有星级与评论")
     func galleryArtifacts() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-gallery-v2-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -304,7 +305,7 @@ struct ContactSheetPresentationTests {
 
     @Test("proof 页 fail-closed / 到期只读守卫（Wave4a-C1/C2）")
     func proofPageFailClosedGuards() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-gallery-guards-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -2,7 +2,7 @@
 // TS 源: desktop/src/main/services/metadata/metadata-fingerprint.ts（算法逐字移植）
 // 纯逻辑：指纹字符串拼接规则与 TS 完全一致（`${size}:${round(mtimeMs)}:${sha256hex}`），
 // 文件读取经 tsStat / Data(contentsOf:) 直接走真实文件系统（TS 测试同款真实临时文件）。
-// crypto sha256 → SHA256（FIPS 180-4 纯 Swift 实现，GatherPersistence/Database/SHA256.swift）。
+// crypto sha256 → FileHasher.sha256Hex（macOS CryptoKit，Linux 回退纯 Swift SHA256）。
 
 import Foundation
 import GatherProtocol
@@ -18,8 +18,7 @@ public enum MetadataFingerprint {
             throw MetadataFingerprintError.statFailed(filePath)
         }
         let content = try Data(contentsOf: URL(fileURLWithPath: filePath))
-        let digest = SHA256.hash(content)
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        let hex = FileHasher.sha256Hex(content)
         return "\(info.size):\(Int64(info.mtimeMs.rounded())):\(hex)"
     }
 
@@ -30,8 +29,7 @@ public enum MetadataFingerprint {
             throw MetadataFingerprintError.statFailed(filePath)
         }
         let content = try Data(contentsOf: URL(fileURLWithPath: filePath))
-        let digest = SHA256.hash(content)
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        let hex = FileHasher.sha256Hex(content)
         return "\(info.size):\(Int64(info.mtimeMs.rounded())):\(hex)"
     }
 

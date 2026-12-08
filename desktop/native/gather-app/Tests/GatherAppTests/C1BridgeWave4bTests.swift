@@ -28,7 +28,7 @@ struct C1BridgeWave4bPreselectTests {
         written: @escaping (String) throws -> [String] = { _ in [] }
     ) -> CaptureOneBridge {
         CaptureOneBridge(
-            recordReloadAck: { sessionId in ack.lock.withLock { ack.items.append(sessionId) } },
+            reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.items.append(sessionId) } },
             appleScriptRunner: { script in
                 scripts.lock.withLock { scripts.items.append(script) }
                 if script.contains("System Events") { return "Capture One" }
@@ -101,7 +101,7 @@ struct C1BridgeWave4bSelectionFallbackTests {
 
     @Test("G3 畸形行计数进快照（不再静默丢弃）")
     func malformedLinesAreCounted() async throws {
-        let bridge = CaptureOneBridge(appleScriptRunner: { script in
+        let bridge = CaptureOneBridge(reloadSettleDelay: .zero, appleScriptRunner: { script in
             if script.contains("System Events") { return "Capture One" }
             return "P/no-such-file.cr2\tR3\tT0\tK1\nBROKEN\n"
         })
@@ -499,7 +499,7 @@ private struct Wave7CaptureOneBridge: CaptureOneBridging {
 @MainActor
 struct C1DashboardCaptureOneEntryTests {
     private func makePhoto() throws -> URL {
-        let url = FileManager.default.temporaryDirectory
+        let url = testTempRoot()
             .appendingPathComponent("wave7-dash-\(UUID().uuidString).jpg")
         try Data("jpeg-fixture".utf8).write(to: url)
         return url

@@ -31,7 +31,7 @@ struct MetadataTemplateServiceIOTests {
 
     private func makeFixture() throws -> Fixture {
         let db = try makeTestDB()
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-template-io-\(UUID().uuidString)", isDirectory: true).path
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let sessionId = "s-\(UUID().uuidString)"

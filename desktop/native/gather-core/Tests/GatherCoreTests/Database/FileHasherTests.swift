@@ -8,6 +8,7 @@
 
 import Foundation
 import Testing
+import GatherTestSupport
 #if canImport(CryptoKit)
 import CryptoKit
 #endif
@@ -30,7 +31,7 @@ struct FileHasherTests {
     }
 
     private func writeTemp(_ bytes: [UInt8]) throws -> URL {
-        let url = FileManager.default.temporaryDirectory
+        let url = testTempRoot()
             .appendingPathComponent("gather-filehasher-\(UUID().uuidString).bin")
         try Data(bytes).write(to: url)
         return url
@@ -111,8 +112,29 @@ struct FileHasherTests {
         }
     }
 
+    @Test func dataHashHelperMatchesVectorsAndPureSwift() throws {
+        // sha256Hex 是大块数据（XMP 内容指纹等）的 CryptoKit 快路径：与纯 Swift
+        // 一次性实现必须逐字节一致，且覆盖 padding 边界与 1 MiB 大输入。
+        #expect(FileHasher.sha256Hex(Data())
+            == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        #expect(FileHasher.sha256Hex(Data("abc".utf8))
+            == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        for length in [0, 1, 2, 3, 26, 55, 56, 57, 63, 64, 65, 119, 120, 1023, 1024, 1025, 1024 * 1024] {
+            let bytes = pseudoRandomBytes(count: length)
+            let actual = FileHasher.sha256Hex(Data(bytes))
+            #expect(actual == pureSwiftHex(bytes), "length \(length)：sha256Hex 与纯 Swift 不一致")
+            #expect(actual.count == 64)
+            #expect(actual == actual.lowercased())
+        }
+        // 内存数据与文件路径两条入口必须同输出（同一算法、同一 hex 编码）。
+        let bytes = pseudoRandomBytes(count: 1025)
+        let url = try writeTemp(bytes)
+        defer { try? FileManager.default.removeItem(at: url) }
+        #expect(FileHasher.sha256Hex(Data(bytes)) == (try FileHasher.sha256File(url.path)))
+    }
+
     @Test func missingFileThrowsInsteadOfReturningEmpty() {
-        let missing = FileManager.default.temporaryDirectory
+        let missing = testTempRoot()
             .appendingPathComponent("gather-filehasher-missing-\(UUID().uuidString).bin")
         #expect(throws: (any Error).self) {
             _ = try FileHasher.sha256File(missing.path)

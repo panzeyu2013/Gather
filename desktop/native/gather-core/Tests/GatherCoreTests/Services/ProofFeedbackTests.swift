@@ -57,7 +57,7 @@ struct ProofFeedbackTests {
     private static let submitted = "2026-10-29T12:00:00.000Z"
 
     private func makeSession(_ db: DBConnection) throws -> String {
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-proof-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         let session = try SessionRepo(connection: db).create(

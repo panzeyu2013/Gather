@@ -14,7 +14,7 @@ import GatherTestSupport
 /// 纯路径夹具根（task-43）：本套的 XMP / mutation 全是内存 fake，
 /// 照片路径不参与任何读盘；去掉每用例建临时目录 + 写占位字节 + 删除的 IO。
 private let semanticFixtureRoot =
-    FileManager.default.temporaryDirectory
+    testTempRoot()
         .appendingPathComponent("gather-semantic-fixture", isDirectory: true).path
 
 /// 内存 XMP：关键词按照片路径存；写/删都由 flush 闭包驱动。

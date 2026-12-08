@@ -18,7 +18,7 @@ import GatherTestSupport
 @Suite("Deep review probes") struct DeepReviewProbeTests {
  func fixture() throws -> (DBConnection,String,URL) {
   let db = try makeTestDB()
-  let root = FileManager.default.temporaryDirectory.appendingPathComponent("gather-deep-" + UUID().uuidString)
+  let root = testTempRoot().appendingPathComponent("gather-deep-" + UUID().uuidString)
   try FileManager.default.createDirectory(at: root.appendingPathComponent("source"), withIntermediateDirectories: true)
   let session = try SessionRepo(connection: db).create(name: "probe", source: "local", sourcePath: root.appendingPathComponent("source").path)
   return (db,session.id,root)

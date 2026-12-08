@@ -104,7 +104,9 @@ public enum S3SigV4 {
     public static let signedHeaderNames = ["host", "x-amz-content-sha256", "x-amz-date"]
 
     public static func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        // S3 签名体可达 MB 级：直接用 CryptoKit（与 FileHasher.sha256Hex 同算法同输出；
+        // 不为一行哈希引入跨模块 import，也避免裸 SHA256 类型歧义）。
+        CryptoKit.SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     public static func hmacSHA256(key: Data, data: Data) -> Data {

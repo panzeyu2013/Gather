@@ -10,7 +10,7 @@ import GatherProtocol
 @Suite("摄取执行")
 struct IngestServiceTests {
     private func makeSource(_ names: [String], contents: [String: String]) throws -> String {
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-ingest-" + UUID().uuidString, isDirectory: true).path
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         for name in names {

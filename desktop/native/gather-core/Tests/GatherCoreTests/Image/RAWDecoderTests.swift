@@ -17,6 +17,7 @@ import Testing
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+import GatherTestSupport
 @testable import GatherApplication
 @testable import GatherProtocol
 @testable import GatherAnalysis
@@ -26,7 +27,7 @@ struct RAWDecoderTests {
 
     /// 生成纯色 JPEG（width×height），orientation 1-8 可选。
     private func makeJPEG(width: Int, height: Int, orientation: Int = 1) throws -> URL {
-        let url = FileManager.default.temporaryDirectory
+        let url = testTempRoot()
             .appendingPathComponent("gather-rawdecoder-\(UUID().uuidString).jpg")
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let context = CGContext(
@@ -85,7 +86,7 @@ struct RAWDecoderTests {
 
     /// 生成纯色 HEIC：HEIF 编码在 macOS 上由 ImageIO 原生提供。
     private func makeHEIC(width: Int, height: Int) throws -> URL {
-        let url = FileManager.default.temporaryDirectory
+        let url = testTempRoot()
             .appendingPathComponent("gather-rawdecoder-\(UUID().uuidString).heic")
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let context = CGContext(
@@ -109,7 +110,7 @@ struct RAWDecoderTests {
     /// 生成最小合法 PSD（v1、RGB、8bit、无图层、未压缩平面数据）。
     /// ImageIO 读 PSD 时给的是**合成扁平图**，与交付稿在 Finder/PS 里看到的一致。
     private func makePSD(width: Int, height: Int) throws -> URL {
-        let url = FileManager.default.temporaryDirectory
+        let url = testTempRoot()
             .appendingPathComponent("gather-rawdecoder-\(UUID().uuidString).psd")
         var data = Data()
         func u16(_ value: UInt16) {
@@ -172,7 +173,7 @@ struct RAWDecoderTests {
             // 每轮都走一次 ImageIO 嗅探/解码失败路径：局部 autoreleasepool 让
             // ImageIO 的自动释放错误对象按轮回收，避免跨轮累积。
             try autoreleasepool {
-                let url = FileManager.default.temporaryDirectory
+                let url = testTempRoot()
                     .appendingPathComponent("gather-rawdecoder-corrupt-\(UUID().uuidString)\(ext)")
                 try Data("not an image at all".utf8).write(to: url)
                 defer { cleanup([url]) }
@@ -300,7 +301,7 @@ struct RAWDecoderTests {
     }
 
     @Test func missingFileThrows() {
-        let missing = FileManager.default.temporaryDirectory
+        let missing = testTempRoot()
             .appendingPathComponent("gather-rawdecoder-missing-\(UUID().uuidString).jpg")
         #expect(throws: RAWDecoderError.self) {
             _ = try RAWDecoder.getDimensions(path: missing.path)
@@ -308,7 +309,7 @@ struct RAWDecoderTests {
     }
 
     @Test func corruptFileThrows() throws {
-        let url = FileManager.default.temporaryDirectory
+        let url = testTempRoot()
             .appendingPathComponent("gather-rawdecoder-corrupt-\(UUID().uuidString).jpg")
         try Data("not a jpeg at all".utf8).write(to: url)
         defer { cleanup([url]) }
@@ -319,7 +320,7 @@ struct RAWDecoderTests {
 
     /// 四象限彩色 JPEG：左上红、右上绿、左下蓝、右下黄（区域解码要验证取到哪一块）。
     private func makeQuadrantJPEG(width: Int, height: Int) throws -> URL {
-        let url = FileManager.default.temporaryDirectory
+        let url = testTempRoot()
             .appendingPathComponent("gather-rawdecoder-quad-\(UUID().uuidString).jpg")
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let context = CGContext(

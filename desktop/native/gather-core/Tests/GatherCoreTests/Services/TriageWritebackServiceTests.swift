@@ -16,7 +16,7 @@ import GatherTestSupport
 /// 因此不再为每个用例建真实临时目录、写占位字节、再删除
 ///（原实现每用例 1 次 mkdir + 1~2 次写 + 1 次 rm）。
 private let triageFixtureRoot =
-    FileManager.default.temporaryDirectory
+    testTempRoot()
         .appendingPathComponent("gather-triage-fixture", isDirectory: true).path
 
 @Suite("triage 写回")

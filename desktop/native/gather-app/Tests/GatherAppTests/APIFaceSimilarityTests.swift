@@ -347,7 +347,7 @@ struct APIFaceTests {
     @Test("modelsStatus：走 FaceInferenceConfig，按文件存在性判定")
     func modelsStatusReadsConfig() async throws {
         let fixture = try FaceSimilarityFixture()
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-b4a-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }

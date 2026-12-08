@@ -7,13 +7,14 @@
 
 import Foundation
 import Testing
+import GatherTestSupport
 @testable import GatherApplication
 
 @Suite("proof 页脚本（JS 级）")
 struct ProofPageScriptTests {
     @Test("proof.js：fail-closed / 到期 / 正常 / 口令门行为（node 驱动）")
     func proofScriptBehaviors() throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-proof-js-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer {

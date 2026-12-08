@@ -46,13 +46,32 @@ public enum FileHasher {
             hasher.update(data: chunk)
         }
         let digest = hasher.finalize()
-        var hex = String()
-        hex.reserveCapacity(64)
-        for byte in digest { hex += String(format: "%02x", byte) }
-        return hex
+        return hexString(digest)
         #else
         let data = try Data(contentsOf: url)
-        return SHA256.hash(data).map { String(format: "%02x", $0) }.joined()
+        return hexString(SHA256.hash(data))
         #endif
+    }
+
+    /// 内存数据哈希（小写 hex）。macOS 走 CryptoKit（≈9.4× 于纯 Swift，342 → 3220 MiB/s，
+    /// 见 sha256File 注释），Linux 无 CryptoKit 时回退同算法的纯 Swift 实现。
+    /// 与 SHA256.hash 输出逐字节一致（同算法），纯 Swift 实现保留给 Linux 与交叉验证。
+    /// 边界：GatherMetadataIO / GatherApplication 的 JPEG scan 段与 S3 签名体已在各自
+    /// 文件直接用 CryptoKit 同算法实现（本 helper 为 internal，不跨模块导出）。
+    static func sha256Hex(_ data: Data) -> String {
+        #if canImport(CryptoKit)
+        var hasher = CryptoKit.SHA256()
+        hasher.update(data: data)
+        return hexString(hasher.finalize())
+        #else
+        return hexString(SHA256.hash(data: data))
+        #endif
+    }
+
+    private static func hexString<D: Sequence>(_ bytes: D) -> String where D.Element == UInt8 {
+        var hex = String()
+        hex.reserveCapacity(64)
+        for byte in bytes { hex += String(format: "%02x", byte) }
+        return hex
     }
 }

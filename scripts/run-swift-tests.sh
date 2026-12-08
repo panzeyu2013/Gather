@@ -7,16 +7,24 @@
 # >>> usage
 #   scripts/run-swift-tests.sh core|app [额外 swift test 参数]
 #   TEST_TIMEOUT=1200  看门狗秒数（默认 1200）
-#   TEST_LOG=<path>    测试输出日志；默认 mktemp，CI 有 $RUNNER_TEMP 时默认
-#                      $RUNNER_TEMP/gather-<core|app>-tests.log（失败可上传）
+#   TEST_LOG=<path>    测试输出日志；默认在 CI 落 $RUNNER_TEMP（失败可上传），本地落
+#                      .gather/test-logs/（内存卷卸载后仍可复核）
 #   TEST_EVENT_STREAM=<path>  有值时追加 swift test --event-stream-output-path
 #                      （Swift Testing 事件流，供剖析/归档；默认不追加，行为不变）
 #   TEST_PARALLEL=1    追加 --parallel（本地排障用；CI 不设，保持串行）
 #   RUN_SWIFT_TESTS_DRY_RUN=1  只打印完整命令不执行（Linux 验证参数装配）
+#   GATHER_TEST_RAM=0  关闭默认内存卷（默认整轮跑在一次性 APFS 内存盘里）
 # <<< usage
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# 默认把本轮运行的一次性写入面搬进一次性内存卷（与 scripts/test.sh 同口径；参考 dsh-chamber）。
+# --help / 只装配命令（RUN_SWIFT_TESTS_DRY_RUN=1）不建卷；GATHER_TEST_RAM=0 回退真实 $TMPDIR。
+if [ "${GATHER_TEST_RAM_INHERITED:-0}" != "1" ] && [ "${GATHER_TEST_RAM:-1}" != "0" ] \
+    && [ "${RUN_SWIFT_TESTS_DRY_RUN:-0}" != "1" ] \
+    && [ "${1:-}" != "-h" ] && [ "${1:-}" != "--help" ]; then
+    exec python3 "$ROOT/scripts/lib/test_ram.py" "$0" "$@"
+fi
 
 usage() {
     # 标记行定界（>>> usage/<<< usage），不依赖固定 sed 行号。
@@ -76,6 +84,10 @@ if [ -n "${TEST_LOG:-}" ]; then
     LOG="$TEST_LOG"
 elif [ -n "${RUNNER_TEMP:-}" ]; then
     LOG="$RUNNER_TEMP/gather-${TARGET}-tests.log"
+elif [ -n "${GATHER_TEST_RAM_ROOT:-}" ]; then
+    # 内存卷随督导退出卸载：默认日志落 .gather/（gitignored），失败后仍可复核。
+    mkdir -p "$ROOT/.gather/test-logs"
+    LOG="$ROOT/.gather/test-logs/gather-${TARGET}-tests-$$.log"
 else
     LOG="$(mktemp "${TMPDIR:-/tmp}/gather-${TARGET}-tests.XXXXXX")"
 fi

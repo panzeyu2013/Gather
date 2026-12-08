@@ -977,7 +977,7 @@ struct ReviewFixTests {
 
     @Test("磁盘缩略图缓存：键含源文件 mtime+size，源文件改动即失效")
     func diskCacheKeyInvalidatesOnSourceChange() throws {
-        let url = FileManager.default.temporaryDirectory
+        let url = testTempRoot()
             .appendingPathComponent("gather-diskcache-\(UUID().uuidString).jpg")
         defer { try? FileManager.default.removeItem(at: url) }
         try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: url)
@@ -996,9 +996,9 @@ struct ReviewFixTests {
 
     @Test("磁盘缓存：写入后可读回、源文件变化即失效（临时目录往返）")
     func diskCacheRoundTrip() throws {
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-thumb-cache-\(UUID().uuidString)")
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-thumb-src-\(UUID().uuidString).jpg")
         defer {
             try? FileManager.default.removeItem(at: dir)

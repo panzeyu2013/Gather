@@ -376,7 +376,7 @@ struct CompositionCore {
         } else if let path = db.storagePath {
             appDir = URL(fileURLWithPath: path).deletingLastPathComponent()
         } else {
-            appDir = FileManager.default.temporaryDirectory.appendingPathComponent("Gather", isDirectory: true)
+            appDir = TemporaryPaths.directory().appendingPathComponent("Gather", isDirectory: true)
         }
         try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
         let maintenanceService = MaintenanceService(

@@ -16,6 +16,7 @@ import Testing
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+import GatherTestSupport
 @testable import GatherApplication
 @testable import GatherProtocol
 @testable import GatherAnalysis
@@ -202,7 +203,7 @@ struct FaceEmbeddingModelTests {
             _ = try FaceEmbeddingModelFactory.make(modelPath: missing, modelVersion: "v1")
         }
         // 存在但不是 CoreML 模型：必须报"格式不支持"，不能悄悄回退 Vision。
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-embed-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -215,7 +216,7 @@ struct FaceEmbeddingModelTests {
 
     @Test func cacheReusesProviderAndInvalidatesOnFileChange() throws {
         let cache = FaceEmbeddingModelFactory.Cache()
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-embed-cache-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }

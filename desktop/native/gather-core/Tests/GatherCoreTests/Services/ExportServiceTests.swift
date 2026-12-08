@@ -48,11 +48,11 @@ private func seedExportPhoto(
 struct ExportServiceTests {
     @Test func copiesOriginalSidecarAndResumesFromCheckpoint() throws {
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-export-source-" + UUID().uuidString, isDirectory: true)
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-export-destination-" + UUID().uuidString, isDirectory: true)
-        let legacyDestination = FileManager.default.temporaryDirectory
+        let legacyDestination = testTempRoot()
             .appendingPathComponent("gather-export-legacy-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         defer {
@@ -121,9 +121,9 @@ struct ExportServiceTests {
 
     @Test func deliveryFingerprintIncludesPhotoIdAndSidecarVersion() throws {
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-fp2-source-" + UUID().uuidString, isDirectory: true)
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-fp2-dest-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -168,9 +168,9 @@ struct ExportServiceTests {
 
     @Test func deliveryFingerprintSeparatesPhotoIdsWithIdenticalContent() throws {
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-fp3-source-" + UUID().uuidString, isDirectory: true)
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-fp3-dest-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -210,9 +210,9 @@ struct ExportServiceTests {
 
     @Test func deliveryFingerprintSeparatesNewDeliveriesFromResumes() throws {
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-fingerprint-source-" + UUID().uuidString, isDirectory: true)
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-fingerprint-dest-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -284,9 +284,9 @@ struct ExportServiceTests {
 
     @Test func previewDescribesOutputsNotSourceList() throws {
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-plan-source-" + UUID().uuidString, isDirectory: true)
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-plan-dest-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -350,9 +350,9 @@ struct ExportServiceTests {
         // 旧实现 preview 另抄一份命名循环（且没有 resume 概念）：已存在的目标文件
         // 会让预览显示改名后缀，而真正的续跑会复用旧名。
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-resume-plan-src-" + UUID().uuidString, isDirectory: true)
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-resume-plan-dst-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -406,7 +406,7 @@ struct ExportServiceTests {
 
     @Test func rejectsExportIntoSourceDirectory() throws {
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-export-source-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: source) }
@@ -436,9 +436,9 @@ struct ExportServiceTests {
 #if canImport(ImageIO)
     @Test func convertsJpegThroughImageIO() throws {
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-export-source-" + UUID().uuidString, isDirectory: true)
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-export-jpeg-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         defer {
@@ -495,9 +495,9 @@ struct ExportServiceTests {
 
     @Test func convertPreservesExifAndIPTC() throws {
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-export-meta-" + UUID().uuidString, isDirectory: true)
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-export-meta-out-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         defer {
@@ -586,9 +586,9 @@ struct ExportServiceTests {
 
     @Test func exportWritesColorSpaceDPIAndSharpening() throws {
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-export-spec-source-" + UUID().uuidString, isDirectory: true)
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-export-spec-out-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         defer {
@@ -667,11 +667,11 @@ struct ExportServiceTests {
     /// 输出锐化真的作用在边缘：白块外侧相邻像素在被锐化后应明显更暗（undershoot）。
     @Test func outputSharpeningIncreasesEdgeContrast() throws {
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-export-sharp-source-" + UUID().uuidString, isDirectory: true)
-        let plainDestination = FileManager.default.temporaryDirectory
+        let plainDestination = testTempRoot()
             .appendingPathComponent("gather-export-sharp-plain-" + UUID().uuidString, isDirectory: true)
-        let sharpDestination = FileManager.default.temporaryDirectory
+        let sharpDestination = testTempRoot()
             .appendingPathComponent("gather-export-sharp-on-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         defer {
@@ -740,9 +740,9 @@ struct ExportServiceTests {
     /// 修复后固定 HH-mm-ss（24h 制），任何 locale 下输出一致。
     @Test func timePlaceholderUsesFixed24HourFormat() throws {
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-export-source-" + UUID().uuidString, isDirectory: true)
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-export-time-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         defer {
@@ -792,7 +792,7 @@ struct ExportServiceTests {
         #expect(!AssetRepo.rawExtensions.contains(".gpr"))
 
         let db = try makeExportDatabase()
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-export-raw-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: destination) }
         let session = try SessionRepo(connection: db).create(
@@ -826,7 +826,7 @@ struct ExportServiceTests {
     /// 顺序随进程哈希种子变化，会让 {counter} 命名与导出计划每次运行都不同。
     @Test func variantGroupingKeepsImportOrderAcrossAssets() throws {
         let db = try makeExportDatabase()
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-export-order-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: destination) }
         let session = try SessionRepo(connection: db).create(
@@ -861,7 +861,7 @@ struct ExportServiceTests {
     /// 预览/计划中。变异验证：删掉 status != "removed" 过滤后旧用例全绿。
     @Test func discardedPhotosAreExcludedFromExport() throws {
         let db = try makeExportDatabase()
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-export-discarded-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: destination) }
         let session = try SessionRepo(connection: db).create(
@@ -893,7 +893,7 @@ struct ExportServiceTests {
     /// keep 进计划，reject / 未决策 / 已移除都不进；预览与执行同源。
     @Test func filteredScopeExportsOnlyKeepDecisions() throws {
         let db = try makeExportDatabase()
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-export-filtered-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: destination) }
         let session = try SessionRepo(connection: db).create(
@@ -974,7 +974,7 @@ struct ExportServiceTests {
     /// 变异验证：删掉 .all 的早退分支后旧用例全绿（.all 退化成 .preferred）。
     @Test func variantPolicyAllExportsEveryVariant() throws {
         let db = try makeExportDatabase()
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-export-all-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: destination) }
         let session = try SessionRepo(connection: db).create(
@@ -1002,9 +1002,9 @@ struct ExportServiceTests {
 
     @Test func resumeWithMatchingSidecarVersionStillSkips() throws {
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-skip-source-" + UUID().uuidString, isDirectory: true)
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-skip-dest-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -1058,11 +1058,11 @@ struct ExportServiceTests {
 
     @Test func cancellingOneRunDoesNotAffectAnotherForSameSession() throws {
         let db = try makeExportDatabase()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-cancel-source-" + UUID().uuidString, isDirectory: true)
-        let destA = FileManager.default.temporaryDirectory
+        let destA = testTempRoot()
             .appendingPathComponent("gather-cancel-a-" + UUID().uuidString, isDirectory: true)
-        let destB = FileManager.default.temporaryDirectory
+        let destB = testTempRoot()
             .appendingPathComponent("gather-cancel-b-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: destA, withIntermediateDirectories: true)
@@ -1141,9 +1141,9 @@ struct ExportOrientationTests {
     @Test("源 orientation=6 转码后输出必须 upright（1 或缺省）")
     func convertBakesOrientation() throws {
         let db = try makeTestDB()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-orient-src-" + UUID().uuidString, isDirectory: true)
-        let destination = FileManager.default.temporaryDirectory
+        let destination = testTempRoot()
             .appendingPathComponent("gather-orient-dst-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)

@@ -234,7 +234,7 @@ GatherSessionPage(page: .culling, workspace: workspace, subtitle: l10n("挑片�
 #   ButtonRenderTests        —— 离屏渲染采样：prominent 填充必须等于对应 token、
 #                               secondary 不得带品牌色、标签对比度达标
 #   ThemeContrastTests       —— 文字 4.5:1 与控件边界 3:1（1.4.11）
-swift test --package-path desktop/native/gather-app --no-parallel \
+./scripts/test.sh app --no-parallel \
   --filter 'ButtonStylePolicyTests|ButtonRenderTests|ThemeContrastTests' \
   --disable-sandbox \
   --cache-path desktop/native/gather-app/.build/shared-cache \
@@ -251,8 +251,7 @@ swift test --package-path desktop/native/gather-app --no-parallel \
 ./scripts/check-design-system.sh --warn-only
 
 # 对比度回归（浅/深/高对比）
-CLANG_MODULE_CACHE_PATH=/private/tmp/gather-clang-module-cache \
-  swift test --package-path desktop/native/gather-app --no-parallel \
+./scripts/test.sh app --no-parallel \
   --filter ThemeContrastTests \
   --disable-sandbox \
   --cache-path desktop/native/gather-app/.build/shared-cache \

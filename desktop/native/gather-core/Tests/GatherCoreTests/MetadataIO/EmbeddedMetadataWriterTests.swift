@@ -11,6 +11,7 @@ import UniformTypeIdentifiers
 import GatherApplication
 import GatherProtocol
 import GatherAnalysis
+import GatherTestSupport
 @testable import GatherMetadataIO
 
 private func embeddedFixtureJPEG(iptc: [String: Any]? = nil) throws -> Data {
@@ -85,7 +86,7 @@ struct EmbeddedMetadataWriterTests {
 
     @Test("端到端：写 caption/creator/city + 清空旧 IPTC，scan 哈希不变")
     func writesAndClearsDescriptive() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-embedded-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -131,7 +132,7 @@ struct EmbeddedMetadataWriterTests {
 
     @Test("头部备份可还原：restore 后元数据回到原值、像素不变")
     func restoresHeaderBackup() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-embedded-restore-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -169,7 +170,7 @@ struct EmbeddedMetadataWriterTests {
 
     @Test("清空 location / intellectualGenre：IIM 2:27 与 2:4 必须一起消失，回读为 nil")
     func clearsLocationAndGenre() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-embedded-clear-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -211,7 +212,7 @@ struct EmbeddedMetadataWriterTests {
 
     @Test("空属性集拒绝写入（不制造空 XMP 段）")
     func rejectsEmptyAttributes() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-embedded-empty-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }

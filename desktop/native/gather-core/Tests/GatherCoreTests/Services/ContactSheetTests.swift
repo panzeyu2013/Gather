@@ -6,6 +6,7 @@ import Testing
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+import GatherTestSupport
 @testable import GatherApplication
 
 private func makeTestJPEG(at path: String, width: Int = 40, height: Int = 30) throws {
@@ -38,7 +39,7 @@ struct ContactSheetTests {
 
     @Test("渲染：3 张图 → 单页 PDF，页数与文件头正确")
     func renderThreePhotos() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-contact-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -65,7 +66,7 @@ struct ContactSheetTests {
 
     @Test("渲染：缺图只留空框，不中断整本；21 张 → 2 页")
     func renderWithMissingImage() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-contact-miss-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -88,7 +89,7 @@ struct ContactSheetTests {
 
     @Test("空集合也产出可打开的 1 页 PDF（交付包不留空文件）")
     func renderEmpty() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-contact-empty-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }

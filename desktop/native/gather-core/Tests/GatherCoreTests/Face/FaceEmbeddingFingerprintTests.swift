@@ -11,6 +11,7 @@
 import Foundation
 import Testing
 import CoreML
+import GatherTestSupport
 @testable import GatherApplication
 @testable import GatherProtocol
 @testable import GatherAnalysis
@@ -22,7 +23,7 @@ struct FaceEmbeddingFingerprintTests {
         let root: URL
 
         init() throws {
-            root = FileManager.default.temporaryDirectory
+            root = testTempRoot()
                 .appendingPathComponent("gather-mlmodelc-\(UUID().uuidString).mlmodelc")
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             // 规格文件与权重文件分开：权重在包内子目录里（真实 .mlmodelc 布局）。
@@ -198,7 +199,7 @@ struct FaceEmbeddingFingerprintTests {
         // 不写真实 home（沙箱/只读 home 会失败）：在临时目录建唯一目录，
         // 输入仍以 "~/" 开头，用「从 home 走 ../ 到临时目录」的相对路径构造 ——
         // 只有 ~ 展开生效才能命中文件；断言与回归意图保持不变。
-        let dir = FileManager.default.temporaryDirectory
+        let dir = testTempRoot()
             .appendingPathComponent("gather-tilde-probe-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }

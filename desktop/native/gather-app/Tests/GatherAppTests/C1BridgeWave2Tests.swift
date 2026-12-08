@@ -129,7 +129,7 @@ private func makeWave2Bridge(
     scriptOutput: @escaping @Sendable (String) throws -> String
 ) -> CaptureOneBridge {
     CaptureOneBridge(
-        recordReloadAck: { _ in },
+        reloadSettleDelay: .zero, recordReloadAck: { _ in },
         appleScriptRunner: { script in
             if script.contains("System Events") { return "Capture One" }
             return try scriptOutput(script)
@@ -140,7 +140,7 @@ private func makeWave2Bridge(
 struct C1BridgeWave2SnapshotTests {
     @Test("只保留存在且绝对路径的条目；畸形行被忽略；同路径多 variant 保留多条判断")
     func buildsSnapshotFromExistingPaths() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
         let a = directory.appendingPathComponent("gather-c1-\(UUID().uuidString).cr2").path
         let b = directory.appendingPathComponent("gather-c1-\(UUID().uuidString) 中文.cr2").path
         #expect(FileManager.default.createFile(atPath: a, contents: Data()))

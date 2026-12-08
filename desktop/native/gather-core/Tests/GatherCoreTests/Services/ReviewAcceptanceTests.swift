@@ -14,7 +14,7 @@ import GatherTestSupport
 struct FullScanProbeTests {
  func fixture() throws -> (DBConnection, String, ExportService, URL, ExportOptions) {
   let db = try makeTestDB()
-  let root = FileManager.default.temporaryDirectory.appendingPathComponent("gather-probe-" + UUID().uuidString)
+  let root = testTempRoot().appendingPathComponent("gather-probe-" + UUID().uuidString)
   let source = root.appendingPathComponent("source")
   try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
   let photo = source.appendingPathComponent("sample.jpg"); try Data("photo".utf8).write(to: photo)

@@ -161,9 +161,9 @@ public enum ExportPostCommandRunner {
             }
         }
 
-        let stdoutURL = FileManager.default.temporaryDirectory
+        let stdoutURL = TemporaryPaths.directory()
             .appendingPathComponent("gather-post-command-out-" + UUID().uuidString)
-        let stderrURL = FileManager.default.temporaryDirectory
+        let stderrURL = TemporaryPaths.directory()
             .appendingPathComponent("gather-post-command-err-" + UUID().uuidString)
         guard FileManager.default.createFile(atPath: stdoutURL.path, contents: nil),
               FileManager.default.createFile(atPath: stderrURL.path, contents: nil),

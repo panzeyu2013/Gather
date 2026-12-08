@@ -68,11 +68,16 @@ decisions back through metadata.
 # Local only. Core: parallel main batch + serial batch for process-global
 # logger/DB-threshold suites. App: parallel (NSWindow/KVO SIGSEGV fixed 2026-10-29).
 # CI runs these suites serially — see the note below.
-CLANG_MODULE_CACHE_PATH=/private/tmp/gather-clang-module-cache ./scripts/test.sh core
-CLANG_MODULE_CACHE_PATH=/private/tmp/gather-clang-module-cache ./scripts/test.sh app
+./scripts/test.sh core
+./scripts/test.sh app
 
 # Or both: ./scripts/test.sh all
 ```
+
+All four test entries default to a disposable APFS RAM volume: `$TMPDIR`,
+`GATHER_TEMP_ROOT` and the clang module cache live in memory; `.build` and the
+model compile cache stay on disk (incremental). Set `GATHER_TEST_RAM=0` to opt
+out for one run.
 
 The split is implemented in `scripts/test.sh` (local parallel main batch plus a
 serial batch for tests that touch process-global logger/SQLite state). CI runs
@@ -84,9 +89,11 @@ diagnostic command; the separate test-runtime audit document was removed in the
 2026-11-18 docs cleanup.
 
 The default suites are correctness-only. Quality/recall/F1 baselines and
-CoreML/Vision integration are opt-in and run manually (the scheduled nightly
-workflow was removed on 2026-10-29); they are not in the PR loop. Normal tests
-never assemble the `.app` bundle.
+CoreML/Vision model inference are opt-in and run manually (the scheduled nightly
+workflow was removed on 2026-10-29); they are not in the PR loop. Note: the
+FaceKwService.analyze integration tests do run by default and may compile the
+bundled SFace model once via the `.build` model cache (see docs/design/
+coreml-cache-analysis-2026-12-08.md). Normal tests never assemble the `.app` bundle.
 
 ### Build a macOS application bundle
 

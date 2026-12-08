@@ -24,6 +24,7 @@ import Testing
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+import GatherTestSupport
 @testable import GatherAnalysis
 @testable import GatherProtocol
 
@@ -45,7 +46,7 @@ struct RAWDecoderEmbeddedPreviewTests {
         embedThumbnail: Bool = true,
         ext: String = "jpg"
     ) throws -> URL {
-        let url = FileManager.default.temporaryDirectory
+        let url = testTempRoot()
             .appendingPathComponent("gather-rawdecoder-embedded-\(UUID().uuidString).\(ext)")
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let context = CGContext(

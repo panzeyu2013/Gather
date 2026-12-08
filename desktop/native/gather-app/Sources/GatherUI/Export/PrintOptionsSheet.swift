@@ -10,6 +10,7 @@
 // 已有打印进行中时必须给明确提示，不静默吞掉、不并排打开两个打印面板。
 import AppKit
 import SwiftUI
+import GatherProtocol
 
 struct PrintOptionsSheet: View {
     /// 多页排版的照片（调用方按页内顺序给；单图模式用 currentItem）。
@@ -359,7 +360,7 @@ struct PrintOptionsSheet: View {
 
     /// 收集面板选项 → 端口请求（临时 PDF 路径由这里分配）。
     private func makeRequest() -> PrintJobRequest {
-        let outputPath = FileManager.default.temporaryDirectory
+        let outputPath = TemporaryPaths.directory()
             .appendingPathComponent("Gather-Print-\(UUID().uuidString).pdf").path
         return PrintJobRequest(
             options: makeOptions(),
@@ -369,7 +370,7 @@ struct PrintOptionsSheet: View {
 
     /// 打印结束后清理临时 PDF；只删自己分配在系统临时目录里的文件。
     private func cleanupTemporaryOutput(at path: String) {
-        let temp = FileManager.default.temporaryDirectory.path
+        let temp = TemporaryPaths.directory().path
         guard path.hasPrefix(temp) else { return }
         do {
             try FileManager.default.removeItem(atPath: path)

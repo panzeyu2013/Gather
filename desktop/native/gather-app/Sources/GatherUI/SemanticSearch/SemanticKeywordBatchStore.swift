@@ -9,6 +9,7 @@
 // 读写通道（SettingsService 不在 UI 模型手里，要么扩 PhotoAPI 要么改 Culling 接线），
 // 两处都是协议/越界改动；文件方案只动本模块，满足"最小修法"。
 import Foundation
+import GatherProtocol
 
 /// 上一次场景标签写回批次（撤销 scope 的持久化形态）。
 struct SemanticKeywordBatchRecord: Codable, Equatable, Sendable {
@@ -46,7 +47,7 @@ final class FileSemanticKeywordBatchStore: SemanticKeywordBatchStoring {
 
     private static func defaultDirectory(fileManager: FileManager) -> URL {
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            ?? URL(fileURLWithPath: TemporaryPaths.directory().path, isDirectory: true)
         let bundle = Bundle.main.bundleIdentifier ?? "Gather"
         return base
             .appendingPathComponent(bundle, isDirectory: true)

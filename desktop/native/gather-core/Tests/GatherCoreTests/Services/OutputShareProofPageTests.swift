@@ -7,6 +7,7 @@
 
 import Foundation
 import Testing
+import GatherTestSupport
 @testable import GatherApplication
 @testable import GatherProtocol
 
@@ -33,7 +34,7 @@ struct OutputShareProofPageTests {
     private let proofHTML = #"<html lang="zh" data-gather-expect-share="0"><body>proof</body></html>"#
 
     private func makeTree() throws -> String {
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-proof-marker-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(
             at: root.appendingPathComponent("gallery"), withIntermediateDirectories: true)

@@ -74,7 +74,7 @@ struct ExportPostCommandTests {
     }
 
     @Test func attachesOutcomeToManifest() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-hook-manifest-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }

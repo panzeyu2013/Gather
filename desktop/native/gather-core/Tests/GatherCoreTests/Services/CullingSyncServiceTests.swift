@@ -340,7 +340,7 @@ struct CullingDeliverySyncTests {
 
     @Test("默认文件端口：restore 覆盖写回 sidecar、removeFile 幂等、缺备份报错")
     func fileSystemPortRestoresSidecar() async throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = testTempRoot()
             .appendingPathComponent("gather-delivery-port-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }

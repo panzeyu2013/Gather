@@ -43,7 +43,7 @@ private func seedOutputPhoto(
 struct OutputServiceTests {
     private func makeFixture() throws -> (DBConnection, String, String, [String]) {
         let db = try makeTestDB()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-output-src-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         let session = try SessionRepo(connection: db).create(
@@ -63,7 +63,7 @@ struct OutputServiceTests {
     @Test("两个配方各自成目录 + manifest 可解码")
     func runsTwoRecipes() throws {
         let (db, sessionId, source, _) = try makeFixture()
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-output-run-" + UUID().uuidString, isDirectory: true)
         defer {
             try? FileManager.default.removeItem(atPath: source)
@@ -99,7 +99,7 @@ struct OutputServiceTests {
     @Test("配方输出规格（色彩空间/DPI/锐化）透传到成片")
     func recipeOutputSpecsReachExportOptions() throws {
         let (db, sessionId, source, _) = try makeFixture()
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-output-spec-" + UUID().uuidString, isDirectory: true)
         defer {
             try? FileManager.default.removeItem(atPath: source)
@@ -136,7 +136,7 @@ struct OutputServiceTests {
     @Test("配方勾选联系表：产出 PDF 并写进结果")
     func producesContactSheet() throws {
         let (db, sessionId, source, _) = try makeFixture()
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-output-sheet-" + UUID().uuidString, isDirectory: true)
         defer {
             try? FileManager.default.removeItem(atPath: source)
@@ -181,7 +181,7 @@ struct OutputServiceTests {
     @Test("配方勾选画廊：产出 index/data.json/thumbs/large/proof")
     func producesGallery() throws {
         let (db, sessionId, source, _) = try makeFixture()
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-output-gallery-" + UUID().uuidString, isDirectory: true)
         defer {
             try? FileManager.default.removeItem(atPath: source)
@@ -262,7 +262,7 @@ struct OutputServiceConflictTests {
     @Test("同名配方 → OUTPUT_RECIPE_CONFLICT，不写盘")
     func rejectsDuplicateDestinations() throws {
         let db = try makeTestDB()
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-output-conflict-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(atPath: root.path) }
         let session = try SessionRepo(connection: db).create(
@@ -290,9 +290,9 @@ struct OutputServiceCancelTests {
     @Test("取消后立即停止：不写 manifest")
     func cancellationStopsBeforeManifest() throws {
         let db = try makeTestDB()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-output-cancel-src-" + UUID().uuidString, isDirectory: true)
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-output-cancel-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         defer {
@@ -324,9 +324,9 @@ struct OutputServiceCancelTests {
     @Test("断点续跑：已完成照片不重导、不产生 _2 副本")
     func resumeSkipsCompleted() throws {
         let db = try makeTestDB()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-output-resume-src-" + UUID().uuidString, isDirectory: true)
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-output-resume-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         defer {
@@ -370,9 +370,9 @@ struct OutputServiceCancelTests {
     @Test("改了配方参数后旧 resume 不得复用")
     func resumeInvalidatedByRecipeChange() throws {
         let db = try makeTestDB()
-        let source = FileManager.default.temporaryDirectory
+        let source = testTempRoot()
             .appendingPathComponent("gather-output-resume2-src-" + UUID().uuidString, isDirectory: true)
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-output-resume2-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         defer {
@@ -414,7 +414,7 @@ struct OutputServiceCancelTests {
     @Test("配方级联系表/画廊参数：run 级无参数也按配方生成")
     func recipeLevelContactSheetAndGallery() throws {
         let (db, sessionId, source, _) = try makeWave2OutputFixture()
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-output-wave2-artifacts-" + UUID().uuidString, isDirectory: true)
         defer {
             try? FileManager.default.removeItem(atPath: source)
@@ -454,7 +454,7 @@ struct OutputServiceCancelTests {
     @Test("旧 checkpoint 兼容：配方无联系表参数时回落 run 级")
     func runLevelContactSheetFallback() throws {
         let (db, sessionId, source, _) = try makeWave2OutputFixture()
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-output-wave2-fallback-" + UUID().uuidString, isDirectory: true)
         defer {
             try? FileManager.default.removeItem(atPath: source)
@@ -481,7 +481,7 @@ struct OutputServiceCancelTests {
     @Test("配方子目录：多级目录落盘 + manifest 记录相对路径")
     func recipeSubdirectoryWritesNestedOutputs() throws {
         let (db, sessionId, source, _) = try makeWave2OutputFixture()
-        let root = FileManager.default.temporaryDirectory
+        let root = testTempRoot()
             .appendingPathComponent("gather-output-wave2-subdir-" + UUID().uuidString, isDirectory: true)
         defer {
             try? FileManager.default.removeItem(atPath: source)
@@ -518,7 +518,7 @@ struct OutputServiceCancelTests {
 
 private func makeWave2OutputFixture() throws -> (DBConnection, String, String, [String]) {
     let db = try makeTestDB()
-    let source = FileManager.default.temporaryDirectory
+    let source = testTempRoot()
         .appendingPathComponent("gather-output-src-" + UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
     let session = try SessionRepo(connection: db).create(

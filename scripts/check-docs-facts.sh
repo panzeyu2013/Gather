@@ -364,7 +364,7 @@ else:
            % gate_count)
     # 评审 R4-F2 / round-3 R3T-01/02：CI wiring 必须是「真的会被执行」的精确 run 行：
     # 完整命令行逐字符匹配；禁止附加参数/短路/包装/echo/注释；禁止 if:false 与
-    # continue-on-error；门禁 job 必须属于会跑的工作流 job（warnings 在测试 job）。
+    # continue-on-error；门禁 job 必须属于会跑的工作流 job（warnings 已拆独立 job）。
     ci = REPO / '.github/workflows/ci.yml'
     if not ci.is_file():
         fail('缺少 .github/workflows/ci.yml')
@@ -445,8 +445,10 @@ else:
                 return [value[1:-1]]
             return [value]
 
+        # check-warnings 已拆独立 job（2026-12-08）：与两个测试 job 并行，避免 flags
+        # 不同导致同一份代码全量重编两遍；三个 job 名都算合法落点。
         allowed_jobs = {
-            'check-warnings.sh': ('gather-core', 'gather-app'),
+            'check-warnings.sh': ('gather-core', 'gather-app', 'warnings'),
         }
 
         def expected_jobs(script):

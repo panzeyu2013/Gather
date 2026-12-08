@@ -11,6 +11,7 @@ import Foundation
 import PDFKit
 import Testing
 import ImageIO
+import GatherTestSupport
 @testable import GatherApplication
 
 @Suite("打印 PDF 渲染（PrintDocumentRenderer）", .serialized)
@@ -22,7 +23,7 @@ struct PrintDocumentRendererTests {
         let url: URL
 
         init() throws {
-            url = FileManager.default.temporaryDirectory
+            url = testTempRoot()
                 .appendingPathComponent("print-renderer-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         }
