@@ -307,7 +307,11 @@ struct PhotoRepoTests {
         #expect(jpegPicked == "p1")
 
         // 单一真相源：别名可换，判定规则内联在同一函数里。
-        #expect(PhotoRepo.rawVariantSQL(alias: "q").contains("LOWER(q.filename)"))
+        // LIKE 对 ASCII 默认不区分大小写，故不再需要 LOWER（2026-12-09 去函数调用省 35%）。
+        #expect(PhotoRepo.rawVariantSQL(alias: "q").contains("q.filename LIKE"))
+        #expect(!PhotoRepo.rawVariantSQL(alias: "q").contains("LOWER("))
+        // asset 为空的分区只有一行，排序不参与选择：先短路可省 22 段 LIKE。
+        #expect(PhotoRepo.preferredRowOrderSQL(alias: "q").contains("q.asset_id IS NULL"))
         #expect(PhotoRepo.preferredRowOrderSQL(alias: "q").hasSuffix("DESC, q.rowid"))
     }
 }

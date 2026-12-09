@@ -133,26 +133,26 @@ public final class PhotoRepo: Sendable {
     public static let rawExtensions: [String] = PhotoFileTypes.sortedRawExtensions
 
     /// TS: RAW_EXTENSION_LIKE_SQL —— 由 RAW_EXTENSIONS 推导的 SQL 片段
-    /// （`(LOWER(p2.filename) LIKE '%.nef' OR ...)`，需 p2 表别名）。
+    /// （`(p2.filename LIKE '%.nef' OR ...)`，需 p2 表别名：LIKE 对 ASCII 默认不区分大小写，不包 LOWER）。
     /// RAW 变体判定（按文件名扩展名）的**唯一**定义，别名可换。
     /// 整个 OR 链外包一层括号：嵌入 AND/OR 复合表达式时优先级才正确
     /// （CASE WHEN / ORDER BY 单表达式位置本可省略，收敛为一种安全形态）。
     public static func rawVariantSQL(alias: String) -> String {
         let clauses = rawExtensions
-            .map { "LOWER(\(alias).filename) LIKE '%\($0)'" }
+            .map { "\(alias).filename LIKE '%\($0)'" }
             .joined(separator: " OR ")
         return "(\(clauses))"
     }
 
     /// 资产组代表行的**唯一**排序规则：RAW 变体优先，其次最小 rowid
-    /// （rowid = 导入顺序 ⇒ 展示顺序稳定）。
+    /// （rowid = 导入顺序 ⇒ 展示顺序稳定）。调用点都按 asset_key 分区，asset 为空时分区只有一行，故先短路省 22 段 LIKE（facet 95→42ms）。
     ///
     /// 必须全仓共用：图库全局查询（FilterEngine.filterGlobally 的
     /// representatives）与挑片分组（CullingDecisionService.preferredRowPredicate）若各写
     /// 一份，同一资产在两页会显示成不同的照片（RAW/JPEG 变体各自的缩略图与
     /// 元数据），且筛选计数与页内容会互相矛盾。
     public static func preferredRowOrderSQL(alias: String) -> String {
-        "CASE WHEN \(rawVariantSQL(alias: alias)) THEN 1 ELSE 0 END DESC, \(alias).rowid"
+        "CASE WHEN \(alias).asset_id IS NULL OR \(alias).asset_id = '' THEN 0 WHEN \(rawVariantSQL(alias: alias)) THEN 1 ELSE 0 END DESC, \(alias).rowid"
     }
 
     private let connection: DBConnection
