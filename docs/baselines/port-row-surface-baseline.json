@@ -5,15 +5,15 @@
   "scan": {
     "port_files": 35,
     "ports": 44,
-    "app_sources": 119
+    "app_sources": 118
   },
   "metrics": {
     "ports": 44,
     "port_methods": 340,
     "ports_without_fake": 16,
     "ports_without_effective_fake": 16,
-    "persistence_public_row_types": 76,
-    "persistence_row_refs_in_application": 46,
+    "persistence_public_row_types": 75,
+    "persistence_row_refs_in_application": 45,
     "dbrow_refs_outside_persistence": 0
   },
   "ports": [
@@ -405,7 +405,6 @@
       "MetadataLifecycleRow",
       "NavigationGroupRow",
       "NavigationCaptureRow",
-      "OutputPresentationRow",
       "PersonRow",
       "PersonWithCountsRow",
       "PersonPhotoRow",
@@ -459,7 +458,6 @@
       "desktop/native/gather-core/Sources/GatherApplication/Services/Maintenance/ExternalMetadataMigrationService.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/Metadata/MetadataDispositionService.swift": 4,
       "desktop/native/gather-core/Sources/GatherApplication/Services/MetadataService.swift": 1,
-      "desktop/native/gather-core/Sources/GatherApplication/Services/Output/OutputPresentationSource.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/Semantic/SemanticIndex.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/SessionService.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/Triage/TriageService.swift": 2,

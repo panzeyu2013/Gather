@@ -69,8 +69,6 @@ public final class Database: @unchecked Sendable {
         /// 生产：只归档「比当前构建旧」的库；未来版本仍 fail closed（不覆盖新数据）。
         case renameOlderOnly
 
-        var allowsReset: Bool { self != .failClosed }
-
         func permits(_ reason: ResetReason) -> Bool {
             switch self {
             case .failClosed:
@@ -78,8 +76,10 @@ public final class Database: @unchecked Sendable {
             case .renameToIncompatible:
                 return true
             case .renameOlderOnly:
-                if case .newerVersion = reason { return false }
-                return true
+                switch reason {
+                case .oldVersion: return true
+                default: return false
+                }
             }
         }
     }
@@ -194,7 +194,8 @@ public final class Database: @unchecked Sendable {
                 connection = try makeConnection(at: path, options: options)
             } catch {
                 let mapped = DatabaseError.map(error)
-                guard mapped.indicatesNotDatabaseFile, !didReset, options.resetPolicy.allowsReset else {
+                guard mapped.indicatesNotDatabaseFile, !didReset,
+                      options.resetPolicy.permits(.notADatabase) else {
                     throw mapped.indicatesNotDatabaseFile
                         ? DatabaseError.corrupt("不是 SQLite 文件：\(path)")
                         : mapped

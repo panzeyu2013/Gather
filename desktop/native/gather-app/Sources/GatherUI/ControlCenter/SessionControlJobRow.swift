@@ -36,6 +36,11 @@ struct SessionControlJobRow: View {
                             .lineLimit(1)
                     }
                 }
+                if job.errorCode == GatherErrorCode.JOB_RESTORE_REVIEW_REQUIRED.rawValue {
+                    Text(l10n.jobErrorMessage(job.errorMessage))
+                        .font(GatherFont.secondary)
+                        .foregroundStyle(GatherTheme.errorText)
+                }
             }
             if [.failed, .interrupted, .cancelled].contains(job.status) {
                 Button(l10n("重试")) { onRetry() }

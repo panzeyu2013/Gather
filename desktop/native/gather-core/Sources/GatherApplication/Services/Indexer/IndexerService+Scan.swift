@@ -24,8 +24,28 @@ extension IndexerService {
         requestedPaths: [String]? = nil,
         context: JobRunContext? = nil
     ) async throws -> IndexScanResult {
+        try await scanSession(
+            sessionId: sessionId, scope: requestedPaths.map(MetadataScanScope.paths) ?? .directory,
+            context: context)
+    }
+
+    func scanSession(
+        sessionId: String,
+        scope: MetadataScanScope,
+        context: JobRunContext?
+    ) async throws -> IndexScanResult {
         let session = try self.sessionRepo.get(id: sessionId)
         guard let session else { throw IndexerServiceError.sessionNotFound }
+        var existing = try self.photoRepo.getBySessionProjection(sessionId: sessionId)
+        let requestedPaths: [String]?
+        switch scope {
+        case .directory:
+            requestedPaths = nil
+        case .paths(let paths):
+            requestedPaths = paths
+        case .workspace:
+            requestedPaths = session.sourcePath.isEmpty ? existing.map(\.filepath) : nil
+        }
         // 扫描范围由调用方显式指定：
         //   requestedPaths == nil → 目录作用域：以 session.source_path 为根递归全树。
         //   requestedPaths != nil → 显式集合作用域：只处理给定路径（目录条目在其
@@ -57,8 +77,6 @@ extension IndexerService {
             }
             return !overlaps
         }
-        var existing = try self.photoRepo.getBySessionProjection(sessionId: sessionId)
-
         /// 按归一化路径归约：首见者胜（getBySessionProjection 按 rowid 升序返回，
         /// 首见者即最早导入的行，与迁移的「保留 rowid 最小者」一致）；重复键单独
         /// 收集、随后显式上报。绝不会像旧实现那样用

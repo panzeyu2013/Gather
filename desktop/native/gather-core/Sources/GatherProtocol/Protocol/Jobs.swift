@@ -26,6 +26,13 @@ public enum AnalysisJobStatus: String, Codable, CaseIterable, Equatable, Sendabl
     case cancelled
     case interrupted
     case cancelling
+
+    public var isTerminal: Bool {
+        switch self {
+        case .queued, .running, .cancelling: false
+        case .succeeded, .failed, .cancelled, .interrupted: true
+        }
+    }
 }
 
 // TS: AnalysisJobData

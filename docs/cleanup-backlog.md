@@ -645,6 +645,16 @@ grep -rn 'class LockedBox\|class AsyncGate' --include=*.swift desktop/native/*/T
   fake embedder（默认套件零编译）、随包预编译 .mlmodelc；历史 2.8 GB 可手动清（见
   docs/design/coreml-cache-analysis-2026-12-08.md）。
 
+### 2026-12-09 任务与外部文件状态边界
+
+- G2 与公开面更新。Protocol 增加类型化扫描范围和导出展示契约，Persistence 增加
+  恢复库准备事务及 Capture One 修订快照。Host 删去目录监听的二次去重和全树保底，
+  Application 删去导出展示行的转换包装。公开协议的方法数维持原口径，展示仓储直接
+  返回用例模型，Persistence 公开行类型及上层引用各减少一项。
+- 签名包实机验证发现 Capture One 接受重载命令后仍可能保留旧评分。Protocol 与
+  Persistence 提供评分及色标的读取预期，Host 回读后才提交回执，MetadataIO
+  统一写整数星级。测试覆盖实际值不一致且同批还有缺失目标的情况。
+
 ---
 *本文件由 Cut 0 盘点产出；任何删除动作前先在本表把对应项改为 in-progress 并写明目标 Cut 与 owner。*
 

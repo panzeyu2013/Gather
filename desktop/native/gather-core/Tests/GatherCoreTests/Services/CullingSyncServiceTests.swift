@@ -642,6 +642,7 @@ struct CullingDeliveryCut2Tests {
             xmpPath: "/shoot/p2.xmp", revision: 1, errorMessage: "external"
         )
         _ = try seedWrittenDelivery(harness, photoId: "p3")
+        try ackReload(harness.db)
 
         let result = try await harness.deliveryCoordinator.finalize(
             sessionId: "session", module: .culling

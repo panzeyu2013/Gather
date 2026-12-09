@@ -60,13 +60,12 @@ public enum OutputServiceError: Error, Equatable, CustomStringConvertible, Coded
 
 public final class OutputService: @unchecked Sendable {
     private let exportService: ExportService
-    /// 交付展示元数据（一次 JOIN 取全批）。未接线时全部降级为空字段，
-    /// 输出与升级前一致（老测试/预览路径不必改构造）。
-    private let presentationSource: any OutputPresentationSource
+    /// 交付展示元数据，由装配者提供查询实现。
+    let presentationSource: any OutputPresentationSource
 
     public init(
         exportService: ExportService,
-        presentationSource: any OutputPresentationSource = EmptyOutputPresentationSource()
+        presentationSource: any OutputPresentationSource
     ) {
         self.exportService = exportService
         self.presentationSource = presentationSource
@@ -223,7 +222,7 @@ public final class OutputService: @unchecked Sendable {
                 } else {
                     do {
                         let built = try makeGallery(
-                            outputs: outputs, presentations: presentations,
+                            presentations: presentations,
                             destination: destination,
                             gallery: gallery, isCancelled: isCancelled)
                         galleryPath = built.indexPath
@@ -246,7 +245,7 @@ public final class OutputService: @unchecked Sendable {
                 } else {
                     do {
                         let built = try makeContactSheet(
-                            outputs: outputs, presentations: presentations,
+                            presentations: presentations,
                             destination: destination,
                             sheet: sheet, isCancelled: isCancelled)
                         contactSheetPath = built.path
@@ -377,54 +376,6 @@ public final class OutputService: @unchecked Sendable {
 
     // MARK: - 联系表 / 画廊
 
-    /// 展示元数据：顺序与 outputs 一致；失败/缺行降级为空字段并计入 metadataMissing。
-    private func loadPresentations(
-        sessionId: String,
-        outputs: [(photoId: String, url: URL, name: String)],
-        errors: inout [String]
-    ) -> OutputPresentationSnapshot {
-        guard !outputs.isEmpty else { return OutputPresentationSnapshot() }
-        let snapshot: OutputPresentationSnapshot
-        do {
-            snapshot = try presentationSource.presentations(
-                sessionId: sessionId, photoIds: outputs.map(\.photoId))
-        } catch {
-            // 取数失败不是交付失败：元数据只是"锦上添花"，成片已经写盘。
-            errors.append("presentation: " + String(describing: error))
-            GatherLogger.log("output presentation source failed", level: .warn)
-            return OutputPresentationSnapshot(
-                items: outputs.map {
-                    DeliveryPresentationItem(
-                        photoId: $0.photoId, filePath: $0.url.path, filename: $0.name)
-                },
-                metadataMissing: outputs.count)
-        }
-        return snapshot
-    }
-
-    /// 把"真正写出的成片"与展示元数据合成一张表：成品名/路径以写盘结果为准。
-    ///
-    /// Wave2：展示用的 filename 一律取**裸文件名**（子目录不进 caption/画廊标题；
-    /// manifest 的审计路径另用 relativeOutputName）。
-    private static func merge(
-        outputs: [(photoId: String, url: URL, name: String)],
-        presentations: OutputPresentationSnapshot
-    ) -> [DeliveryPresentationItem] {
-        var byId: [String: DeliveryPresentationItem] = [:]
-        for item in presentations.items { byId[item.photoId] = item }
-        return outputs.map { output in
-            guard var item = byId[output.photoId] else {
-                return DeliveryPresentationItem(
-                    photoId: output.photoId, filePath: output.url.path,
-                    filename: output.url.lastPathComponent)
-            }
-            item.photoId = output.photoId
-            item.filePath = output.url.path
-            item.filename = output.url.lastPathComponent
-            return item
-        }
-    }
-
     /// 成片相对配方目标目录的路径（Wave2）：manifest 审计用；落在目录外时退回裸文件名。
     private static func relativeOutputName(url: URL, destination: String) -> String {
         let root = URL(fileURLWithPath: destination).standardizedFileURL.path
@@ -434,13 +385,12 @@ public final class OutputService: @unchecked Sendable {
     }
 
     private func makeContactSheet(
-        outputs: [(photoId: String, url: URL, name: String)],
         presentations: OutputPresentationSnapshot,
         destination: String,
         sheet: OutputContactSheetOptions,
         isCancelled: () -> Bool
     ) throws -> (path: String, failedImages: Int) {
-        let items = Self.merge(outputs: outputs, presentations: presentations).map { item in
+        let items = presentations.items.map { item in
             ContactSheetItem(
                 presentation: item,
                 caption: CaptionFormatter.format(
@@ -462,13 +412,12 @@ public final class OutputService: @unchecked Sendable {
     }
 
     private func makeGallery(
-        outputs: [(photoId: String, url: URL, name: String)],
         presentations: OutputPresentationSnapshot,
         destination: String,
         gallery: OutputGalleryOptions,
         isCancelled: () -> Bool
     ) throws -> GalleryResult {
-        let items = Self.merge(outputs: outputs, presentations: presentations).map {
+        let items = presentations.items.map {
             GalleryItem(presentation: $0)
         }
         return try GalleryBuilder.build(

@@ -185,12 +185,14 @@ extension CaptureOneBridge {
         return result
     }
 
-    /// 写回报告解析：每行 "1"/"0"，行数必须等于请求条目数；否则 nil（契约不匹配）。
-    static func parseVariantWritebackReport(_ output: String, expected: Int) -> [String]? {
+    /// 每个请求条目对应一行已知状态。
+    static func parseVariantWritebackReport(
+        _ output: String, expected: Int, allowedFlags: Set<String> = ["0", "1"]
+    ) -> [String]? {
         let flags = output
             .split(whereSeparator: \.isNewline)
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard flags.count == expected, flags.allSatisfy({ $0 == "1" || $0 == "0" }) else {
+        guard flags.count == expected, flags.allSatisfy(allowedFlags.contains) else {
             return nil
         }
         return flags
@@ -198,14 +200,7 @@ extension CaptureOneBridge {
 
     /// 红标报告解析：行数 = 请求数、每行只能是 "0"/"1"/"2"；否则 nil（契约漂移）。
     static func parseRejectedColorTagReport(_ output: String, expected: Int) -> [String]? {
-        let flags = output
-            .split(whereSeparator: \.isNewline)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard flags.count == expected,
-              flags.allSatisfy({ $0 == "0" || $0 == "1" || $0 == "2" }) else {
-            return nil
-        }
-        return flags
+        parseVariantWritebackReport(output, expected: expected, allowedFlags: ["0", "1", "2"])
     }
 
     /// R6 写前回读的分区（纯函数：C1BridgeWave3Tests 直接驱动）。

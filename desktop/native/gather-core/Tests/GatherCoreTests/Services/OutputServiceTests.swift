@@ -39,6 +39,15 @@ private func seedOutputPhoto(
     ])
 }
 
+private func makeOutputService(_ db: DBConnection) -> OutputService {
+    OutputService(
+        exportService: ExportService(
+            photoRepo: PhotoRepo(connection: db),
+            sessionRepo: SessionRepo(connection: db),
+            reports: ExportReportRepo(connection: db)),
+        presentationSource: OutputPresentationRepo(connection: db))
+}
+
 @Suite("整套交付（OutputService）")
 struct OutputServiceTests {
     private func makeFixture() throws -> (DBConnection, String, String, [String]) {
@@ -60,6 +69,35 @@ struct OutputServiceTests {
         return (db, session.id, source.path, paths)
     }
 
+    @Test("交付投影保留请求顺序，缺失元数据和跨会话照片分别降级")
+    func presentationProjectionUsesTheProductionRepo() throws {
+        let db = try makeTestDB()
+        defer { db.close() }
+        let sessions = SessionRepo(connection: db)
+        let session = try sessions.create(name: "Client", source: "local")
+        let other = try sessions.create(name: "Other", source: "local")
+        try seedOutputPhoto(db, sessionId: session.id, photoId: "a", filepath: "/shoot/a.jpg")
+        try seedOutputPhoto(db, sessionId: session.id, photoId: "b", filepath: "/shoot/b.jpg")
+        try seedOutputPhoto(db, sessionId: other.id, photoId: "foreign", filepath: "/shoot/other.jpg")
+        _ = try db.prepare("""
+            INSERT INTO photo_metadata_cache (photo_id, session_id, rating, label, keywords, cached_at)
+            VALUES ('a', ?, 4, 'None', '["Client"]', 'now'), ('b', ?, 2, 'Red', '[]', 'now'),
+                   ('foreign', ?, 5, 'Green', '["Private"]', 'now')
+            """).run([.text(session.id), .text(other.id), .text(other.id)])
+        _ = try db.prepare("""
+            INSERT INTO culling_decisions (session_id, photo_id, group_id, decision, updated_at)
+            VALUES (?, 'b', '', 'keep', 'now')
+            """).run([.text(session.id)])
+        let source = OutputPresentationRepo(connection: db)
+        let snapshot = try source.presentations(sessionId: session.id, photoIds: ["b", "foreign", "a"])
+        #expect(snapshot.items.map(\.photoId) == ["b", "foreign", "a"])
+        #expect(snapshot.items.map(\.rating) == [0, 0, 4])
+        #expect(snapshot.items.map(\.keywords) == [[], [], ["Client"]])
+        #expect(snapshot.items.first?.pick == .picked)
+        #expect(snapshot.items.last?.label == "")
+        #expect(snapshot.metadataMissing == 2)
+    }
+
     @Test("两个配方各自成目录 + manifest 可解码")
     func runsTwoRecipes() throws {
         let (db, sessionId, source, _) = try makeFixture()
@@ -69,10 +107,7 @@ struct OutputServiceTests {
             try? FileManager.default.removeItem(atPath: source)
             try? FileManager.default.removeItem(atPath: root.path)
         }
-        let service = OutputService(exportService: ExportService(
-            photoRepo: PhotoRepo(connection: db),
-            sessionRepo: SessionRepo(connection: db),
-            reports: ExportReportRepo(connection: db)))
+        let service = makeOutputService(db)
         let input = OutputRunInput(
             sessionId: sessionId,
             destinationRoot: root.path,
@@ -105,10 +140,7 @@ struct OutputServiceTests {
             try? FileManager.default.removeItem(atPath: source)
             try? FileManager.default.removeItem(atPath: root.path)
         }
-        let service = OutputService(exportService: ExportService(
-            photoRepo: PhotoRepo(connection: db),
-            sessionRepo: SessionRepo(connection: db),
-            reports: ExportReportRepo(connection: db)))
+        let service = makeOutputService(db)
         let input = OutputRunInput(
             sessionId: sessionId,
             destinationRoot: root.path,
@@ -142,10 +174,7 @@ struct OutputServiceTests {
             try? FileManager.default.removeItem(atPath: source)
             try? FileManager.default.removeItem(atPath: root.path)
         }
-        let service = OutputService(exportService: ExportService(
-            photoRepo: PhotoRepo(connection: db),
-            sessionRepo: SessionRepo(connection: db),
-            reports: ExportReportRepo(connection: db)))
+        let service = makeOutputService(db)
         let input = OutputRunInput(
             sessionId: sessionId,
             destinationRoot: root.path,
@@ -163,10 +192,7 @@ struct OutputServiceTests {
     @Test("参数校验：空配方 / 相对根目录")
     func validatesInput() throws {
         let db = try makeTestDB()
-        let service = OutputService(exportService: ExportService(
-            photoRepo: PhotoRepo(connection: db),
-            sessionRepo: SessionRepo(connection: db),
-            reports: ExportReportRepo(connection: db)))
+        let service = makeOutputService(db)
         #expect(throws: OutputServiceError.self) {
             _ = try service.run(input: OutputRunInput(
                 sessionId: "s", destinationRoot: "/tmp/x", recipes: []))
@@ -187,10 +213,7 @@ struct OutputServiceTests {
             try? FileManager.default.removeItem(atPath: source)
             try? FileManager.default.removeItem(atPath: root.path)
         }
-        let service = OutputService(exportService: ExportService(
-            photoRepo: PhotoRepo(connection: db),
-            sessionRepo: SessionRepo(connection: db),
-            reports: ExportReportRepo(connection: db)))
+        let service = makeOutputService(db)
         let input = OutputRunInput(
             sessionId: sessionId,
             destinationRoot: root.path,
@@ -267,10 +290,7 @@ struct OutputServiceConflictTests {
         defer { try? FileManager.default.removeItem(atPath: root.path) }
         let session = try SessionRepo(connection: db).create(
             name: "Conflict", source: "local", sourcePath: root.path)
-        let service = OutputService(exportService: ExportService(
-            photoRepo: PhotoRepo(connection: db),
-            sessionRepo: SessionRepo(connection: db),
-            reports: ExportReportRepo(connection: db)))
+        let service = makeOutputService(db)
         let input = OutputRunInput(
             sessionId: session.id, destinationRoot: root.path,
             recipes: [
@@ -301,10 +321,7 @@ struct OutputServiceCancelTests {
         }
         let session = try SessionRepo(connection: db).create(
             name: "Cancel", source: "local", sourcePath: source.path)
-        let service = OutputService(exportService: ExportService(
-            photoRepo: PhotoRepo(connection: db),
-            sessionRepo: SessionRepo(connection: db),
-            reports: ExportReportRepo(connection: db)))
+        let service = makeOutputService(db)
         let input = OutputRunInput(
             sessionId: session.id, destinationRoot: root.path,
             recipes: [OutputRecipe(name: "Only", format: .jpeg, quality: 80)])
@@ -344,10 +361,7 @@ struct OutputServiceCancelTests {
             try seedOutputPhoto(db, sessionId: session.id, photoId: "p\(index)", filepath: path)
             paths.append(path)
         }
-        let service = OutputService(exportService: ExportService(
-            photoRepo: PhotoRepo(connection: db),
-            sessionRepo: SessionRepo(connection: db),
-            reports: ExportReportRepo(connection: db)))
+        let service = makeOutputService(db)
         let recipe = OutputRecipe(name: "Resume", format: .jpeg, quality: 80)
         let input = OutputRunInput(
             sessionId: session.id, destinationRoot: root.path, recipes: [recipe])
@@ -387,10 +401,7 @@ struct OutputServiceCancelTests {
             try autoreleasepool { try makeOutputJPEG(at: path) }
             try seedOutputPhoto(db, sessionId: session.id, photoId: "r\(index)", filepath: path)
         }
-        let service = OutputService(exportService: ExportService(
-            photoRepo: PhotoRepo(connection: db),
-            sessionRepo: SessionRepo(connection: db),
-            reports: ExportReportRepo(connection: db)))
+        let service = makeOutputService(db)
         let recipe = OutputRecipe(name: "Resume2", format: .jpeg, quality: 80)
         let input = OutputRunInput(
             sessionId: session.id, destinationRoot: root.path, recipes: [recipe])
@@ -420,10 +431,7 @@ struct OutputServiceCancelTests {
             try? FileManager.default.removeItem(atPath: source)
             try? FileManager.default.removeItem(atPath: root.path)
         }
-        let service = OutputService(exportService: ExportService(
-            photoRepo: PhotoRepo(connection: db),
-            sessionRepo: SessionRepo(connection: db),
-            reports: ExportReportRepo(connection: db)))
+        let service = makeOutputService(db)
         let recipe = OutputRecipe(
             name: "Wave2",
             format: .jpeg,
@@ -460,10 +468,7 @@ struct OutputServiceCancelTests {
             try? FileManager.default.removeItem(atPath: source)
             try? FileManager.default.removeItem(atPath: root.path)
         }
-        let service = OutputService(exportService: ExportService(
-            photoRepo: PhotoRepo(connection: db),
-            sessionRepo: SessionRepo(connection: db),
-            reports: ExportReportRepo(connection: db)))
+        let service = makeOutputService(db)
         let recipe = OutputRecipe(
             name: "Fallback", format: .jpeg, quality: 80,
             artifacts: [.photos, .contactSheet])
@@ -487,10 +492,7 @@ struct OutputServiceCancelTests {
             try? FileManager.default.removeItem(atPath: source)
             try? FileManager.default.removeItem(atPath: root.path)
         }
-        let service = OutputService(exportService: ExportService(
-            photoRepo: PhotoRepo(connection: db),
-            sessionRepo: SessionRepo(connection: db),
-            reports: ExportReportRepo(connection: db)))
+        let service = makeOutputService(db)
         let recipe = OutputRecipe(
             name: "Nested", format: .jpeg, quality: 80,
             subdirectory: ExportSubdirectory(

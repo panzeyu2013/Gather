@@ -53,59 +53,45 @@ extension CaptureOneBridge {
             malformedLines: parsed.malformedLines.count)
     }
 
-    /// 让 C1 重新读取**当前选中 variant** 的源文件元数据，成功后才写 durable ack。
-    ///
-    /// G2 契约：C1 16.7 sdef 里 reload metadata 的直接参数是 variant
-    /// （CaptureOne.sdef:1852-1855；document 不在可响应对象里），因此脚本对
-    /// 选中项逐个调用。没有选中项时脚本返回 0，这里抛 .noSelection —— 绝不
-    /// 向 document 盲发、也不在脚本失败时伪造 ack（否则 confirm/finalize 会在
-    /// 假 ack 上继续推进）。
+    /// 重载实际写盘的照片快照。当前选中项只用于没有待交付照片的手动操作。
     public func reloadMetadata(sessionId: String) async throws {
+        let plan = try prepareReload(sessionId)
         let appName = try await captureOneApplicationName()
-        await preselectWrittenPhotos(sessionId: sessionId, appName: appName)
-        let output = try await runAppleScript(Self.reloadMetadataScript(appName: appName))
-        guard let reloaded = Self.reloadedVariantCount(from: output) else {
-            // 脚本成功但报告形状不认识：C1 字典/脚本行为变了的信号，必须保留原文。
-            throw CaptureOneBridgeError.scriptFailed(
-                "unexpected reload metadata report: \(output)")
+        if plan.targets.isEmpty {
+            let output = try await runAppleScript(Self.reloadMetadataScript(appName: appName))
+            guard let reloaded = Self.reloadedVariantCount(from: output) else {
+                throw CaptureOneBridgeError.scriptFailed("unexpected reload metadata report: \(output)")
+            }
+            guard reloaded > 0 else { throw CaptureOneBridgeError.noSelection }
+            try await Task.sleep(for: reloadSettleDelay)
+        } else {
+            try await reloadDeliveredPhotos(plan.targets, appName: appName)
         }
-        guard reloaded > 0 else { throw CaptureOneBridgeError.noSelection }
-        // C1 需要一个短暂窗口读取 XMP；窗口由 reloadSettleDelay 注入（生产 500 ms，
-        // 测试 .zero）。等待必须发生在 ack 之前——否则 confirm/finalize 会在 C1 尚未
-        // 重新读取时推进。
-        try await Task.sleep(for: reloadSettleDelay)
-        try recordReloadAck(sessionId)
+        try Task.checkCancellation()
+        try plan.acknowledge()
     }
 
-    /// P2（Wave4b）：reload metadata 是 per-variant 的，因此自动 reload 前先把**本次写盘**
-    /// 的照片在 C1 里选中。
-    ///
-    /// 为什么要先 select：写回发生在 Gather，C1 的选中项通常停在别的照片/空选中，
-    /// 直接 reload 必然 .noSelection 并被失败抑制（“回路断点”）。
-    /// 选中失败**不阻断** reload：C1 可能不在当前 collection/未运行，此时退回旧行为并在
-    /// 同步条给出可执行提示。
-    private func preselectWrittenPhotos(sessionId: String, appName: String) async {
-        let paths: [String]
-        do {
-            paths = try writtenPhotoPaths(sessionId)
-        } catch {
-            GatherLogger.log("c1.reload preselect 读取写盘路径失败: \(error)", level: .warn)
-            return
-        }
-        guard !paths.isEmpty else { return }
-        let capped = Array(paths.prefix(Self.maxVariantWritebackItems))
-        do {
-            let output = try await runAppleScript(
-                Self.selectVariantsScript(appName: appName, paths: capped))
-            if let reported = Self.reportedScriptError(in: output) {
-                GatherLogger.log("c1.reload preselect 失败: \(reported)", level: .warn)
-                return
+    private func reloadDeliveredPhotos(_ targets: [CaptureOneReloadTarget], appName: String) async throws {
+        let settleSeconds = max(0, reloadSettleDelay / .seconds(1))
+        var verified = 0
+        var mismatched = 0
+        for start in stride(from: 0, to: targets.count, by: Self.maxVariantWritebackItems) {
+            try Task.checkCancellation()
+            let batch = targets[start..<min(start + Self.maxVariantWritebackItems, targets.count)]
+            let script = Self.reloadDeliveredPhotosScript(
+                appName: appName, targets: batch, settleSeconds: settleSeconds)
+            let output = try await runAppleScript(script, timeout: 30)
+            guard let flags = Self.parseVariantWritebackReport(
+                output, expected: batch.count, allowedFlags: ["0", "1", "2"]
+            ) else {
+                throw CaptureOneBridgeError.scriptFailed("unexpected delivered-photo reload report: \(output)")
             }
-            GatherLogger.log(
-                "c1.reload preselect session=\(sessionId) requested=\(capped.count)",
-                level: .info)
-        } catch {
-            GatherLogger.log("c1.reload preselect 脚本失败: \(error)", level: .warn)
+            verified += flags.count(where: { $0 == "1" })
+            mismatched += flags.count(where: { $0 == "2" })
+        }
+        guard verified == targets.count else {
+            throw CaptureOneBridgeError.reloadIncomplete(
+                verified: verified, missing: targets.count - verified - mismatched, mismatched: mismatched)
         }
     }
 
@@ -158,7 +144,7 @@ extension CaptureOneBridge {
                 Self.selectVariantsScript(appName: appName, paths: requested))
         } catch let error as CaptureOneBridgeError {
             switch error {
-            case .notRunning, .notAuthorized, .noDocument, .noSelection, .timedOut:
+            case .notRunning, .notAuthorized, .noDocument, .noSelection, .timedOut, .reloadIncomplete:
                 // 应用状态问题不是脚本能力问题：原样抛出，让 UI 显示预检原因。
                 throw error
             case .scriptFailed(let message):

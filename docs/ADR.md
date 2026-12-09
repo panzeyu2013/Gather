@@ -811,10 +811,11 @@ Repo 方法（约 30 个、跨读/写/事务/CAS）之后，整体端口化的�
 
 - 备份：第二个 `DBConnection` 执行 `VACUUM INTO` 到 `.partial`，只读
   `quick_check` + `user_version` + 形状指纹校验后原子改名；2GB 预算 <30s。
-- 恢复：**跨进程**。`restore` 校验并写 journal（持 `.restore.lock`），确认后退出，
-  下次 `Database.open` 前 swap；失败回滚，旧库 `pre-restore-<ts>` 保留 2 份；
-  备份版本高于当前构建则拒绝。恢复后禁用一次 delivery 自动回放，避免旧 intent
-  覆盖较新 XMP。
+- **跨进程恢复**。`restore` 校验备份并写 journal，确认后退出。下次启动持
+  `.restore.lock` 安装备份，再用一个事务准备恢复库。摄取及导出任务保留请求，
+  进入可显式重试的失败状态。备份中的文件操作意图终止回放并保留诊断，现有交付进入
+  冲突裁决，旧确认作废。事务提交后才完成 journal 并启动调度器。恢复失败时回滚原库，
+  保留最近两份 `pre-restore-<ts>` 副本。
 - 诊断：文件日志 sink（5MB×5 轮转），20MB 上限、默认不含绝对路径、不含 DB/照片/XMP；
   仅托管 `Backups/` 内的备份可恢复，不接受任意外部 SQLite。
 
@@ -825,7 +826,8 @@ Repo 方法（约 30 个、跨读/写/事务/CAS）之后，整体端口化的�
 无迁移链；`deliveries.target_kind`（sidecar/embedded）与 `output.run` job 类型直接进基线。
 计数 55 表 / 451 列 / 86 索引 / 81 外键（P1 下一波 11 张表 + 修复波补 2 个外键索引与 2 个字段级应用列），指纹见 `SchemaCurrent.expectedShapeFingerprint`。
 
-- 旧库（user_version != 1）仍按 fail-closed 处理：默认只抛错，显式 reset 才改名 `.incompatible-*` 重建。
+- 开库默认拒绝不兼容数据。生产启动只归档明确登记的历史版本 2–5。
+  同版本形态异常、未知版本和非 SQLite 文件会保留在原路径并返回错误。
 - 同步点：`Schema.swift` 镜像、`gather-schema` 说明、README/docs/ADR 的版本与列数声明、逐表列数测试。
 - 理由与代价见 `docs/decisions/2026-10-28-p2-review-delivery.md`（D1）。
 

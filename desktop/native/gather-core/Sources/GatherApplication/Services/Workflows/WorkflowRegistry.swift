@@ -232,17 +232,10 @@ public enum WorkflowRegistry {
             // 元数据提取 → 资产链接对账 → checkpoint 落结果（恢复语义），
             // 剩余待回填 checksum 时入队 checksum.backfill。
             (.metadataScan, { [indexerService, metadataService, photoRepo, assetRepo, jobService] job, context in
-                // 扫描范围由 job 显式携带：checkpoint["requestedPaths"] 非空时只处理
-                // 该集合（导入/显式扫描），否则回退到会话 source_path 全树。
-                // 这里不再允许「调用方不给范围 → 静默全树扫描」的隐式语义。
-                let requestedPaths: [String]? = {
-                    let paths = (job.checkpoint["requestedPaths"]?.arrayElements ?? [])
-                        .compactMap(\.stringValue)
-                    return paths.isEmpty ? nil : paths
-                }()
+                let scope = try MetadataScanScope(checkpoint: job.checkpoint)
                 let result = try await indexerService.scanSession(
                     sessionId: job.scopeId,
-                    requestedPaths: requestedPaths,
+                    scope: scope,
                     context: context
                 )
                 try context.throwIfCancelled()
@@ -269,10 +262,7 @@ public enum WorkflowRegistry {
                             "auto-triage quality enqueue failed: \(error)", level: .warn)
                     }
                 }
-                // 合并而不是整块替换：checkpoint 里的 requestedPaths 是
-                // SessionDirectoryMonitor 判定"窄 job 是否覆盖本次目录"的唯一依据；
-                // 写 result 时丢掉它会让运行中的窄 job 被误判为全树扫描，
-                // watcher 提前 ack + 持久化 eventID → 永久漏扫（P1）。
+                // 保留原扫描请求，显式重试同一任务时可以重新读取范围。
                 var checkpoint = job.checkpoint
                 checkpoint["result"] = try Self.encodeJSONValue(result)
                 context.updateCheckpoint(checkpoint)
@@ -305,18 +295,9 @@ public enum WorkflowRegistry {
                        triageAutoGenerateEnabled(),
                        result.registered > 0 {
                         do {
-                            _ = try jobService.create(JobCreateParams(
-                                type: .metadataScan,
-                                scopeType: "session",
-                                scopeId: job.scopeId,
-                                dedupeKey: "metadata.scan:\(job.scopeId):auto-triage:\(UUID().uuidString)",
-                                // 显式空数组：清掉上次终态继承的 requestedPaths，
-                                // 否则新导入的照片会被旧窄范围漏掉（空=全树）。
-                                checkpoint: [
-                                    "autoQuality": .bool(true),
-                                    "requestedPaths": .array([]),
-                                ]
-                            ))
+                            _ = try jobService.create(.metadataScan(
+                                sessionId: job.scopeId, scope: .workspace,
+                                autoQuality: true, generation: job.id))
                         } catch {
                             GatherLogger.log(
                                 "auto-triage scan enqueue failed: \(error)", level: .warn)

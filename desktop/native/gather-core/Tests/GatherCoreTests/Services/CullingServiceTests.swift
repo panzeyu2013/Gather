@@ -292,11 +292,10 @@ func seedWrittenDelivery(
     return row
 }
 
-/// §5.4-2 reload_acked_at 门禁：确认/收尾前必须已由 Capture One 重载确认。
+/// 模拟 Capture One 重载当前交付并提交回执。
 func ackReload(_ db: DBConnection, sessionId: String = "session") throws {
-    _ = try db.prepare(
-        "UPDATE sessions SET reload_acked_at = '2026-01-01T00:00:00.000Z' WHERE id = ?"
-    ).run([.text(sessionId)])
+    let receipts = SessionReloadAckRepo(connection: db)
+    try #require(try receipts.acknowledge(receipts.prepare(sessionId: sessionId)))
 }
 
 /// 建一条已确认（synced）交付：written → confirm（需要 reload ack）。
@@ -309,11 +308,11 @@ func seedSyncedDelivery(
     backupPath: String = "",
     baseFingerprint: String = "fp-current"
 ) throws -> DeliveryRow {
-    try ackReload(harness.db, sessionId: sessionId)
     _ = try seedWrittenDelivery(
         harness, photoId: photoId, sessionId: sessionId, module: module,
         backupPath: backupPath, baseFingerprint: baseFingerprint
     )
+    try ackReload(harness.db, sessionId: sessionId)
     _ = try harness.deliveryCoordinator.confirm(sessionId: sessionId, module: module)
     guard let row = try harness.deliveryRepo.get("/shoot/\(photoId).xmp") else {
         throw DeliveryRepoError.rowNotFound(xmpPath: "/shoot/\(photoId).xmp")

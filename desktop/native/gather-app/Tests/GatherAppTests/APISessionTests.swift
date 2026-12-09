@@ -166,15 +166,12 @@ struct APISessionTests {
         let scan = try #require(jobs.first {
             $0.type == .metadataScan && $0.scopeId == result.session.id
         })
-        // R1 P1-3：filepaths 分支同样必须等于工厂产出（checkpoint 数组逐位一致）。
-        #expect(scan.dedupeKey == JobCreateParams.metadataScanDedupeKey(sessionId: result.session.id))
-        #expect(
-            scan.checkpoint == JobCreateParams.metadataScanCheckpoint(
-                requestedPaths: normalizeImportFilepaths([a, b]))
-        )
+        let request = JobCreateParams.metadataScan(sessionId: result.session.id, requestedPaths: [a, b])
+        #expect(scan.dedupeKey == request.dedupeKey)
+        #expect(scan.checkpoint == request.checkpoint)
         let requested = scan.checkpoint[JobCreateParams.metadataScanRequestedPathsKey]?
             .arrayElements?.compactMap(\.stringValue) ?? []
-        #expect(requested == normalizeImportFilepaths([a, b]))
+        #expect(requested == normalizeImportFilepaths([a, b]).sorted())
     }
 
     @Test("session：setSourceRoot 修复 path-scope 并拒绝不含全部照片的根")

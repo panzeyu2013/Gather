@@ -5,7 +5,7 @@
 // 1. start()：注册全部 8 个 AnalysisJobType 并真正启动 JobService 调度器
 //    （入队 thumbnail.build 能跑到 succeeded，未注册/未启动会永远 queued）；
 // 2. shutdown()：关闭 SQLite，重复调用幂等；
-// 3. recordReloadAck(sessionId:)：写入 sessions.reload_acked_at；
+// 3. Capture One 回执通过共享交付快照写入持久化库；
 // 4. start → shutdown → start：抛 AppRuntimeError.alreadyShutDown（失败可见）；
 // 5. 组合根：AppServices 与 runtime 共用同一 db/jobService；
 //    reload ack 由 runtime 直接写库，停机由 runtime.shutdown 完成
@@ -83,7 +83,9 @@ private struct AppRuntimeFixture {
             assetRepo: assetRepo,
             imagePreloadService: ImagePreloadService(),
             exportService: ExportService(photoRepo: photoRepo, sessionRepo: sessionRepo, connection: db),
-            outputService: OutputService(exportService: ExportService(photoRepo: photoRepo, sessionRepo: sessionRepo, connection: db)),
+            outputService: OutputService(
+                exportService: ExportService(photoRepo: photoRepo, sessionRepo: sessionRepo, connection: db),
+                presentationSource: OutputPresentationRepo(connection: db)),
             sessionService: SessionService(
                 sessionRepo: sessionRepo, photoRepo: photoRepo, faceRepo: faceRepo,
                 connection: db, dimensionsProvider: { _ in (width: 100, height: 100) })
@@ -203,18 +205,59 @@ struct AppRuntimeTests {
         }
     }
 
-    @Test("recordReloadAck：写入 sessions.reload_acked_at")
-    func recordReloadAckWritesDatabase() async throws {
+    @Test("交付快照：只确认重载时的交付修订")
+    func acknowledgesOnlyCurrentDeliverySnapshot() async throws {
         try await withAppRuntimeFixture { fixture in
             let session = try fixture.sessionRepo.create(name: "runtime-ack", source: "test")
             #expect(session.reloadAckedAt == nil)
 
-            try fixture.runtime.recordReloadAck(sessionId: session.id)
+            let db = fixture.runtime.db
+            let repo = SessionReloadAckRepo(connection: db)
+            let empty = try repo.prepare(sessionId: session.id)
+            _ = try db.prepare("""
+                INSERT INTO deliveries (id, xmp_path, photo_path, status, created_at, updated_at, base_values_json)
+                VALUES (1, '/shoot/a.xmp', '/shoot/a.cr2', 'written', 'now', 'now', '{"rating":4,"label":"Blue"}')
+                """).run()
+            _ = try db.prepare("INSERT INTO delivery_sessions (delivery_id, session_id) VALUES (1, ?)")
+                .run([.text(session.id)])
+            #expect(try !repo.acknowledge(empty))
+            let original = try repo.prepare(sessionId: session.id)
+            #expect(original.photos == [CaptureOneReloadTarget(photoPath: "/shoot/a.cr2", rating: 4, colorTag: 5)])
+            _ = try db.prepare("UPDATE deliveries SET revision = 1 WHERE id = 1").run()
+            #expect(try !repo.acknowledge(original))
+            #expect(try repo.reloadAck(sessionId: session.id) == nil)
+            #expect(try repo.acknowledge(repo.prepare(sessionId: session.id)))
 
             let updated = try #require(try fixture.sessionRepo.get(id: session.id))
             let ack = try #require(updated.reloadAckedAt)
             #expect(!ack.isEmpty)
             #expect(ack.hasSuffix("Z"))
+        }
+    }
+
+    @Test("新链接的共享交付需要独立回执，升级仅清理旧回执一次")
+    func sharedDeliveryInvalidatesLegacyReceipt() async throws {
+        try await withAppRuntimeFixture { fixture in
+            let session = try fixture.sessionRepo.create(name: "linked", source: "test")
+            let db = fixture.runtime.db
+            _ = try db.prepare("""
+                INSERT INTO deliveries (xmp_path, photo_path, status, created_at, updated_at)
+                VALUES ('/shoot/shared.xmp', '/shoot/shared.cr2', 'synced', 'now', 'now')
+                """).run()
+            #expect(try fixture.sessionRepo.setReloadAckedAt(sessionId: session.id, iso: "legacy"))
+            let receipts = SessionReloadAckRepo(connection: db)
+            let beforeLink = try receipts.prepare(sessionId: session.id)
+            _ = try DeliveryRepo(connection: db).linkSession(xmpPath: "/shoot/shared.xmp", sessionId: session.id)
+            #expect(try receipts.reloadAck(sessionId: session.id) == nil)
+            #expect(try !receipts.acknowledge(beforeLink))
+            let linked = try receipts.prepare(sessionId: session.id)
+            #expect(linked.photos == [CaptureOneReloadTarget(photoPath: "/shoot/shared.cr2")])
+            #expect(try fixture.sessionRepo.setReloadAckedAt(sessionId: session.id, iso: "legacy"))
+            try receipts.upgradeLegacyReceipts()
+            #expect(try receipts.reloadAck(sessionId: session.id) == nil)
+            #expect(try receipts.acknowledge(linked))
+            try receipts.upgradeLegacyReceipts()
+            #expect(try receipts.reloadAck(sessionId: session.id) != nil)
         }
     }
 
@@ -246,10 +289,6 @@ struct AppRuntimeTests {
 
             let services = AppServices.live(composition: composition)
             #expect(services.runtime === runtime)
-
-            let session = try SessionRepo(connection: db).create(name: "runtime-delegate", source: "test")
-            try runtime.recordReloadAck(sessionId: session.id)
-            #expect(try SessionRepo(connection: db).get(id: session.id)?.reloadAckedAt != nil)
 
             _ = try runtime.start()
             await runtime.shutdown()

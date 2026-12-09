@@ -109,7 +109,7 @@ struct SidecarXMPProviderTests {
         #expect(document.contains("</rdf:Description>"))
         #expect(document.contains("<rdf:li>a</rdf:li>"))
         #expect(document.contains("<rdf:li>b</rdf:li>"))
-        #expect(document.contains("<xmp:Rating>4.0</xmp:Rating>"))
+        #expect(document.contains("<xmp:Rating>4</xmp:Rating>"))
         #expect(document.contains("<xmp:Label>Green</xmp:Label>"))
         #expect(document.contains("<photoshop:Urgency>2</photoshop:Urgency>"))
         #expect(isChildOfDescription(document, element: "dc:subject"))
@@ -182,7 +182,7 @@ struct SidecarXMPProviderTests {
         #expect(!document.contains("xmp:Rating=\"5\""))
         #expect(!document.contains("xmp:Label=\"Green\""))
         #expect(!document.contains("photoshop:Urgency=\"2\""))
-        #expect(document.contains("<xmp:Rating>3.0</xmp:Rating>"))
+        #expect(document.contains("<xmp:Rating>3</xmp:Rating>"))
         #expect(document.contains("<xmp:Label>Red</xmp:Label>"))
         #expect(document.contains("<photoshop:Urgency>1</photoshop:Urgency>"))
         #expect(isChildOfDescription(document, element: "photoshop:Urgency"))
@@ -226,7 +226,7 @@ struct SidecarXMPProviderTests {
         let sidecars = entries.filter { $0.lowercased() == "photo.xmp" }
         #expect(sidecars.count == 1)
         #expect(sidecars.first == "photo.XMP")
-        #expect(try readText(upperPath).contains("<xmp:Rating>2.0</xmp:Rating>"))
+        #expect(try readText(upperPath).contains("<xmp:Rating>2</xmp:Rating>"))
         #expect(try await provider.readAttributes(photoPath: photo).rating == 2)
     }
 
@@ -237,7 +237,7 @@ struct SidecarXMPProviderTests {
         let photo = dir + "/photo.cr3"
         // 故障注入：写盘前把刚插入的 Rating 元素删掉，模拟盘上没生效的写入器。
         let provider = SidecarXMPProvider(writeTransform: { document in
-            document.replacingOccurrences(of: "<xmp:Rating>5.0</xmp:Rating>", with: "")
+            document.replacingOccurrences(of: "<xmp:Rating>5</xmp:Rating>", with: "")
         })
 
         do {

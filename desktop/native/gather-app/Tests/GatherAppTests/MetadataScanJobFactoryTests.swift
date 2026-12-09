@@ -16,11 +16,11 @@ struct MetadataScanJobFactoryTests {
         #expect(request.type == .metadataScan)
         #expect(request.scopeType == "session")
         #expect(request.scopeId == "s1")
-        #expect(request.dedupeKey == "metadata.scan:s1")
+        #expect(request.dedupeKey == "metadata.scan:s1:directory")
         #expect(request.dedupeKey == JobCreateParams.metadataScanDedupeKey(sessionId: "s1"))
     }
 
-    @Test("requestedPaths=nil/空数组 = 目录全树（空 checkpoint，续跑交给 dedupeKey 继承）")
+    @Test("requestedPaths=nil/空数组 = 目录全树（空 checkpoint）")
     func factoryFullTreeScopeHasEmptyCheckpoint() {
         let cases: [[String]?] = [nil, []]
         for paths in cases {
@@ -30,18 +30,32 @@ struct MetadataScanJobFactoryTests {
         }
     }
 
-    @Test("requestedPaths 数组 = 显式集合作用域（键与顺序逐位保留）")
+    @Test("requestedPaths 数组 = 指定路径使用规范化的集合标识")
     func factoryCarriesRequestedPaths() {
         let paths = ["/tmp/b.jpg", "/tmp/a.jpg", "/tmp/目录/c.jpg"]
         let request = JobCreateParams.metadataScan(sessionId: "s1", requestedPaths: paths)
         #expect(
             request.checkpoint == [
-                JobCreateParams.metadataScanRequestedPathsKey: .array(paths.map { .string($0) })
+                "scanScope": .string("paths"),
+                JobCreateParams.metadataScanRequestedPathsKey: .array(paths.sorted().map { .string($0) })
             ]
         )
         #expect(
             request.checkpoint?[JobCreateParams.metadataScanRequestedPathsKey]?
-                .arrayElements?.compactMap(\.stringValue) == paths
+                .arrayElements?.compactMap(\.stringValue) == paths.sorted()
         )
+    }
+    @Test("相同的路径集合复用键，范围或事件代次变化单独入队")
+    func scopeAndGenerationSeparateRequests() {
+        let paths = ["/tmp/a.jpg", "/tmp/b.jpg"]
+        let request = JobCreateParams.metadataScan(sessionId: "s1", requestedPaths: paths)
+        #expect(request.dedupeKey == JobCreateParams.metadataScan(
+            sessionId: "s1", requestedPaths: Array(paths.reversed()) + ["/private/tmp/a.jpg"]).dedupeKey)
+        #expect(request.dedupeKey != JobCreateParams.metadataScan(
+            sessionId: "s1", requestedPaths: ["/tmp/a.jpg"]).dedupeKey)
+        #expect(request.dedupeKey != JobCreateParams.metadataScan(
+            sessionId: "s1", scope: .paths(paths), generation: "watch:2").dedupeKey)
+        #expect(request.dedupeKey != JobCreateParams.metadataScan(
+            sessionId: "s1", scope: .directory).dedupeKey)
     }
 }

@@ -309,11 +309,16 @@ extension DeliveryRepo {
             guard let delivery = try get(path) else {
                 throw DeliveryRepoError.rowNotFound(xmpPath: path)
             }
-            _ = try connection.prepare("""
+            let changed = try connection.prepare("""
                 INSERT INTO delivery_sessions (delivery_id, session_id, confirmed_at, created_at)
                 VALUES (?, ?, '', ?)
                 ON CONFLICT(delivery_id, session_id) DO UPDATE SET confirmed_at = ''
+                WHERE delivery_sessions.confirmed_at <> ''
                 """).run([.int(delivery.id), .text(sessionId), .text(now)])
+            if changed > 0 {
+                try SessionReloadAckRepo(connection: connection)
+                    .clearReloadAck(sessionId: sessionId, timestamp: now)
+            }
             guard let row = try get(path) else {
                 throw DeliveryRepoError.writeNotPersisted(path)
             }

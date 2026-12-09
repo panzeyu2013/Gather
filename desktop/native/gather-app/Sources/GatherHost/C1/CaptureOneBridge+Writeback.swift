@@ -18,11 +18,7 @@ extension CaptureOneBridge {
     /// 写 false 会取消 C1 已有的 pick 且读回只能当 unreviewed（不可逆）。
     /// 不写任何关键词：G4 明确禁止用 culling:keep 污染 C1 词库。
     ///
-    /// 收口：写的是 C1 catalog 本身（已是权威），因此**不**再对同一 variant 调
-    /// reload metadata（那会把盘上旧 XMP 读回、覆盖刚写入的判断）。**全部命中**时
-    /// 才沿用 durable reload-ack（sessions.reload_acked_at），confirm/finalize 门禁
-    /// 照常放行；部分成功（notFound/skipped/skippedMultiVariant）不写 ack
-    ///（A1：避免门禁误放行）。
+    /// 直接编辑 C1 catalog，回执范围由本次变体报告表示。文件写回有独立的重载流程。
     /// 离线/未运行时仍走原 XMP 写回（本方法不触碰 XMP）。
     ///
     /// Wave5（2026-11-11，task-11）补两层安全：
@@ -39,7 +35,7 @@ extension CaptureOneBridge {
     /// 变体级写回取代的是"写 XMP 再让 C1 Load"这条链路；若需要 XMP 权威（离线兜底），
     /// 用户应显式走「写回 XMP…」再手动 Load/手动 ack。
     public func writeVariantJudgements(
-        sessionId: String?,
+        sessionId _: String?,
         items: [C1VariantWritebackItem]
     ) async throws -> C1VariantWritebackReport {
         var unique: [C1VariantWritebackItem] = []
@@ -115,20 +111,6 @@ extension CaptureOneBridge {
             notFound.append(contentsOf: missingItems.map(\.photoPath))
         }
 
-        // A1：部分写回**不解门禁**。reload-acked 是会话级"C1 已看到新值"的断言
-        // （DeliveryCoordinator.requireReloadAck 用它放行 confirm/finalize→清理备份），
-        // notFound/skipped/skippedMultiVariant 非空说明有请求没写进 C1；此时写 ack 会让
-        // 交付在 C1 仍显示旧值时被确认/清理。只有全部命中（且确有写入）才写 ack。
-        if written > 0, notFound.isEmpty, skipped == 0,
-           multiVariant.isEmpty, let sessionId {
-            // C1 catalog 已是权威值：写 durable ack 让 confirm/finalize 门禁放行，
-            // 但绝不再触发 reload（会把旧 XMP 读回覆盖判断）。ack 写失败只记日志，
-            // 不掩盖"C1 已写入"的事实（: ack 是会话级簿记，不是写入结果）。
-            do { try recordReloadAck(sessionId) } catch {
-                GatherLogger.log(
-                    "c1.variant_writeback ack failed: \(error)", level: .warn)
-            }
-        }
         return C1VariantWritebackReport(
             written: written, notFound: notFound, skipped: skipped,
             skippedMultiVariant: multiVariant)

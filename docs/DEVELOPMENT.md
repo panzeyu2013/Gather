@@ -292,10 +292,14 @@ GatherApplication（服务编排；交付在 GatherDelivery）
   版本可直接使用；旧版本、版本更高、版本 0 有表、形态不符、非 SQLite 文件默认 fail
   closed。开发重置策略才把 db/-wal/-shm 改名为 `<db>.incompatible-<ts>` 后重建
   （ADR-005/006）。
-- 导入创建 session、写入照片资产后立即提交 `metadata.scan` 任务；任务中心负责进度、
-  失败显示、重试和取消。
+- 导入创建 session、写入照片资产后提交 `metadata.scan`。全树、指定路径和工作区
+  扫描各有独立标识，目录监听还携带事件代次。新扫描独立排队，显式重试沿用原任务的
+  请求。同一会话一次只执行一个索引任务，目录游标在任务持久化后推进。
 - 元数据写回经 `DeliveryCoordinator` + `deliveries/delivery_sessions/delivery_items/
   delivery_intents`，支持失败重试、冲突处理和重启后恢复。
+- Capture One 按写盘照片快照分批重载，复读可核对的评分和色标。全部目标通过且交付
+  修订仍一致时写入回执。XMP 附属文件和内嵌 XMP 共用整数星级编码。升级时清理待
+  确认交付的旧回执，新链接的共享交付需要当前会话重新重载。
 - 文件操作必须使用数据库中已授权的资产路径；删除、移动和覆盖类操作需要显式确认。
 - 重复资产按逻辑资产处理，避免 RAW/JPEG 配对造成重复分析或重复写回。
 

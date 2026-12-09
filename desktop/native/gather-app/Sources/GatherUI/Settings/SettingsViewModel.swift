@@ -21,7 +21,7 @@ public final class SettingsViewModel {
     let settingsAPI: any SettingsAPI
     let cullingAPI: any CullingAPI
     /// C1 预检只用 checkHealth/preflight（不写 reload ack）；reload ack 的写
-    /// 入口在 CaptureOneBridge 的其它注入点（B8.2e 统一为 recordReloadAck 闭包）。
+    /// 回执由 Host 完成重载后写入交付状态。
     /// Cut 3 / 3b-3（E-17）：只持 Protocol 的能力面，实现由宿主显式注入。
     let captureOne: any CaptureOneBridging
     /// Cut 4 / 4a-3a：语言的唯一写入入口（本类不直接写旧全局语言，

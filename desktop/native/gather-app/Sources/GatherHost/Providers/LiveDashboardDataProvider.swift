@@ -90,9 +90,7 @@ package final class LiveDashboardDataProvider: DashboardDataProvider {
     }
 
     package func retryIndexScan(sessionId: String) async throws {
-        // R1 P1-3：建任务规则只在协议层工厂定义，适配层不复刻 dedupeKey/checkpoint。
-        let handle = try await jobAPI.start(
-            JobCreateParams.metadataScan(sessionId: sessionId, requestedPaths: nil))
-        handle.drain()
+        let handle = try await jobAPI.retryMetadataScan(sessionId: sessionId)
+        handle?.drain()
     }
 }

@@ -129,7 +129,7 @@ private func makeWave2Bridge(
     scriptOutput: @escaping @Sendable (String) throws -> String
 ) -> CaptureOneBridge {
     CaptureOneBridge(
-        reloadSettleDelay: .zero, recordReloadAck: { _ in },
+        reloadSettleDelay: .zero,
         appleScriptRunner: { script in
             if script.contains("System Events") { return "Capture One" }
             return try scriptOutput(script)

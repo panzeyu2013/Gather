@@ -151,12 +151,14 @@ struct JPEGMetadataWritebackTests {
             sidecar: SidecarXMPProvider(), modeProvider: { "auto" })
         #expect(router.target(for: photo).kind == .embedded, "无 .xmp 的 JPEG 必须走内嵌")
 
-        var attributes = MetadataWriteAttributes()
+        var attributes = MetadataWriteAttributes(rating: 4)
         attributes.descriptive = DescriptiveMetadata(caption: "内嵌新说明")
         try await router.writeAttributes(photoPath: photo, attributes: attributes)
 
         #expect(!FileManager.default.fileExists(atPath: sidecarPath),
                 "内嵌模式不得创建 sidecar（一份真相）")
+        let bytes = try Data(contentsOf: URL(fileURLWithPath: photo))
+        #expect(bytes.range(of: Data("<xmp:Rating>4</xmp:Rating>".utf8)) != nil)
         let parsed = try await ImageIOExifProvider().parse(filePath: photo, isJpeg: true)
         let disk = parsed.flatMap(MetadataAttributes.embeddedAttributesFromParse)
         #expect(disk?.descriptive?.caption == "内嵌新说明", "值必须真的写进 APP1")

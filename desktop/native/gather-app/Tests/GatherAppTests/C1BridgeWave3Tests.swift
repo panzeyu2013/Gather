@@ -162,7 +162,10 @@ private func makeWave3Bridge(
     scriptOutput: @escaping @Sendable (String) throws -> String
 ) -> CaptureOneBridge {
     CaptureOneBridge(
-        reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
+        reloadSettleDelay: .zero,
+        prepareReload: { sessionId in
+            CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
+        },
         appleScriptRunner: { script in
             if script.contains("System Events") { return "Capture One" }
             // R1 写前回读：必须是只读的变体数脚本（写回脚本没有这个表达式）。
@@ -193,8 +196,8 @@ struct C1BridgeWave3WritebackTests {
         #expect(CaptureOneBridge.parseVariantWritebackReport("1\nx", expected: 2) == nil)
     }
 
-    @Test("A1：全部命中才写 durable reload-ack")
-    func writesAndAcksOnlyWhenFullyWritten() async throws {
+    @Test("全部命中的变体直写只返回 catalog 结果")
+    func completeVariantWriteDoesNotAckPhotoDelivery() async throws {
         let ack = LockedBox(Wave3AckState())
         let bridge = makeWave3Bridge(ack: ack) { _ in "1\n1" }
         let report = try await bridge.writeVariantJudgements(
@@ -206,7 +209,7 @@ struct C1BridgeWave3WritebackTests {
         #expect(report.written == 2)
         #expect(report.notFound.isEmpty)
         #expect(report.skipped == 0)
-        #expect(ack.lock.withLock { ack.ids } == ["s1"])
+        #expect(ack.lock.withLock { ack.ids }.isEmpty)
     }
 
     /// A1 回归：部分成功**不得**写 ack（旧实现 written>0 即 ack，会让 confirm/finalize 在
@@ -331,7 +334,10 @@ struct C1BridgeWave3WritebackTests {
         let ack = LockedBox(Wave3AckState())
         let scripts = LockedBox(Wave3ScriptLog())
         let bridge = CaptureOneBridge(
-            reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
+            reloadSettleDelay: .zero,
+            prepareReload: { sessionId in
+                CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
+            },
             appleScriptRunner: { script in
                 scripts.lock.withLock { scripts.scripts.append(script) }
                 if script.contains("System Events") { return "Capture One" }
@@ -391,7 +397,10 @@ struct C1BridgeWave3WritebackTests {
         let ack = LockedBox(Wave3AckState())
         let logs = LockedBox(Wave3ScriptLog())
         let bridge = CaptureOneBridge(
-            reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
+            reloadSettleDelay: .zero,
+            prepareReload: { sessionId in
+                CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
+            },
             appleScriptRunner: { script in
                 logs.lock.withLock { logs.scripts.append(script) }
                 if script.contains("System Events") { return "Capture One" }
@@ -413,7 +422,7 @@ struct C1BridgeWave3WritebackTests {
             })
         #expect(report.written == 2)
         #expect(report.notFound.isEmpty)
-        #expect(ack.lock.withLock { ack.ids } == ["s1"])
+        #expect(ack.lock.withLock { ack.ids }.isEmpty)
         let scripts = logs.lock.withLock { logs.scripts }
         #expect(scripts.contains {
             $0.contains("browse targetDoc to path \"\(directory.path)\"")
@@ -430,7 +439,10 @@ struct C1BridgeWave3WritebackTests {
         let ack = LockedBox(Wave3AckState())
         let logs = LockedBox(Wave3ScriptLog())
         let bridge = CaptureOneBridge(
-            reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
+            reloadSettleDelay: .zero,
+            prepareReload: { sessionId in
+                CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
+            },
             appleScriptRunner: { script in
                 logs.lock.withLock { logs.scripts.append(script) }
                 if script.contains("System Events") { return "Capture One" }
@@ -649,7 +661,10 @@ private func makeRejectedColorTagBridge(
     reportLines: (@Sendable (String) -> String)? = nil
 ) -> CaptureOneBridge {
     CaptureOneBridge(
-        reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
+        reloadSettleDelay: .zero,
+        prepareReload: { sessionId in
+            CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
+        },
         appleScriptRunner: { script in
             if let scripts { scripts.lock.withLock { scripts.scripts.append(script) } }
             if script.contains("System Events") { return "Capture One" }
@@ -783,7 +798,10 @@ struct C1BridgeWave6RejectedColorTagWriteTests {
         let ack = LockedBox(Wave3AckState())
         let scripts = LockedBox(Wave3ScriptLog())
         let bridge = CaptureOneBridge(
-            reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.ids.append(sessionId) } },
+            reloadSettleDelay: .zero,
+            prepareReload: { sessionId in
+                CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
+            },
             appleScriptRunner: { script in
                 scripts.lock.withLock { scripts.scripts.append(script) }
                 if script.contains("System Events") { return "Capture One" }

@@ -746,10 +746,7 @@ struct GalleryViewModelTests {
 
     // ── B8.2b：index.scan -> JobAPI.start ──
 
-    // 旧 index.scan 分支的建任务形状必须逐字保留：metadata.scan / session /
-    // 会话 id / dedupeKey=「metadata.scan:<id>」/ 空 checkpoint（目录全树；
-    // 漏 dedupe 会重复扫描）。R1 P1-3：形状由协议层工厂单源，下面的
-    // 「捕获请求 == 工厂产出」断言钉住本调用点确实走工厂。
+    // 无可续跑任务时，重建工作区索引。
     @Test func retryIndexEnqueuesMetadataScanThroughJobAPI() async {
         let jobs = B5bJobAPIStub()
         let (viewModel, stub) = makeStubVM(job: jobs)
@@ -773,10 +770,8 @@ struct GalleryViewModelTests {
         #expect(request?.type == .metadataScan)
         #expect(request?.scopeType == "session")
         #expect(request?.scopeId == "s1")
-        #expect(request?.dedupeKey == "metadata.scan:s1")
-        #expect(request?.checkpoint == [:])
         #expect(
-            request == JobCreateParams.metadataScan(sessionId: "s1", requestedPaths: nil),
+            request == JobCreateParams.metadataScan(sessionId: "s1", scope: .workspace),
             "Gallery 必须走协议层 metadata.scan 工厂（dedupeKey/checkpoint 不得在 UI 复刻）"
         )
         // 入队后立即刷新索引状态（头显「扫描中…」）。VM init 的首次加载也会

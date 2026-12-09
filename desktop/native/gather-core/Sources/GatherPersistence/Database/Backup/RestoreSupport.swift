@@ -387,7 +387,6 @@ public enum RestoreCoordinator {
             GatherLogger.log(
                 "restore finished but pre-restore copy missing: \(journal.preRestorePath)",
                 level: .warn)
-            removeJournal(dbPath: dbPath)
             return .applied(RestoreApplied(
                 backupFileName: journal.backupFileName,
                 preRestorePath: journal.preRestorePath,
@@ -395,8 +394,14 @@ public enum RestoreCoordinator {
         }
     }
 
-    public static func finalizeOpened(dbPath: String) throws {
-        guard var journal = try readJournal(dbPath: dbPath) else { return }
+    public static func finalizeOpened(database: Database) throws {
+        let dbPath = database.path
+        guard var journal = try readJournal(dbPath: dbPath), journal.state == .newInstalled else {
+            throw RestoreUnrecoverableError(failure: RestoreFailure(
+                code: "RESTORE_FAILED", message: "恢复库缺少已安装的 journal"))
+        }
+        // 库内准备先提交，journal 再标记完成。中断后可重复应用同一策略。
+        try RestoredLibrary.prepare(database)
         journal.state = .opened
         try writeJournal(journal)
         writeState(
@@ -413,7 +418,11 @@ public enum RestoreCoordinator {
     }
 
     public static func rollbackToPrevious(dbPath: String) throws {
-        guard var journal = try readJournal(dbPath: dbPath) else { return }
+        guard var journal = try readJournal(dbPath: dbPath),
+              FileManager.default.fileExists(atPath: journal.preRestorePath) else {
+            throw RestoreUnrecoverableError(failure: RestoreFailure(
+                code: "RESTORE_FAILED", message: "无法打开恢复库，且没有可回滚的原库"))
+        }
         try rollbackJournal(&journal)
         writeState(
             RestoreOutcome(

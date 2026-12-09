@@ -35,9 +35,8 @@ private func makeCoordinatorV1DB() throws -> DBConnection {
 
 private func coordinatorInsertSession(_ db: DBConnection, _ id: String) throws {
     _ = try db.prepare("""
-        INSERT INTO sessions (id, name, status, reload_acked_at, created_at, updated_at)
-        VALUES (?, '', 'draft', '2026-01-01T00:00:00.000Z',
-                '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+        INSERT INTO sessions (id, name, status, created_at, updated_at)
+        VALUES (?, '', 'draft', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
         """).run([.text(id)])
 }
 
@@ -115,7 +114,7 @@ private struct CoordinatorHarness {
         try coordinatorInsertPhoto(db, id: id, sessionId: sessionId)
     }
 
-    /// §5.4-2：清掉 reload-ack 验证门禁（session 默认已确认）。
+    /// 清掉已有的重载回执以验证收尾门禁。
     func clearReloadAck(_ sessionId: String = "s1") throws {
         _ = try db.prepare("UPDATE sessions SET reload_acked_at = NULL WHERE id = ?")
             .run([.text(sessionId)])
@@ -260,6 +259,7 @@ struct DeliveryCoordinatorTests {
         try driveToWritten(
             harness, xmpPath: xmpPath, revision: revision,
             backupPath: backupPath, baseFingerprint: baseFingerprint)
+        try ackReload(harness.db, sessionId: "s1")
         _ = try harness.coordinator.confirm(sessionId: "s1", module: .culling)
     }
 
@@ -292,6 +292,7 @@ struct DeliveryCoordinatorTests {
             baseFingerprint: "fp-current", baseValues: .object([:]), backupPath: "")
         _ = try harness.deliveryRepo.upsertItem(
             xmpPath: xmp, photoId: "p1", module: .culling, status: .written)
+        try ackReload(harness.db, sessionId: "s1")
 
         let summary = try harness.coordinator.confirm(sessionId: "s1", module: .culling)
         #expect(summary.confirmedLinks == 1)
@@ -387,6 +388,7 @@ struct DeliveryCoordinatorTests {
             xmpPath: xmp, photoId: "p2", module: .culling, status: .written)
         try driveToWritten(harness, xmpPath: xmp)
 
+        try ackReload(harness.db, sessionId: "s1")
         let first = try harness.coordinator.confirm(sessionId: "s1", module: .culling)
         #expect(first.confirmedLinks == 1)
         #expect(first.deliveriesSynced == 0, "s2 未确认：不得翻 synced")
@@ -396,6 +398,7 @@ struct DeliveryCoordinatorTests {
         #expect(try harness.coordinator.sessionSummary(
             sessionId: "s1", module: .culling).state == .written)
 
+        try ackReload(harness.db, sessionId: "s2")
         let second = try harness.coordinator.confirm(sessionId: "s2", module: .culling)
         #expect(second.confirmedLinks == 1)
         #expect(second.deliveriesSynced == 1)
@@ -765,7 +768,6 @@ struct DeliveryCoordinatorTests {
         _ = try harness.deliveryRepo.upsertItem(
             xmpPath: xmp, photoId: "p1", module: .culling, status: .written)
         try driveToWritten(harness, xmpPath: xmp)
-        try harness.clearReloadAck()
 
         do {
             _ = try harness.coordinator.confirm(sessionId: "s1", module: .culling)
@@ -972,6 +974,7 @@ struct DeliveryCoordinatorTests {
             backupPath: backup
         )
         _ = try harness.deliveryRepo.linkSession(xmpPath: xmp, sessionId: "s1")
+        try ackReload(harness.db, sessionId: "s1")
         _ = try harness.coordinator.confirm(sessionId: "s1", module: .culling)
 
         let retried = try await harness.coordinator.finalize(
@@ -1047,6 +1050,7 @@ struct DeliveryCoordinatorTests {
         _ = try harness.deliveryRepo.upsertItem(
             xmpPath: "/v/p2.xmp", photoId: "p2", module: .culling, status: .written)
         _ = try harness.deliveryRepo.linkSession(xmpPath: "/v/p2.xmp", sessionId: "s1")
+        try ackReload(harness.db, sessionId: "s1")
 
         let result = try await harness.coordinator.finalize(
             sessionId: "s1", module: .culling)

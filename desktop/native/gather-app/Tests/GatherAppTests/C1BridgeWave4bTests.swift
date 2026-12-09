@@ -18,63 +18,112 @@ import GatherTestSupport
 @testable import GatherUI
 @testable import GatherHost
 
-// MARK: - 自动 reload：先 select 再 reload（P2 回路断点）
+// MARK: - 已写盘照片重载
 
-@Suite("C1BridgeWave4b reload 前自动 select")
+@Suite("Capture One 交付重载")
 struct C1BridgeWave4bPreselectTests {
     private func makeBridge(
         scripts: LockedBox<ScriptLog>,
         ack: LockedBox<ScriptLog>,
-        written: @escaping (String) throws -> [String] = { _ in [] }
+        written: @escaping (String) throws -> [String] = { _ in [] },
+        rating: Int? = nil,
+        reply: @escaping @Sendable (String) -> String = { _ in "1\n1" }
     ) -> CaptureOneBridge {
         CaptureOneBridge(
-            reloadSettleDelay: .zero, recordReloadAck: { sessionId in ack.lock.withLock { ack.items.append(sessionId) } },
+            reloadSettleDelay: .zero,
+            prepareReload: { id in
+                let targets = try written(id).map { CaptureOneReloadTarget(photoPath: $0, rating: rating) }
+                return CaptureOneReloadPlan(targets: targets) {
+                    ack.lock.withLock { ack.items.append(id) }
+                }
+            },
             appleScriptRunner: { script in
                 scripts.lock.withLock { scripts.items.append(script) }
                 if script.contains("System Events") { return "Capture One" }
-                if script.contains("select targetDoc variants") { return "1\n" }
-                return "2"
-            },
-            writtenPhotoPaths: written)
+                return reply(script)
+            })
     }
 
-    @Test("先按写盘路径 select，再 reload；顺序固定且 ack 照常")
-    func preselectsBeforeReload() async throws {
+    @Test("重载交付的具体照片，跳过选中状态")
+    func reloadsDeliveredPhotos() async throws {
         let scripts = LockedBox(ScriptLog())
         let ack = LockedBox(ScriptLog())
-        let bridge = makeBridge(scripts: scripts, ack: ack) { _ in
+        let bridge = makeBridge(scripts: scripts, ack: ack, written: { _ in
             ["/shoot/a.cr2", "/shoot/b.cr2"]
-        }
+        })
         try await bridge.reloadMetadata(sessionId: "s1")
-        let all = scripts.lock.withLock { scripts.items }
-        let selectIndex = try #require(all.firstIndex { $0.contains("select targetDoc variants") })
-        let reloadIndex = try #require(all.firstIndex { $0.contains("reload metadata v") })
-        #expect(selectIndex < reloadIndex)
-        #expect(all[selectIndex].contains("/shoot/a.cr2"))
+        let commands = scripts.lock.withLock { scripts.items }
+        let reload = try #require(commands.first { $0.contains("reload metadata v") })
+        #expect(reload.contains("/shoot/a.cr2") && reload.contains("/shoot/b.cr2"))
+        #expect(!reload.contains("selected variants"))
         #expect(ack.lock.withLock { ack.items } == ["s1"])
     }
 
-    @Test("未接线写盘路径：退回旧行为（只 reload，不 select）")
-    func withoutWrittenPathsKeepsLegacyReload() async throws {
+    @Test("没有待确认交付时允许手动重载当前选中项")
+    func emptyDeliveryReloadsSelection() async throws {
         let scripts = LockedBox(ScriptLog())
         let ack = LockedBox(ScriptLog())
-        let bridge = makeBridge(scripts: scripts, ack: ack)
+        let bridge = makeBridge(scripts: scripts, ack: ack, reply: { _ in "1" })
         try await bridge.reloadMetadata(sessionId: "s1")
-        let all = scripts.lock.withLock { scripts.items }
-        #expect(!all.contains { $0.contains("select targetDoc variants") })
-        #expect(all.contains { $0.contains("reload metadata v") })
+        #expect(scripts.lock.withLock { scripts.items }.contains { $0.contains("selected variants") })
     }
 
-    @Test("写盘路径读取抛错：仍 reload（不因预选失败阻断门禁收口）")
-    func preselectFailureDoesNotBlockReload() async throws {
+    @Test("快照读取失败时直接报告错误")
+    func snapshotFailureDoesNotReload() async {
         let scripts = LockedBox(ScriptLog())
         let ack = LockedBox(ScriptLog())
-        let bridge = makeBridge(scripts: scripts, ack: ack) { _ in
+        let bridge = makeBridge(scripts: scripts, ack: ack, written: { _ in
             throw GatherError(code: .SESSION_NOT_FOUND)
+        })
+        await #expect(throws: GatherError.self) { try await bridge.reloadMetadata(sessionId: "s1") }
+        #expect(scripts.lock.withLock { scripts.items }.isEmpty)
+        #expect(ack.lock.withLock { ack.items }.isEmpty)
+    }
+
+    @Test("部分重载或报告缺行均不写会话回执", arguments: ["1\n0", "1"])
+    func incompleteReloadDoesNotAck(report: String) async {
+        let scripts = LockedBox(ScriptLog())
+        let ack = LockedBox(ScriptLog())
+        let bridge = makeBridge(scripts: scripts, ack: ack, written: { _ in
+            ["/shoot/a.cr2", "/shoot/b.cr2"]
+        }, reply: { _ in report })
+        await #expect(throws: CaptureOneBridgeError.self) {
+            try await bridge.reloadMetadata(sessionId: "s1")
         }
+        #expect(ack.lock.withLock { ack.items }.isEmpty)
+    }
+
+    @Test("匹配照片但星级未载入时，保留缺失与值不符的计数，拒绝会话回执")
+    func unverifiedMetadataDoesNotAck() async {
+        let scripts = LockedBox(ScriptLog())
+        let ack = LockedBox(ScriptLog())
+        let bridge = makeBridge(scripts: scripts, ack: ack, written: { _ in
+            ["/shoot/a.jpg", "/shoot/b.jpg", "/shoot/c.jpg"]
+        }, rating: 4, reply: { _ in "1\n2\n0" })
+        await #expect(throws: CaptureOneBridgeError.reloadIncomplete(verified: 1, missing: 1, mismatched: 1)) {
+            try await bridge.reloadMetadata(sessionId: "s1")
+        }
+        #expect(scripts.lock.withLock {
+            scripts.items.contains { $0.contains("{\"/shoot/a.jpg\", 4, missing value}") && $0.contains("rating of v") }
+        })
+        #expect(ack.lock.withLock { ack.items }.isEmpty)
+    }
+
+    @Test("大批量跨脚本重载，所有批完成后记一次回执")
+    func largeDeliveryReloadsAllBatches() async throws {
+        let scripts = LockedBox(ScriptLog())
+        let ack = LockedBox(ScriptLog())
+        let limit = CaptureOneBridge.maxVariantWritebackItems
+        let bridge = makeBridge(scripts: scripts, ack: ack, written: { _ in
+            (0...limit).map { "/shoot/\($0).cr2" }
+        }, reply: { script in
+            script.contains("/shoot/\(limit).cr2") ? "1" : String(repeating: "1\n", count: limit)
+        })
         try await bridge.reloadMetadata(sessionId: "s1")
+        let batches = scripts.lock.withLock { scripts.items }.filter { $0.contains("reload metadata v") }
+        #expect(batches.count == 2)
+        #expect(batches.last?.contains("/shoot/\(limit).cr2") == true)
         #expect(ack.lock.withLock { ack.items } == ["s1"])
-        #expect(scripts.lock.withLock { scripts.items }.contains { $0.contains("reload metadata v") })
     }
 }
 

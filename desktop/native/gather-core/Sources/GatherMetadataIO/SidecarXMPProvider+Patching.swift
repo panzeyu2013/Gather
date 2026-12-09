@@ -205,7 +205,9 @@ extension SidecarXMPProvider {
         if let rating = attributes.rating {
             prefixes.append(("xmp", xmpNamespace))
             parts.openTag = removeAttribute(parts.openTag, name: "xmp:Rating")
-            let element = simpleElement("xmp:Rating", value: String(rating))
+            // Capture One 读取整数星级时会忽略 "4.0" 这样的十进制写法。
+            let ratingText = Int(exactly: rating).map(String.init) ?? String(rating)
+            let element = simpleElement("xmp:Rating", value: ratingText)
             if let replaced = replaceElement(parts.inner, name: "xmp:Rating", with: element) {
                 parts.inner = replaced
             } else {

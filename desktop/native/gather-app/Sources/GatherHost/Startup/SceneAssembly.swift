@@ -26,12 +26,6 @@ extension AppBootstrap {
         let restoreLock: RestoreLock?
     }
 
-    /// dbOpen 阶段产物：已打开（必要时回滚重开）的库 + 回滚后的恢复标记。
-    struct DatabaseStageResult {
-        let database: Database
-        let didRestore: Bool
-    }
-
     /// composition 阶段产物：唯一组合根及其派生的 runtime / AppServices / 归档现场。
     struct CompositionStageResult {
         let composition: AppComposition
@@ -111,7 +105,7 @@ extension AppBootstrap {
                 GatherLogger.log(
                     "restore rolled back: \(failure.code) \(failure.message)", level: .warn)
             case .unrecoverable(let failure):
-                // 不能继续 open：空库重建会掩盖数据丢失，且会禁用一次 delivery 回放的语义。
+                // 空库重建会掩盖恢复故障。
                 GatherLogger.log(
                     "restore unrecoverable: \(failure.code) \(failure.message)", level: .error)
                 throw RestoreUnrecoverableError(failure: failure)
@@ -124,53 +118,31 @@ extension AppBootstrap {
         return RestoreStageResult(didRestore: didRestore, restoreLock: restoreLock)
     }
 
-    /// dbOpen 阶段：detached 打开库；恢复后打开失败则回滚旧库并 fail closed。
-    static func makeDatabase(
-        dbURL: URL,
-        didRestore: Bool
-    ) async throws -> DatabaseStageResult {
-        // 复审 P2（C5）：Database.open 会做 schema inspect/assertReady（并可能迁移/恢复），
-        // 是启动期最重的同步 IO；放到 detached 任务，主线程可继续绘制“初始化中…”。
-        // Database/DBConnection 均为 @unchecked Sendable（句柄访问由 connectionLock 串行）。
-        var didRestore = didRestore
-        let openDatabase: @Sendable () async throws -> Database = {
-            try await Task.detached(priority: .userInitiated) {
-                var openOptions = Database.Options.default
-                // schema v1：旧库（v5 及更早）显式归档为 .incompatible-* 后重建，
-                // 与 ADR-036「放弃兼容、单版本一次成型」一致；未来版本的库仍 fail closed。
-                openOptions.resetPolicy = .renameOlderOnly
-                return try Database.open(at: dbURL.path, options: openOptions)
-            }.value
-        }
-        let database: Database
-        if didRestore {
-            do {
-                database = try await openDatabase()
-            } catch {
-                GatherLogger.log(
-                    "Database.open after restore failed; rolling back: \(error)", level: .error)
-                let rolledBack = BestEffort.attempt("rollback restore on open failure") {
-                    try RestoreCoordinator.rollbackToPrevious(dbPath: dbURL.path)
-                }
-                guard rolledBack else {
-                    // 回滚失败 = 现场不可安全继续：fail closed。绝不能按「未恢复」继续启动，
-                    // 否则会在旧库被覆盖后照常回放 delivery（B0 §3.5 明令禁止的路径）。
-                    GatherLogger.log(
-                        "restore rollback failed; failing closed: \(error)", level: .error)
+    /// 完成恢复事务之后，才把连接交给运行时。
+    static func makeDatabase(dbURL: URL, didRestore: Bool) async throws -> Database {
+        try await Task.detached(priority: .userInitiated) {
+            func open(options: Database.Options, restored: Bool) throws -> Database {
+                let database = try Database.open(at: dbURL.path, options: options)
+                do {
+                    try SessionReloadAckRepo(connection: database.connection).upgradeLegacyReceipts()
+                    if restored { try RestoreCoordinator.finalizeOpened(database: database) }
+                    return database
+                } catch {
+                    database.close()
                     throw error
                 }
-                database = try await openDatabase()
-                didRestore = false
             }
             if didRestore {
-                BestEffort.attempt("finalize restore") {
-                    try RestoreCoordinator.finalizeOpened(dbPath: dbURL.path)
+                do {
+                    // 先耐久提交恢复准备，再推进文件系统 journal。
+                    return try open(options: .init(synchronous: .full), restored: true)
+                } catch {
+                    GatherLogger.log("Database preparation after restore failed: \(error)", level: .error)
+                    try RestoreCoordinator.rollbackToPrevious(dbPath: dbURL.path)
                 }
             }
-        } else {
-            database = try await openDatabase()
-        }
-        return DatabaseStageResult(database: database, didRestore: didRestore)
+            return try open(options: .init(resetPolicy: .renameOlderOnly), restored: false)
+        }.value
     }
 
     /// composition 阶段：归档现场 / 库权限 / 设置钩子 / 唯一组合根与 AppServices。
@@ -216,38 +188,9 @@ extension AppBootstrap {
             archivedDatabase: archivedDatabase)
     }
 
-    /// runtime.start 阶段：先发射 detached 启动任务，调用方随后与语言播种并行等待。
-    static func startRuntime(
-        runtime: AppRuntime,
-        replayPendingDeliveries: Bool
-    ) -> Task<[AnalysisJobType], Error> {
-        // B8.3b-1：注册 8 个 executor 并启动 JobService（start 在已启动时幂等、
-        // shutdown 后失败可见）。start 之后还会在后台回放未完成的
-        // delivery_intents（不阻塞 UI；失败写 runtime.deliveryReplayFailure）。
-        // 复审 C5：start 内部会查库（recoverStale/resumeInterrupted）并注册 executor，
-        // 放到 detached 执行；AppRuntime 是 @unchecked Sendable（内部 NSLock 保护生命周期）。
-        //
-        // round-3 性能：runtime.start 先发射，冷启动语言播种与其**并行**（两份都是
-        // 异步等待，互不依赖）。并行安全证明：
-        //   · 语言播种只读 settings.ui_language（SettingsAPI.get，单条 SELECT）并写
-        //     LanguageStore.seed —— MainActor 独占，且 seed 按注释**不广播**（启动
-        //     阶段没有订阅方，持久化早已完成）；
-        //   · runtime.start 只碰 executor 注册 / JobService.start() / 后台 delivery
-        //     回放，不认识 languageStore；两者没有共享可变内存状态。seed 顺带写的
-        //     进程级 GatherLocalization.setAppLanguage 只被 UI 文案出口读取，
-        //     runtime.start 路径（JobService/AppRuntime/WorkflowRegistry）零引用；
-        //   · DB 访问：都经同一个 DBConnection（句柄访问由 connectionLock 串行；
-        //     只读池另有小锁），不存在把同一行写出两种值的事务交叉；
-        //   · 可观测顺序不变：scene 发布前两者都已 await 完成；语言播种早/晚几十 µs
-        //     对用户不可见（首个读 l10n 的视图在 scene 发布后）。
-        // 不并行的候选（证据：2026-11-17 性能专项评审记录；该文档已随 2026-11-18 文档清理移除）：
-        // AppImport.prepareNativeEmbeddingRerun 会 jobService.create，必须严格在
-        // runtime.start（recoverStale/resumeInterrupted）之后，否则恢复与新建的
-        // 先后不可证 —— 保持串行。
-        let runtimeStartTask = Task.detached(priority: .userInitiated) {
-            try runtime.start(replayPendingDeliveries: replayPendingDeliveries)
-        }
-        return runtimeStartTask
+    /// 后台注册工作流、启动调度及回放，和主线程上的语言播种并行。
+    static func startRuntime(runtime: AppRuntime) -> Task<[AnalysisJobType], Error> {
+        Task.detached(priority: .userInitiated) { try runtime.start() }
     }
 
     /// 语言播种阶段：settings.ui_language 是唯一真相源，经 LanguageStore.seed 写入。
@@ -302,31 +245,16 @@ extension AppBootstrap {
             settings: appServices.settings
         )
 
-        // P2（Wave4b）：自动 reload 前先 select「本次写盘」的照片，否则 C1 选中项通常
-        // 不在这些照片上 → reload 必然 .noSelection 并被失败抑制（回路断点）。路径来自
-        // delivery 行（status=written）→ DeliveryRepo.photoPath；读取失败/未接线时返回
-        // 空数组，bridge 退回旧行为（直接 reload）。
-        let writtenPhotoPaths: (String) throws -> [String] = { sessionId in
-            let lifecycle = MetadataLifecycleRepo(connection: runtime.db)
-            let deliveries = DeliveryRepo(connection: runtime.db)
-            var paths: [String] = []
-            var seen = Set<String>()
-            for row in try lifecycle.projections(sessionId: sessionId)
-            where row.status == DeliveryStatus.written.rawValue {
-                guard let delivery = try deliveries.get(row.xmpPath),
-                      !delivery.photoPath.isEmpty else { continue }
-                if seen.insert(delivery.photoPath).inserted {
-                    paths.append(delivery.photoPath)
+        let reloadAcks = SessionReloadAckRepo(connection: runtime.db)
+        let captureOneBridge = CaptureOneBridge(prepareReload: { sessionId in
+            let batch = try reloadAcks.prepare(sessionId: sessionId)
+            return CaptureOneReloadPlan(targets: batch.photos) {
+                guard try reloadAcks.acknowledge(batch) else {
+                    throw CaptureOneBridgeError.scriptFailed(
+                        "Delivery changed while Capture One was reloading. Reload the current batch.")
                 }
             }
-            return paths
-        }
-        // Capture One reload ack 走唯一 runtime（采集成功前不写持久标记）。
-        let captureOneBridge = CaptureOneBridge(
-            recordReloadAck: { sessionId in
-                try runtime.recordReloadAck(sessionId: sessionId)
-            },
-            writtenPhotoPaths: writtenPhotoPaths)
+        })
         CaptureOneBridge.shared = captureOneBridge
         // P1：自动 reload 协调器（手动/自动共用串行队列；C1 未运行时 preflight 会跳过）。
         // P1-10：再注入"本机是否装了 C1"（与组合根门禁同一份 C1Installation 判定）。

@@ -19,3 +19,17 @@ public protocol JobAPI: Sendable {
     /// 建 job 并返回事件流（index.scan / quality.analyze 等不再各自持有建 job 逻辑）。
     func start(_ request: JobRequest) async throws -> JobHandle
 }
+
+public extension JobAPI {
+    /// 重试保留原范围。没有可重试的任务时，发起一次当前工作区扫描。
+    func retryMetadataScan(sessionId: String) async throws -> JobHandle? {
+        let latest = try await list(JobListFilter(includeCheckpoint: false))
+            .first { $0.type == .metadataScan && $0.scopeId == sessionId }
+        if let latest {
+            if !latest.status.isTerminal { return nil }
+            if [.failed, .interrupted, .cancelled].contains(latest.status),
+               try await retry(latest.id) { return nil }
+        }
+        return try await start(.metadataScan(sessionId: sessionId, scope: .workspace))
+    }
+}

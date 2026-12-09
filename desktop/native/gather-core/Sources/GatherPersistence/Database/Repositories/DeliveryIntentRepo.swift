@@ -321,14 +321,26 @@ public final class DeliveryIntentRepo: Sendable {
 
     // MARK: - 读取 / 回放待办
 
+    private static let restoreReviewPrefix = "RESTORE_REVIEW_REQUIRED"
+
+    /// 保留备份中的动作和原诊断，退出执行队列。复核当前磁盘后可提交新操作。
+    func quarantineAfterRestore(at now: String) throws {
+        _ = try connection.prepare("""
+            UPDATE delivery_intents
+            SET error_message = ? || ' (' || phase || ')' ||
+                CASE WHEN error_message = '' THEN '' ELSE ': ' || error_message END,
+                phase = 'applied', updated_at = ?
+            WHERE instr(error_message, ?) <> 1
+            """).run([.text(Self.restoreReviewPrefix), .text(now), .text(Self.restoreReviewPrefix)])
+    }
+
     /// 按 id 读一行（显式列）。id 非正时返回 nil（不可能存在）。
     public func get(_ id: Int64) throws -> DeliveryIntentRow? {
         guard id > 0 else { return nil }
         return try intent(id)
     }
 
-    /// 当前所有非终态 intent，按相位分开（每个列表内 id 升序）。
-    /// **只读**：不做文件操作，不改任何行；applied 行不返回。
+    /// 尚可执行的非终态 intent，按相位分开（每个列表内 id 升序）。
     public func pending() throws -> DeliveryIntentBacklog {
         try backlog()
     }
@@ -361,9 +373,9 @@ public final class DeliveryIntentRepo: Sendable {
         let rows = try connection.prepare("""
             SELECT \(DeliveryIntentRow.selectList)
             FROM delivery_intents
-            WHERE phase = ?
+            WHERE phase = ? AND instr(error_message, ?) <> 1
             ORDER BY id ASC
-            """).query([.text(DeliveryIntentPhase.applied.rawValue)])
+            """).query([.text(DeliveryIntentPhase.applied.rawValue), .text(Self.restoreReviewPrefix)])
         return try rows.map {
             try DeliveryIntentRow(columns: DeliveryIntentRow.columnNames, row: $0)
         }

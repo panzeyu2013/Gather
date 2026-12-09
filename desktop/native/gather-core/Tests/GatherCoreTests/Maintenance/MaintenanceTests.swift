@@ -89,6 +89,31 @@ struct MaintenanceTests {
         let backupURL = dir.appendingPathComponent("Gather-Backup-20260101-000000.sqlite")
         let backupDB = try Database.open(at: backupURL.path)
         try seedSession(backupDB, id: "from-backup")
+        let connection = backupDB.connection
+        let jobs = AnalysisJobRepo(connection: connection)
+        let output = try jobs.create(JobCreateParams(
+            type: .outputRun, scopeType: "session", scopeId: "from-backup",
+            dedupeKey: "publish", checkpoint: ["input": .object(["path": .string("/old/output")])]))
+        let ingest = try jobs.create(JobCreateParams(
+            type: .checksumBackfill, scopeType: "session", scopeId: "from-backup",
+            dedupeKey: "legacy-ingest", checkpoint: ["operation": .string("ingest")]))
+        let index = try jobs.create(.metadataScan(sessionId: "from-backup", scope: .directory))
+        #expect(try jobs.claim(id: index.id, leaseOwner: "old-launch"))
+        _ = try connection.prepare("""
+            INSERT INTO deliveries (id, xmp_path, status, created_at, updated_at)
+            VALUES (1, '/shoot/image.xmp', 'synced', 'now', 'now');
+            """).run()
+        _ = try connection.prepare("""
+            INSERT INTO delivery_sessions (delivery_id, session_id, confirmed_at)
+            VALUES (1, 'from-backup', 'old')
+            """).run()
+        #expect(try SessionRepo(connection: connection).setReloadAckedAt(sessionId: "from-backup", iso: "old"))
+        for phase in ["prepared", "applied"] {
+            _ = try connection.prepare("""
+                INSERT INTO delivery_intents (kind, xmp_path, phase, created_at, updated_at)
+                VALUES ('cleanup', '/shoot/image.xmp', ?, 'now', 'now')
+                """).run([.text(phase)])
+        }
         backupDB.close()
         let verification = try BackupVerifier.verify(path: backupURL.path)
 
@@ -122,10 +147,28 @@ struct MaintenanceTests {
         let reopened = try Database.open(at: dbURL.path)
         let row = try reopened.connection.prepare("SELECT id FROM sessions").get([])
         #expect(row?[0].textValue == "from-backup")
+        try RestoreCoordinator.finalizeOpened(database: reopened)
         reopened.close()
-
-        try RestoreCoordinator.finalizeOpened(dbPath: dbURL.path)
         #expect(!FileManager.default.fileExists(atPath: journalPath))
+
+        let restarted = try Database.open(at: dbURL.path)
+        defer { restarted.close() }
+        let restoredConnection = restarted.connection
+        let restoredJobs = AnalysisJobRepo(connection: restoredConnection)
+        #expect(try restoredJobs.resumeInterrupted(types: [.outputRun, .checksumBackfill, .metadataScan]) == 1)
+        #expect(try restoredJobs.list(status: .queued).map(\.id) == [index.id])
+        #expect(try restoredJobs.get(output.id)?.status == .failed)
+        #expect(try restoredJobs.get(output.id)?.checkpoint == output.checkpoint)
+        #expect(try restoredJobs.get(ingest.id)?.status == .failed)
+        #expect(try restoredJobs.latestTerminalCheckpoint(dedupeKey: output.dedupeKey) == nil)
+        #expect(try restoredJobs.retry(output.id))
+        #expect(try restoredJobs.get(output.id)?.status == .queued)
+        let intents = DeliveryIntentRepo(connection: restoredConnection)
+        #expect(try intents.replayAll().all.isEmpty)
+        #expect(try intents.get(1)?.errorMessage.hasPrefix("RESTORE_REVIEW_REQUIRED") == true)
+        #expect(try intents.get(2)?.errorMessage.hasPrefix("RESTORE_REVIEW_REQUIRED") == true)
+        #expect(try DeliveryRepo(connection: restoredConnection).get("/shoot/image.xmp")?.status == "conflict")
+        #expect(try SessionReloadAckRepo(connection: restoredConnection).reloadAck(sessionId: "from-backup") == nil)
     }
 
     @Test("oldMoved 状态回滚旧库")

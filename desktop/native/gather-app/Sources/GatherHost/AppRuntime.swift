@@ -1,6 +1,5 @@
 // desktop/native/gather-app/Sources/GatherHost/AppRuntime.swift
-// Cut 1 / B8.3b-1：宿主运行时生命周期（executor 注册 / JobService 启动 / 优雅停机 /
-// Capture One reload ack）。
+// 宿主运行时生命周期（注册工作流、启动调度和回放、优雅停机）。
 //
 // 本文件只承接“运行时”职责，**不构造任何业务服务**：db / jobService /
 // executorDeps 全部由组合根（AppComposition.make）构造后复用同一批实例，
@@ -50,9 +49,6 @@ public final class AppRuntime: @unchecked Sendable {
     /// 唯一的交付编排器（启动回放的执行者；与四域注入的是同一实例）。
     private let delivery: DeliveryCoordinator
 
-    /// reload ack 的写入面：与旧实现一致，只写持久列，不伪造成功。
-    private let sessionRepo: SessionRepo
-
     private let lock = NSLock()
     private var lifecycle: Lifecycle = .idle
     private var shutdownTask: Task<Void, Never>?
@@ -80,7 +76,6 @@ public final class AppRuntime: @unchecked Sendable {
         self.jobService = jobService
         self.delivery = delivery
         self.executorDeps = executorDeps
-        self.sessionRepo = SessionRepo(connection: db)
     }
 
     /// 启动：注册 8 个 executor → 启动 JobService 调度器。
@@ -90,7 +85,7 @@ public final class AppRuntime: @unchecked Sendable {
     ///   的连接上“看起来启动成功”）。
     /// - 返回值只用于装配期自检与测试断言，生产调用方可忽略。
     @discardableResult
-    public func start(replayPendingDeliveries: Bool = true) throws -> [AnalysisJobType] {
+    public func start() throws -> [AnalysisJobType] {
         lock.lock()
         switch lifecycle {
         case .stopped:
@@ -106,13 +101,7 @@ public final class AppRuntime: @unchecked Sendable {
             registeredTypes = types
             lifecycle = .running
             lock.unlock()
-            // jobService 已在运行：此时才允许回放（回放可能补 DB 段并触发文件阶段，
-            // 不得早于调度器启动，否则写回执行器还没就绪）。
-            // 恢复备份后的首次启动必须关闭自动回放：备份里的旧 intent 可能覆盖
-            // 比备份更新的 XMP（B0 §3.5）。
-            if replayPendingDeliveries {
-                scheduleDeliveryReplay()
-            }
+            scheduleDeliveryReplay()
             return types
         }
     }
@@ -187,12 +176,6 @@ public final class AppRuntime: @unchecked Sendable {
     public func shutdown() async {
         let task = beginShutdown()
         await task?.value
-    }
-
-    /// Capture One 脚本成功后由宿主调用，写入持久 reload ack；页面不得在
-    /// AppleScript 失败时伪造该标记。
-    public func recordReloadAck(sessionId: String) throws {
-        _ = try sessionRepo.setReloadAckedAt(sessionId: sessionId, iso: nowISOString())
     }
 
     /// executor 注册的唯一入口（装配期自检与 start() 共用，避免两份清单）。

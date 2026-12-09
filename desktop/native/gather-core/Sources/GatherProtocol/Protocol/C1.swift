@@ -12,8 +12,7 @@
 // 3b-3 做，届时静态脚本入口按 `type(of: bridge).documentProbeScript(appName:)`
 // 调用（协议静态要求无法通过实例调用）。
 //
-// recordReloadAck 不在协议里：它是 CaptureOneBridge.init 注入的持久化闭包
-// （生产为 AppRuntime.recordReloadAck），不是 UI 可调用的能力成员。
+// Host 以交付快照接线重载和回执；UI 只发起一次重载操作。
 //
 // Wave1（2026-11-11，task-6）在 G1/G2 上补齐两处：
 //   · CaptureOneBridgeError 增加 .noSelection —— C1 16.7 sdef 里 reload metadata
@@ -81,6 +80,7 @@ public enum CaptureOneBridgeError: Error, Equatable, CustomStringConvertible, Se
     /// "假装成功"，也不允许退化成 document 级盲发——直接报码，让用户先在 C1
     /// 选片（或用「在 Capture One 中显示」把照片选中）。
     case noSelection
+    case reloadIncomplete(verified: Int, missing: Int, mismatched: Int)
     case scriptFailed(String)
 
     public var code: GatherErrorCode {
@@ -90,11 +90,30 @@ public enum CaptureOneBridgeError: Error, Equatable, CustomStringConvertible, Se
         case .notAuthorized: return .C1_NOT_AUTHORIZED
         case .timedOut: return .C1_SCRIPT_TIMEOUT
         case .noSelection: return .C1_NO_SELECTED_PHOTOS
+        case .reloadIncomplete: return .C1_RELOAD_INCOMPLETE
         case .scriptFailed: return .C1_SCRIPT_FAILED
         }
     }
 
-    public var description: String { code.rawValue }
+    public var description: String {
+        if case let .reloadIncomplete(verified, missing, mismatched) = self {
+            return "\(code.rawValue) verified=\(verified) missing=\(missing) mismatched=\(mismatched)"
+        }
+        return code.rawValue
+    }
+}
+
+/// 一个已写盘的照片及 Capture One 可核对的判断字段。
+public struct CaptureOneReloadTarget: Equatable, Sendable {
+    public let photoPath: String
+    public let rating: Int?
+    public let colorTag: Int?
+
+    public init(photoPath: String, rating: Int? = nil, colorTag: Int? = nil) {
+        self.photoPath = photoPath
+        self.rating = rating
+        self.colorTag = colorTag
+    }
 }
 
 /// UI 依赖的 Capture One 能力面（实现：CaptureOneBridge，在 GatherHost）。
@@ -108,10 +127,7 @@ public protocol CaptureOneBridging: Sendable {
     /// C1 16.7 sdef 依据：selected variants 是 **application** 属性（当前文档
     /// 浏览器里的选中项），variant 本身没有 path，路径在 parent image 的 path。
     func selectedPhotoPaths() async throws -> [String]
-    /// 让 Capture One 重新读取当前选中 variant 的源文件元数据，成功后才写 durable ack。
-    ///
-    /// C1 16.7 sdef 依据：reload metadata 的直接参数是 **variant**（per-variant），
-    /// 没有选中项时抛 .noSelection（不盲发、不写 ack）。
+    /// 让 Capture One 重载当前交付并回读可核对的判断字段。没有待确认交付时重载选中项。
     func reloadMetadata(sessionId: String) async throws
     /// System Events 进程探测 + 应用名解析。
     func checkHealth() async -> Result<String, CaptureOneBridgeError>

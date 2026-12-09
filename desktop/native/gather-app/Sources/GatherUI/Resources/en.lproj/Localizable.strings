@@ -864,6 +864,7 @@
 "Capture One 未打开文档。请先在 Capture One 中打开目录（Document）。" = "Capture One has no document open. Open the folder (Document) in Capture One first.";
 "缺少自动化权限。请在 系统设置 → 隐私与安全性 → 自动化 中允许 Gather 控制 Capture One，然后重试。" = "Automation permission is missing. Allow Gather to control Capture One in System Settings → Privacy & Security → Automation, then try again.";
 "与 Capture One 通信失败，请重试。" = "Communication with Capture One failed. Please try again.";
+"Capture One 尚未读入全部写回值。请核对当前照片集合与元数据读取设置，再重试加载。" = "Capture One has not loaded all written values. Check the current collection and metadata settings, then reload.";
 "与 Capture One 通信超时，请重试。" = "Communication with Capture One timed out. Please try again.";
 "读取目录失败" = "Failed to read the directory";
 "冲突项目必须选择保留当前 XMP 或恢复写入前状态" = "For conflicting items you must choose to keep the current XMP or restore the pre-writeback state";
@@ -929,7 +930,7 @@
 "在 Capture One 中选中这些照片；只改变选中，不导入" = "Select these photos in Capture One; changes the selection only, no import";
 "我已在 Capture One 手动加载元数据" = "I loaded metadata manually in Capture One";
 "在 Capture One 手动执行 Load Metadata 后点击；记录重载确认，解除确认/结束同步的门禁" = "Click after running Load Metadata manually in Capture One; records the reload confirmation so confirm/finalize are unblocked";
-"让 Capture One 重新读取本次写回（对 C1 当前选中的照片生效）" = "Make Capture One re-read this writeback (applies to the photos currently selected in Capture One)";
+"在 Capture One 当前集合中加载本次写回的照片" = "Reload the photos from this writeback in the current Capture One collection";
 "已记录手动加载，可以确认同步" = "Manual load recorded; you can confirm the sync";
 "已记录：你在 Capture One 中手动加载了元数据，现在可以确认同步" = "Recorded: you loaded metadata manually in Capture One; you can now confirm the sync";
 "请先选择照片（或让当前照片可见）" = "Select photos first (or make the current photo visible)";
@@ -2882,6 +2883,8 @@
 /* Round2 / task-13：CJK 标点分隔符与组合模板（中文 key，英文值；禁止把全角标点硬编码进 UI 文案） */
 "%@，%@" = "%@, %@";
 "%@（%@）" = "%@ (%@)";
+
+"此任务来自备份，请检查文件和目标位置后重试。" = "This task was restored from a backup. Check the files and destination before retrying.";
 
 /* Capture One handoff */
 "在 Capture One 中写回判断（变体级）…" = "Write Variant Judgements to Capture One…";

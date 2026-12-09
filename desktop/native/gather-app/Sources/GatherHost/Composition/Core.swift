@@ -230,8 +230,7 @@ struct CompositionCore {
             reports: ExportReportRepo(connection: db))
         let outputService = OutputService(
             exportService: exportService,
-            presentationSource: DatabaseOutputPresentationSource(
-                repo: OutputPresentationRepo(connection: db)))
+            presentationSource: OutputPresentationRepo(connection: db))
         let imagePreloadService = ImagePreloadService()
         let resolvedFaceKwService = faceKwService ?? FaceKwService(
             photoRepo: photoRepo, sessionRepo: sessionRepo,

@@ -140,6 +140,7 @@ struct CullingSyncControls: View {
 
     /// 逐按钮禁用 hint（对齐旧版 c1-sync-controls.ts 的独立 title 提示粒度）。
     private var syncLoadHint: String {
+        if viewModel.canLoadMetadata { return l10n("在 Capture One 当前集合中加载本次写回的照片") }
         switch viewModel.syncFlowState() {
         case .synced: return l10n("已完成同步，无需再次加载元数据")
         case .failed: return l10n("存在写入失败项，请先重试")

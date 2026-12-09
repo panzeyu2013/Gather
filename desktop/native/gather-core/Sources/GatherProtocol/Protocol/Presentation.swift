@@ -7,6 +7,21 @@
 
 import Foundation
 
+/// 按请求顺序返回展示字段。成片路径和名称由导出结果提供。
+public struct OutputPresentationSnapshot: Equatable, Sendable {
+    public let items: [DeliveryPresentationItem]
+    public let metadataMissing: Int
+
+    public init(items: [DeliveryPresentationItem] = [], metadataMissing: Int = 0) {
+        self.items = items
+        self.metadataMissing = metadataMissing
+    }
+}
+
+public protocol OutputPresentationSource: Sendable {
+    func presentations(sessionId: String, photoIds: [String]) throws -> OutputPresentationSnapshot
+}
+
 /// 联系表/画廊单张的展示字段。全部来自 photo_metadata_cache + culling_decisions +
 /// triage_suggestions；缺行时回落默认值，绝不阻断导出。
 public struct DeliveryPresentationItem: Codable, Equatable, Sendable, Identifiable {

@@ -97,8 +97,8 @@ private func makeWave1Bridge(
     scriptOutput: @escaping @Sendable (String) throws -> String
 ) -> CaptureOneBridge {
     CaptureOneBridge(
-        reloadSettleDelay: .zero, recordReloadAck: { sessionId in
-            ack.lock.withLock { ack.ids.append(sessionId) }
+        reloadSettleDelay: .zero, prepareReload: { sessionId in
+            CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
         },
         appleScriptRunner: { script in
             // 应用名探测（System Events）必须回一个安全名字，否则桥会在预检阶段退出。
@@ -129,7 +129,9 @@ struct C1BridgeWave1ReloadTests {
         let ack = LockedBox(Wave1AckStamp())
         let bridge = CaptureOneBridge(
             reloadSettleDelay: .milliseconds(80),
-            recordReloadAck: { _ in ack.lock.withLock { ack.at = Date() } },
+            prepareReload: { _ in
+                CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.at = Date() } }
+            },
             appleScriptRunner: { script in
                 if script.contains("System Events") { return "Capture One" }
                 return "1"

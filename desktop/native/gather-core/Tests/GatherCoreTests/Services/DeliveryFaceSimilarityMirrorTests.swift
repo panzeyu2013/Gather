@@ -26,11 +26,11 @@ import GatherTestSupport
 
 // MARK: - fixtures
 
-private func addMirrorSession(_ db: DBConnection, _ id: String, acked: Bool = true) throws {
+private func addMirrorSession(_ db: DBConnection, _ id: String) throws {
     _ = try db.prepare("""
-        INSERT INTO sessions (id, name, status, reload_acked_at, created_at, updated_at)
-        VALUES (?, '', 'draft', ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
-        """).run([.text(id), .text(acked ? "2026-01-01T00:00:00.000Z" : "")])
+        INSERT INTO sessions (id, name, status, created_at, updated_at)
+        VALUES (?, '', 'draft', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+        """).run([.text(id)])
 }
 
 private final class MirrorFingerprint: @unchecked Sendable {
@@ -268,6 +268,7 @@ private func seedSyncedDelivery(
             baseValues: .object(["rating": .number(3)])
         )]
     )
+    try ackReload(harness.db, sessionId: "s1")
     _ = try harness.coordinator.confirm(sessionId: "s1", module: module)
 }
 
@@ -490,6 +491,8 @@ struct DeliveryConfirmDomainTests {
             ]
         )
         _ = try harness.deliveryRepo.linkSession(xmpPath: "/shoot/shared.xmp", sessionId: "s2")
+        try ackReload(harness.db, sessionId: "s1")
+        try ackReload(harness.db, sessionId: "s2")
     }
 
     @Test("face confirm：先确认一方抛 OTHER_SESSION_PENDING，对方确认后 synced")

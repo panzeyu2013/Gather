@@ -318,7 +318,7 @@ struct ControlCenterAPITests {
         #expect(request.type == .metadataScan)
         #expect(request.scopeType == "session")
         #expect(request.scopeId == "s1")
-        #expect(request.dedupeKey == "metadata.scan:s1")
+        #expect(request.dedupeKey == JobCreateParams.metadataScanDedupeKey(sessionId: "s1"))
         #expect(
             request == JobCreateParams.metadataScan(sessionId: "s1", requestedPaths: nil),
             "ControlCenter 必须走协议层 metadata.scan 工厂"

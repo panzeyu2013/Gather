@@ -105,16 +105,13 @@ extension GalleryViewModel {
 
     /// TS handleRetryIndex：重新入队 metadata.scan；入队后立即刷新状态
     ///（JobService 同步建行 → workspace.status 即报 active → 头显「扫描中…」）。
-    /// R1 P1-3：建任务语义（scope/dedupeKey/checkpoint）由
-    /// `JobCreateParams.metadataScan` 单源定义；这里只表达「重跑 = 目录全树，
-    /// requestedPaths 交给 JobService 按 dedupeKey 继承续跑」。
+    /// 有失败任务时沿用原扫描范围，或重新扫描当前工作区。
     public func retryIndex() async {
         do {
-            let handle = try await jobAPI.start(
-                JobCreateParams.metadataScan(sessionId: sessionId, requestedPaths: nil))
+            let handle = try await jobAPI.retryMetadataScan(sessionId: sessionId)
             // 索引头由 workspace.status 轮询 + 任务事件推进；这里消费掉事件流，
             // 避免观察者/AsyncStream 悬挂（与 Dashboard 的 retryScan 同款）。
-            handle.drain()
+            handle?.drain()
         } catch {
             actionError = CommandError(error)
         }

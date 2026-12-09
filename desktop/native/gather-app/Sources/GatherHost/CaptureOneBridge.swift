@@ -83,6 +83,11 @@ private final class CaptureOneBridgeStorage: @unchecked Sendable {
 // P1 §3.10.2/§3.10.3 的 DTO（C1SelectionOutcome / C1AdjustmentHint 等）声明在 GatherUI
 // 的 CullingViewModel+Writeback.swift（UI 端口），本文件只负责实现与脚本。
 
+struct CaptureOneReloadPlan {
+    let targets: [CaptureOneReloadTarget]
+    let acknowledge: () throws -> Void
+}
+
 public final class CaptureOneBridge: CaptureOneBridging, @unchecked Sendable {
     private static let sharedStorage = CaptureOneBridgeStorage()
 
@@ -94,7 +99,7 @@ public final class CaptureOneBridge: CaptureOneBridging, @unchecked Sendable {
     }
 
     let reloadSettleDelay: Duration
-    let recordReloadAck: (String) throws -> Void
+    let prepareReload: (String) throws -> CaptureOneReloadPlan
     /// AppleScript 执行接缝（nil = 真跑 osascript）。
     ///
     /// 为什么需要：脚本契约（对象归属/直接参数类型）与错误语义（无选中不盲发、
@@ -103,29 +108,26 @@ public final class CaptureOneBridge: CaptureOneBridging, @unchecked Sendable {
     let appleScriptRunner: (@Sendable (String) async throws -> String)?
     /// P2（Wave4b）：本机是否安装 C1（Hot Folder 提示等 UI 据此 gate）。
     private let isC1Installed: () -> Bool
-    /// P2（Wave4b）：本会话「已写盘」的照片路径（自动 reload 前先 select，避免必然 noSelection）。
-    let writtenPhotoPaths: (String) throws -> [String]
-
-    /// - Parameter recordReloadAck：Capture One 脚本成功后的持久 ack 写入。
-    ///   生产由组合根的 AppRuntime.recordReloadAck 提供（同一 SessionRepo
-    ///   写库语义）；测试可注入空实现/闭包。B8.3b-2b 起不再接收命令面。
-    /// - Parameter appleScriptRunner：AppleScript 执行接缝（仅测试注入）。
-    /// - Parameter isC1Installed：本机是否安装 Capture One（默认走进程级快照）。
-    /// - Parameter reloadSettleDelay：脚本成功后等待 C1 读取 XMP 的窗口（生产默认 500 ms；
-    ///   注入 appleScriptRunner 的测试传 .zero，避免每个用例白等半秒）。
-    /// - Parameter writtenPhotoPaths：本会话已写盘照片路径（默认不起作用 = 旧行为）。
-    public init(
+    public convenience init(
         reloadSettleDelay: Duration = .milliseconds(500),
-        recordReloadAck: @escaping (String) throws -> Void = { _ in },
         appleScriptRunner: (@Sendable (String) async throws -> String)? = nil,
-        isC1Installed: (() -> Bool)? = nil,
-        writtenPhotoPaths: @escaping (String) throws -> [String] = { _ in [] }
+        isC1Installed: (() -> Bool)? = nil
+    ) {
+        self.init(reloadSettleDelay: reloadSettleDelay, prepareReload: { _ in
+            CaptureOneReloadPlan(targets: [], acknowledge: {})
+        }, appleScriptRunner: appleScriptRunner, isC1Installed: isC1Installed)
+    }
+
+    init(
+        reloadSettleDelay: Duration = .milliseconds(500),
+        prepareReload: @escaping (String) throws -> CaptureOneReloadPlan,
+        appleScriptRunner: (@Sendable (String) async throws -> String)? = nil,
+        isC1Installed: (() -> Bool)? = nil
     ) {
         self.reloadSettleDelay = reloadSettleDelay
-        self.recordReloadAck = recordReloadAck
         self.appleScriptRunner = appleScriptRunner
         self.isC1Installed = isC1Installed ?? { C1Installation.isInstalled() }
-        self.writtenPhotoPaths = writtenPhotoPaths
+        self.prepareReload = prepareReload
     }
 
     /// P2（Wave4b）：Hot Folder 提示等 UI 只在装了 C1 时展示；同步读（进程级快照）。

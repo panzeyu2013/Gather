@@ -216,6 +216,10 @@ extension CullingViewModel {
               let failure = coordinator.currentAutoReloadFailure(),
               failure.sessionId == sessionId else { return }
         notice = nil
+        if failure.code == GatherErrorCode.C1_RELOAD_INCOMPLETE.rawValue {
+            errorMessage = CommandError(code: failure.code, diagnostic: failure.message)
+            return
+        }
         // G2：reload 是 per-variant 的，C1 里没有选中项时脚本必然无从执行。
         // 这时给出可执行的下一步（先把照片交给 C1 选中，再重载），而不是笼统的"手动 Load"。
         if failure.code == GatherErrorCode.C1_NO_SELECTED_PHOTOS.rawValue {
@@ -320,9 +324,7 @@ extension CullingViewModel {
     /// A3：C1 16.7 的 variant 只有布尔 pick、**没有 reject 位**，因此写回只表达 keep
     ///（picked → pick=true）；淘汰/未处理不写 pick（保留 C1 现值），**不写关键词**
     ///（G4：不污染 C1 词库）。
-    /// A1：只有**全部命中**（notFound/skipped/skippedMultiVariant 为空）bridge 才写
-    /// durable reload-ack；部分成功时给出可执行下一步，避免 confirm/finalize 在 C1
-    /// 仍显示旧值时推进。
+    /// 直接编辑变体只更新 catalog；XMP 写回的确认由重载操作单独完成。
     /// A4：items 只覆盖当前页；跨页选择会明确提示「仅当前页 N/M」，不再静默截断。
     /// Wave5（R1/R3）：多 variant 不猜目标（bridge 整条跳过并回 skippedMultiVariant），
     /// 用户需回 C1 选定变体后重试或改用「写回 XMP…」；notFound 表示 bridge 已尝试按
@@ -356,7 +358,6 @@ extension CullingViewModel {
                     params: ["\(report.written)", "\(selectedPhotoIds.count)"])
             } else if !report.skippedMultiVariant.isEmpty
                         || !report.notFound.isEmpty || report.skipped > 0 {
-                // A1：部分成功不解除门禁（bridge 不写 durable ack），提示可执行下一步。
                 // R1/R3：多变体与"不在当前集合"是两种不同的下一步，逐项说清。
                 notice = CullingNotice(
                     "已写回 %lld 个变体；%lld 张多变体未写回、%lld 张不在 C1 当前集合、%lld 张超上限未写回（未解除 C1 重载门禁）",

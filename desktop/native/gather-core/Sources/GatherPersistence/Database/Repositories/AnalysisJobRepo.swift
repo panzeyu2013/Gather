@@ -79,10 +79,10 @@ public struct AnalysisJobRow {
 }
 
 /// 终态集合（状态机唯一入口用它校验，调用方不得自行拼字符串）。
-public let terminalAnalysisJobStatuses: Set<AnalysisJobStatus> = [.succeeded, .failed, .cancelled, .interrupted]
+public let terminalAnalysisJobStatuses = Set(AnalysisJobStatus.allCases.filter(\.isTerminal))
 
 /// 活跃集合（同一 dedupeKey 只允许一条）。
-public let activeAnalysisJobStatuses: Set<AnalysisJobStatus> = [.queued, .running, .cancelling]
+public let activeAnalysisJobStatuses = Set(AnalysisJobStatus.allCases.filter { !$0.isTerminal })
 
 public enum AnalysisJobRepoError: Error, Equatable {
     /// finish/clearTerminal 收到了非终态目标（编程错误，不得静默接受）。
@@ -122,7 +122,8 @@ public final class AnalysisJobRepo {
             return toData(active)
         }
         var checkpoint = params.checkpoint ?? [:]
-        if inheritCheckpoint, let previous = try latestTerminalRow(dedupeKey: params.dedupeKey) {
+        if inheritCheckpoint, params.type != .metadataScan,
+           let previous = try latestTerminalRow(dedupeKey: params.dedupeKey) {
             for (key, value) in toData(previous).checkpoint where checkpoint[key] == nil {
                 checkpoint[key] = value
             }
@@ -211,11 +212,39 @@ public final class AnalysisJobRepo {
         try connection.prepare("""
             SELECT \(TableColumns.sql(TableColumns.analysisJobs)) FROM analysis_jobs
             WHERE dedupe_key = ? AND status IN ('succeeded', 'failed', 'cancelled', 'interrupted')
+              AND error_code <> ?
             ORDER BY updated_at DESC, rowid DESC LIMIT 1
-            """).get([.text(dedupeKey)]).map(AnalysisJobRow.init)
+            """).get([.text(dedupeKey), .text(Self.restoreReviewCode)]).map(AnalysisJobRow.init)
     }
 
     // MARK: - 状态迁移
+
+    private static let restoreReviewCode = GatherErrorCode.JOB_RESTORE_REVIEW_REQUIRED.rawValue
+
+    /// 备份只包含库。普通索引可重新计算，摄取及导出需用户确认后重试。
+    func prepareAfterRestore(at now: String) throws {
+        let external = """
+            (type = 'output.run' OR (type = 'checksum.backfill' AND (
+              dedupe_key LIKE 'ingest.run:%' OR CASE WHEN json_valid(checkpoint_json)
+                THEN COALESCE(json_extract(checkpoint_json, '$.operation') = 'ingest', 0)
+                ELSE 1 END
+            )))
+            """
+        _ = try connection.prepare("""
+            UPDATE analysis_jobs
+            SET status = CASE
+                    WHEN status = 'cancelling' THEN 'cancelled'
+                    WHEN \(external) THEN 'failed'
+                    ELSE 'interrupted' END,
+                error_code = CASE WHEN status <> 'cancelling' AND \(external) THEN ? ELSE '' END,
+                error_message = CASE WHEN status <> 'cancelling' AND \(external)
+                    THEN ? ELSE '' END,
+                lease_owner = '', heartbeat_at = '', cancel_requested_at = '',
+                finished_at = ?, updated_at = ?
+            WHERE status IN ('running', 'cancelling')
+               OR (status IN ('queued', 'interrupted') AND \(external))
+            """).run([.text(Self.restoreReviewCode), .text(Self.restoreReviewCode), .text(now), .text(now)])
+    }
 
     /// 取消请求：queued 直接终态；running 转 cancelling（等执行器收尾）；幂等。
     public func requestCancel(_ id: String) throws -> JobCancelOutcome {
@@ -278,6 +307,10 @@ public final class AnalysisJobRepo {
                 lease_owner = '', heartbeat_at = '', progress_current = 0,
                 progress_total = 0, progress_message = '', finished_at = '', updated_at = ?
             WHERE id = ? AND status IN ('failed', 'interrupted', 'cancelled')
+              AND NOT EXISTS (
+                SELECT 1 FROM analysis_jobs AS active WHERE active.dedupe_key = analysis_jobs.dedupe_key
+                  AND active.status IN (\(SchemaSQL.activeAnalysisJobStatusSQLList))
+              )
           """).run([.text(nowISOString()), .text(id)]) == 1
     }
 
@@ -327,22 +360,33 @@ public final class AnalysisJobRepo {
     public func resumeInterrupted(types: [AnalysisJobType], maxAttempts: Int? = nil) throws -> Int {
         if types.isEmpty { return 0 }
         let placeholders = types.map { _ in "?" }.joined(separator: ", ")
-        let attemptClause = maxAttempts == nil ? "" : " AND attempt_count < ?"
-        var values: [DBValue?] = [.text(nowISOString())]
-        values.append(contentsOf: types.map { .text($0.rawValue) })
+        let attemptClause = maxAttempts == nil ? "" : " AND j.attempt_count < ?"
+        var values: [DBValue?] = types.map { .text($0.rawValue) }
         if let maxAttempts {
             values.append(.int(Int64(maxAttempts)))
         }
+        values.append(.text(nowISOString()))
         return try connection.prepare("""
+            WITH eligible AS MATERIALIZED (
+                SELECT j.id, ROW_NUMBER() OVER (
+                    PARTITION BY j.dedupe_key ORDER BY j.updated_at DESC, j.rowid DESC
+                ) AS rank
+                FROM analysis_jobs AS j
+                WHERE j.status = 'interrupted' AND j.type IN (\(placeholders))\(attemptClause)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM analysis_jobs AS active WHERE active.dedupe_key = j.dedupe_key
+                      AND active.status IN (\(SchemaSQL.activeAnalysisJobStatusSQLList))
+                  )
+            )
             UPDATE analysis_jobs
             SET status = 'queued', error_code = '', error_message = '',
                 cancel_requested_at = '', lease_owner = '', heartbeat_at = '',
                 finished_at = '', updated_at = ?
-            WHERE status = 'interrupted' AND type IN (\(placeholders))\(attemptClause)
+            WHERE id IN (SELECT id FROM eligible WHERE rank = 1)
           """).run(values)
     }
 
-    /// 认领：仅 queued → running，attempt_count 自增，started_at 只写一次。
+    /// 一个会话同一时间只认领一个索引任务。索引按快照核对库行及缺失文件。
     public func claim(id: String, leaseOwner: String) throws -> Bool {
         let now = nowISOString()
         return try connection.prepare("""
@@ -350,6 +394,13 @@ public final class AnalysisJobRepo {
             SET status = 'running', lease_owner = ?, heartbeat_at = ?, started_at = COALESCE(NULLIF(started_at, ''), ?),
                 attempt_count = attempt_count + 1, updated_at = ?
             WHERE id = ? AND status = 'queued'
+              AND (type != 'metadata.scan' OR NOT EXISTS (
+                SELECT 1 FROM analysis_jobs AS active
+                WHERE active.type = 'metadata.scan'
+                  AND active.scope_type = analysis_jobs.scope_type
+                  AND active.scope_id = analysis_jobs.scope_id
+                  AND active.status IN ('running', 'cancelling')
+              ))
           """).run([.text(leaseOwner), .text(now), .text(now), .text(now), .text(id)]) == 1
     }
 
@@ -437,7 +488,8 @@ public final class AnalysisJobRepo {
             SELECT status, progress_current, progress_total
             FROM analysis_jobs
             WHERE type = 'metadata.scan' AND scope_id = ?
-            ORDER BY updated_at DESC
+            ORDER BY (status IN ('running', 'cancelling')) DESC,
+                     (status = 'queued') DESC, updated_at DESC, rowid DESC
             LIMIT 1
           """).get([.text(sessionId)]) else { return nil }
         return ScanJobRecord(

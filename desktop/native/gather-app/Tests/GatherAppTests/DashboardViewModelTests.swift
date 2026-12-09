@@ -413,16 +413,15 @@ struct DashboardViewModelTests {
             $0.type == .metadataScan && $0.scopeId == session.id
         }
         #expect(scans.count == 1, "目录创建只允许一条 metadata.scan")
-        #expect(scans.first?.dedupeKey == "metadata.scan:\(session.id)")
+        #expect(scans.first?.dedupeKey == JobCreateParams.metadataScanDedupeKey(sessionId: session.id))
         #expect(
             scans.first?.checkpoint[JobCreateParams.metadataScanRequestedPathsKey] == nil,
             "目录全树作用域不得携带 requestedPaths"
         )
     }
 
-    // retry 由 JobService/checkpoint 继承保留原扫描作用域（重跑=续跑），
-    // VM 不得凭空指定新集合，也不得把目录会话变成显式集合。
-    @Test func retryScanDefersScopeToCheckpointInheritance() async throws {
+    // Dashboard 将索引重试交给 provider。
+    @Test func retryScanDelegatesToProvider() async throws {
         let (viewModel, stub) = makeStubVM()
         await viewModel.retryScan(sessionId: "s1")
         #expect(stub.indexScanCalls.count == 1)
@@ -443,7 +442,7 @@ struct DashboardViewModelTests {
         await viewModel.retryScan(sessionId: "s1")
 
         #expect(
-            jobs.startRequests == [JobCreateParams.metadataScan(sessionId: "s1", requestedPaths: nil)],
+            jobs.startRequests == [JobCreateParams.metadataScan(sessionId: "s1", scope: .workspace)],
             "Dashboard retry 必须走协议层 metadata.scan 工厂"
         )
         #expect(viewModel.actionError == nil)
@@ -461,9 +460,18 @@ struct DashboardViewModelTests {
         try await provider.retryIndexScan(sessionId: "s1")
 
         #expect(
-            jobs.startRequests == [JobCreateParams.metadataScan(sessionId: "s1", requestedPaths: nil)],
+            jobs.startRequests == [JobCreateParams.metadataScan(sessionId: "s1", scope: .workspace)],
             "provider.retryIndexScan 必须走协议层 metadata.scan 工厂"
         )
+    }
+
+    @Test func retryIndexKeepsTheFailedScanRequest() async throws {
+        let jobs = B5bJobAPIStub()
+        jobs.jobs = [b5bJobData(id: "failed-import-scan", type: .metadataScan, status: .failed, scopeId: "s1")]
+        let provider = LiveDashboardDataProvider(sessionAPI: B8SessionAPIStub(), jobAPI: jobs)
+        try await provider.retryIndexScan(sessionId: "s1")
+        #expect(jobs.retriedIds == ["failed-import-scan"])
+        #expect(jobs.startRequests.isEmpty)
     }
 
     // 文件导入（C1 同路径）：公共父目录**不**落成工作区根（历史 P0）；

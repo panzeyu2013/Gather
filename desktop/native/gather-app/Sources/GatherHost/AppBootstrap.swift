@@ -271,25 +271,19 @@ package final class AppBootstrap {
         phaseTimings.record(StartupPhase.restore.rawValue, since: restoreStartedAt)
 
         let dbOpenStartedAt = startupTicks()
-        let opened = try await makeDatabase(dbURL: env.dbURL, didRestore: restored.didRestore)
+        let database = try await makeDatabase(dbURL: env.dbURL, didRestore: restored.didRestore)
         phaseTimings.record(StartupPhase.dbOpen.rawValue, since: dbOpenStartedAt)
 
         let compositionStartedAt = startupTicks()
-        let composed = try makeComposition(database: opened.database, dbURL: env.dbURL)
+        let composed = try makeComposition(database: database, dbURL: env.dbURL)
         phaseTimings.record(StartupPhase.composition.rawValue, since: compositionStartedAt)
         // 阶段产物的局部别名：保持拆分前 makeScene 内后续行的变量名不变。
         let composition = composed.composition
         let runtime = composed.runtime
         let appServices = composed.appServices
         let archivedDatabase = composed.archivedDatabase
-        // B0：刚完成跨进程恢复时不再回放 pending delivery（恢复前的语义已由 journal 承接）。
-        let replayPendingDeliveries = !opened.didRestore
-        // round-3 性能：runtime.start 先发射，冷启动语言播种与其并行（两份都是
-        // 异步等待，互不依赖）。并行安全证明见 startRuntime / makeLanguageSeed。
         let runtimeStartStartedAt = startupTicks()
-        let runtimeStartTask = startRuntime(
-            runtime: runtime,
-            replayPendingDeliveries: replayPendingDeliveries)
+        let runtimeStartTask = startRuntime(runtime: runtime)
         let languageSeedStartedAt = startupTicks()
         await makeLanguageSeed(appServices: appServices, languageStore: languageStore)
         phaseTimings.record(StartupPhase.languageSeed.rawValue, since: languageSeedStartedAt)

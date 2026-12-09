@@ -9,7 +9,7 @@ extension SessionControlViewModel {
     /// 索引扫描：JobAPI.start 建 metadata.scan job 后立即返回
     /// （建任务规则在 `JobCreateParams.metadataScan` 单源；进度靠任务事件 + 轮询刷新）。
     public func scanIndex() async {
-        await startMetadataScanJob(message: LocalizedText("索引扫描已入队"))
+        await runMetadataScan(retry: false)
     }
 
     /// 画质分析：QualityAPI.analyze 建 quality.score job 并返回 AnalysisJobData；
@@ -30,9 +30,8 @@ extension SessionControlViewModel {
         }
     }
 
-    /// 索引失败重试：重新入队 metadata.scan（对齐 TS retryIndex → indexerApi.scan）。
     public func retryIndex() async {
-        await startMetadataScanJob(message: LocalizedText("索引扫描已入队"))
+        await runMetadataScan(retry: true)
     }
 
     public func retry(jobId: String) {
@@ -62,8 +61,7 @@ extension SessionControlViewModel {
             var firstFailure: CommandError?
             for job in failed {
                 do {
-                    _ = try await jobAPI.retry(job.id)
-                    retried += 1
+                    if try await jobAPI.retry(job.id) { retried += 1 }
                 } catch {
                     if firstFailure == nil {
                         firstFailure = CommandError(error)
@@ -83,10 +81,8 @@ extension SessionControlViewModel {
     /// metadata.scan 的 JobAPI.start 统一入口：建任务后 drain 事件流（本页进度由
     /// 任务列表轮询与全局事件中心承载），避免遗留 AsyncStream 观察者。
     /// R1 P1-3：scope/dedupeKey/checkpoint 全部由协议层工厂构造。
-    private func startMetadataScanJob(message: LocalizedText) async {
-        // 无根会话的整树扫描必然失败；工具箱按钮已禁用，但索引失败行的“重试”
-        // 也走这里，必须同一门控。
-        guard let session, !session.sourcePath.isEmpty else {
+    private func runMetadataScan(retry: Bool) async {
+        guard retry || session?.sourcePath.isEmpty == false else {
             errorMessage = CommandError.localized("请先设置工作区根目录")
             return
         }
@@ -94,10 +90,14 @@ extension SessionControlViewModel {
         errorMessage = nil
         defer { isWorking = false }
         do {
-            let handle = try await jobAPI.start(
-                JobCreateParams.metadataScan(sessionId: sessionId, requestedPaths: nil))
-            handle.drain()
-            notice = message
+            let handle: JobHandle?
+            if retry {
+                handle = try await jobAPI.retryMetadataScan(sessionId: sessionId)
+            } else {
+                handle = try await jobAPI.start(.metadataScan(sessionId: sessionId, scope: .directory))
+            }
+            handle?.drain()
+            notice = LocalizedText("索引扫描已入队")
             await load()
         } catch {
             errorMessage = CommandError(error)

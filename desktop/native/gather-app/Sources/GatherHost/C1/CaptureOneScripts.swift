@@ -241,6 +241,62 @@ extension CaptureOneBridge {
         """
     }
 
+    /// 在同一个 C1 文档内重载并复读变体。每个目标返回 0（未找到）、1（通过）或 2（值未加载）。
+    static func reloadDeliveredPhotosScript(
+        appName: String,
+        targets: ArraySlice<CaptureOneReloadTarget>,
+        settleSeconds: Double
+    ) -> String {
+        let entries = targets.map { target in
+            let path = appleScriptLiteral(target.photoPath)
+            let rating = target.rating.map(String.init) ?? "missing value"
+            let colorTag = target.colorTag.map(String.init) ?? "missing value"
+            return "{\(path), \(rating), \(colorTag)}"
+        }.joined(separator: ", ")
+        return """
+        tell application "\(appName)"
+          set targetDoc to current document
+          set targetsToReload to {\(entries)}
+          set variantsByTarget to {}
+          repeat with targetEntry in targetsToReload
+            set requestedPath to item 1 of targetEntry
+            set matchingImages to (every image of targetDoc whose path is requestedPath)
+            set targetVariants to {}
+            repeat with img in matchingImages
+              repeat with v in (variants of img)
+                reload metadata v
+                set end of targetVariants to contents of v
+              end repeat
+            end repeat
+            set end of variantsByTarget to targetVariants
+          end repeat
+          delay \(settleSeconds)
+          set report to ""
+          repeat with i from 1 to count of targetsToReload
+            set targetEntry to item i of targetsToReload
+            set targetVariants to item i of variantsByTarget
+            if (count of targetVariants) = 0 then
+              set report to report & "0" & linefeed
+            else
+              set expectedRating to item 2 of targetEntry
+              set expectedColorTag to item 3 of targetEntry
+              set valuesMatch to true
+              repeat with v in targetVariants
+                if expectedRating is not missing value and (rating of v) is not expectedRating then set valuesMatch to false
+                if expectedColorTag is not missing value and (color tag of v) is not expectedColorTag then set valuesMatch to false
+              end repeat
+              if valuesMatch then
+                set report to report & "1" & linefeed
+              else
+                set report to report & "2" & linefeed
+              end if
+            end if
+          end repeat
+          return report
+        end tell
+        """
+    }
+
     // MARK: - G3：导出选中 variant 的判断数据（只读）
 
     static let escapedFieldHandler = #"""

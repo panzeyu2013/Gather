@@ -172,6 +172,7 @@ public enum GatherErrorCode: String, Codable, CaseIterable, Equatable, Sendable 
     case C1_NO_DOCUMENT
     case C1_NOT_AUTHORIZED
     case C1_SCRIPT_FAILED
+    case C1_RELOAD_INCOMPLETE
     /// Capture One AppleScript 调用超时（宿主桥 `.timedOut`）。
     case C1_SCRIPT_TIMEOUT
     /// 导入时 Capture One 未选中任何照片（AppDelegate 通知载荷）。
@@ -325,6 +326,7 @@ public enum GatherErrorCode: String, Codable, CaseIterable, Equatable, Sendable 
     case BACKUP_PERMISSION_DENIED
     case BACKUP_BUSY
     case RESTORE_FAILED
+    case JOB_RESTORE_REVIEW_REQUIRED
     case RESTORE_VERIFY_FAILED
     case RESTORE_VERSION_UNSUPPORTED
     case RESTORE_INSUFFICIENT_SPACE

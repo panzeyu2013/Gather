@@ -271,6 +271,27 @@ struct DatabaseFacadeTests {
         untouched.close()
     }
 
+    @Test("生产归档策略保留结构异常、版本不明及非 SQLite 数据", arguments: [1, 0, -1])
+    func productionPolicyDoesNotReplaceUnexpectedStorage(version: Int) throws {
+        let directory = try makeTemporaryDirectory("unexpected-db")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = databasePath(in: directory)
+        if version == -1 {
+            try Data("not sqlite".utf8).write(to: URL(fileURLWithPath: path))
+        } else {
+            let database = try DBConnection(path: path)
+            try database.exec("CREATE TABLE unexpected_marker (id INTEGER PRIMARY KEY);")
+            try database.exec("PRAGMA user_version = \(version);")
+            database.close()
+        }
+        let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
+        #expect(throws: DatabaseError.self) {
+            _ = try Database.open(at: path, options: .init(resetPolicy: .renameOlderOnly))
+        }
+        #expect(try incompatibleCopies(in: directory).isEmpty)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == bytes)
+    }
+
     @Test("非 SQLite 文件：按不兼容库重置（不抛错、旧文件保留为 .incompatible-*）")
     func nonDatabaseFileIsReset() throws {
         let directory = try makeTemporaryDirectory("not-a-database")

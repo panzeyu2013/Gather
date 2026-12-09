@@ -95,10 +95,10 @@ struct AnalysisJobRepoTests {
         _ = try repo.claim(id: running.id, leaseOwner: "worker")
         #expect(try repo.create(createParams(dedupeKey: "running")).id == running.id)
 
-        let cancelling = try repo.create(createParams(dedupeKey: "cancelling"))
+        let cancelling = try repo.create(createParams(type: .faceAnalyze, dedupeKey: "cancelling"))
         _ = try repo.claim(id: cancelling.id, leaseOwner: "worker")
         #expect(try repo.requestCancel(cancelling.id) == .cancellationRequested)
-        #expect(try repo.create(createParams(dedupeKey: "cancelling")).id == cancelling.id)
+        #expect(try repo.create(createParams(type: .faceAnalyze, dedupeKey: "cancelling")).id == cancelling.id)
         #expect(try rowCount(db, "SELECT COUNT(*) FROM analysis_jobs") == 2)
     }
 
@@ -107,7 +107,7 @@ struct AnalysisJobRepoTests {
         let (db, repo) = try makeRepo()
         defer { db.close() }
 
-        let job = try repo.create(createParams(checkpoint: [
+        let job = try repo.create(createParams(type: .outputRun, checkpoint: [
             "destinations": .object(["p1": .string("a.jpg")]),
             "completedPhotoIds": .array([.string("p1")]),
             "options": .object(["format": .string("jpeg")]),
@@ -116,7 +116,7 @@ struct AnalysisJobRepoTests {
         _ = try repo.finish(id: job.id, leaseOwner: "worker-1", status: .cancelled)
         #expect(try repo.get(job.id)?.status == .cancelled)
 
-        let resumed = try repo.create(createParams(
+        let resumed = try repo.create(createParams(type: .outputRun,
             checkpoint: ["options": .object(["format": .string("jpeg"), "quality": .number(90)])]
         ))
         #expect(resumed.id != job.id, "终态行不得被复用，不得把已取消行改回 queued")
@@ -134,19 +134,69 @@ struct AnalysisJobRepoTests {
         let (db, repo) = try makeRepo()
         defer { db.close() }
 
-        let job = try repo.create(createParams(checkpoint: ["stage": .string("old")]))
+        let job = try repo.create(createParams(type: .outputRun, checkpoint: ["stage": .string("old"), "resume": .bool(true)]))
         _ = try repo.claim(id: job.id, leaseOwner: "w")
         _ = try repo.finish(id: job.id, leaseOwner: "w", status: .failed, error: (code: "e", message: "m"))
 
-        let fresh = try repo.create(createParams(checkpoint: ["stage": .string("new")]), inheritCheckpoint: false)
+        let fresh = try repo.create(createParams(type: .outputRun, checkpoint: ["stage": .string("new")]), inheritCheckpoint: false)
         #expect(fresh.id != job.id)
         #expect(fresh.checkpoint["stage"]?.stringValue == "new")
+        #expect(fresh.checkpoint["resume"] == nil)
+    }
+
+    @Test func scansKeepTheirOwnScopeAndOnlyOneClaimsTheSession() throws {
+        let (db, repo) = try makeRepo()
+        defer { db.close() }
+        let a = try repo.create(.metadataScan(sessionId: "s1", scope: .paths(["/shoot/a"])))
+        let b = try repo.create(.metadataScan(sessionId: "s1", scope: .paths(["/shoot/b"])))
+        let other = try repo.create(.metadataScan(sessionId: "s2", scope: .directory))
+        #expect(a.id != b.id)
+        #expect(try MetadataScanScope(checkpoint: b.checkpoint) == .paths(["/shoot/b"]))
+        #expect(try repo.claim(id: a.id, leaseOwner: "one"))
+        #expect(try !repo.claim(id: b.id, leaseOwner: "two"))
+        #expect(try repo.claim(id: other.id, leaseOwner: "two"))
+        #expect(try repo.finish(id: a.id, leaseOwner: "one", status: .succeeded))
+        #expect(try repo.latestScanJob(sessionId: "s1")?.status == "queued")
+        #expect(try repo.claim(id: b.id, leaseOwner: "two"))
+    }
+
+    @Test func wholeDirectoryScanNeverReusesLegacyNarrowJobOrStaleProgress() throws {
+        let (db, repo) = try makeRepo()
+        defer { db.close() }
+        let legacy = try repo.create(createParams(dedupeKey: "metadata.scan:s1", checkpoint: [
+            "requestedPaths": .array([.string("/shoot/a")]), "result": .string("old"),
+        ]))
+        let newRequest = JobCreateParams.metadataScan(sessionId: "s1", scope: .directory)
+        let full = try repo.create(newRequest)
+        #expect(full.id != legacy.id)
+        #expect(try MetadataScanScope(checkpoint: full.checkpoint) == .directory)
+        #expect(try repo.claim(id: full.id, leaseOwner: "worker"))
+        #expect(try repo.updateProgress(id: full.id, leaseOwner: "worker",
+            update: JobProgressUpdate(checkpoint: ["result": .string("previous run")])))
+        #expect(try repo.finish(id: full.id, leaseOwner: "worker", status: .succeeded))
+        #expect(try repo.create(newRequest).checkpoint.isEmpty)
     }
 
     @Test func getUnknownReturnsNil() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
         #expect(try repo.get("nope") == nil)
+    }
+
+    @Test func repeatedInterruptionsResumeOnlyTheLatestIdleDedupeKey() throws {
+        let (db, repo) = try makeRepo()
+        defer { db.close() }
+        let request = createParams(type: .outputRun, dedupeKey: "same-output")
+        let first = try repo.create(request)
+        #expect(try repo.claim(id: first.id, leaseOwner: "old"))
+        #expect(try repo.interrupt(id: first.id, leaseOwner: "old"))
+        let second = try repo.create(request)
+        #expect(try repo.claim(id: second.id, leaseOwner: "new"))
+        #expect(try repo.resumeInterrupted(types: [.outputRun]) == 0)
+        #expect(try !repo.retry(first.id))
+        #expect(try repo.interrupt(id: second.id, leaseOwner: "new"))
+        #expect(try repo.resumeInterrupted(types: [.outputRun]) == 1)
+        #expect(try repo.list(status: .queued).map(\.id) == [second.id])
     }
 
     /// 队列排序唯一口径：priority ASC（数值越小越紧急），同优先级按 FIFO。
@@ -220,13 +270,13 @@ struct AnalysisJobRepoTests {
         _ = try db.prepare("UPDATE analysis_jobs SET heartbeat_at = '2020-01-01T00:00:00.000Z' WHERE id = ?")
             .run([.text(stale.id)])
 
-        let cancelling = try repo.create(createParams(dedupeKey: "cancelling"))
+        let cancelling = try repo.create(createParams(type: .faceAnalyze, dedupeKey: "cancelling"))
         _ = try repo.claim(id: cancelling.id, leaseOwner: "w")
         _ = try repo.requestCancel(cancelling.id)
         _ = try db.prepare("UPDATE analysis_jobs SET heartbeat_at = '2020-01-01T00:00:00.000Z' WHERE id = ?")
             .run([.text(cancelling.id)])
 
-        let fresh = try repo.create(createParams(dedupeKey: "fresh"))
+        let fresh = try repo.create(createParams(type: .qualityScore, dedupeKey: "fresh"))
         _ = try repo.claim(id: fresh.id, leaseOwner: "w")
 
         let count = try repo.recoverStale(leaseTimeoutMs: 60_000)
@@ -246,7 +296,7 @@ struct AnalysisJobRepoTests {
 
         let active = try repo.create(createParams(dedupeKey: "active"))
         _ = try repo.claim(id: active.id, leaseOwner: "main-1")
-        let other = try repo.create(createParams(dedupeKey: "other"))
+        let other = try repo.create(createParams(type: .faceAnalyze, dedupeKey: "other"))
         _ = try repo.claim(id: other.id, leaseOwner: "main-1")
         for id in [active.id, other.id] {
             _ = try db.prepare("UPDATE analysis_jobs SET heartbeat_at = '2020-01-01T00:00:00.000Z' WHERE id = ?")

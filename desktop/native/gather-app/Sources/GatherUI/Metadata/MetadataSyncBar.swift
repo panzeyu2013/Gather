@@ -181,7 +181,7 @@ struct MetadataSyncBar: View {
         Button(l10n("在 Capture One 中加载元数据")) { Task { await reloadInCaptureOne() } }
             .gatherButton(.secondary, size: .small)
             .disabled(isBusy || isC1ActionBusy)
-            .help(l10n("让 Capture One 重新读取本次写回（对 C1 当前选中的照片生效）"))
+            .help(l10n("在 Capture One 当前集合中加载本次写回的照片"))
         Button(l10n("我已在 Capture One 手动加载元数据")) {
             Task { await acknowledgeManualLoad() }
         }
