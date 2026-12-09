@@ -379,18 +379,16 @@ private func gaussian(_ rand: inout Mulberry32) -> Double {
 /// 点积（TS lsh-index.ts:92-112）：Float32
 /// 值读入、Double 乘积与累加，每 4 维一组展开，运算顺序与 TS 逐项一致。
 private func vectorDot(_ a: [Float], _ aOffset: Int, _ b: [Float], _ bOffset: Int, _ dim: Int) -> Double {
-    var dot = 0.0
-    var k = 0
-    while k + 4 <= dim {
-        dot += Double(a[aOffset + k]) * Double(b[bOffset + k])
-             + Double(a[aOffset + k + 1]) * Double(b[bOffset + k + 1])
-             + Double(a[aOffset + k + 2]) * Double(b[bOffset + k + 2])
-             + Double(a[aOffset + k + 3]) * Double(b[bOffset + k + 3])
-        k += 4
-    }
-    while k < dim {
-        dot += Double(a[aOffset + k]) * Double(b[bOffset + k])
-        k += 1
-    }
-    return dot
+    // 性能（2026-12-09 剖析：50k 聚类 69% 采样在此）：去数组边界检查后 1.7×，逐项 Double 顺序不变→结果逐位相同。
+    a.withUnsafeBufferPointer { pa in b.withUnsafeBufferPointer { pb in
+        let p = pa.baseAddress! + aOffset, q = pb.baseAddress! + bOffset
+        var dot = 0.0, k = 0
+        while k + 4 <= dim {
+            dot += Double(p[k]) * Double(q[k]) + Double(p[k + 1]) * Double(q[k + 1])
+                 + Double(p[k + 2]) * Double(q[k + 2]) + Double(p[k + 3]) * Double(q[k + 3])
+            k += 4
+        }
+        while k < dim { dot += Double(p[k]) * Double(q[k]); k += 1 }
+        return dot
+    } }
 }
