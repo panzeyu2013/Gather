@@ -399,6 +399,18 @@ CI 的 `boundary` / `gates` / `warnings` / 两个测试 job 执行以下命令�
 ./scripts/check-warnings.sh app         # app Sources -warnings-as-errors（CI 的 warnings job）
 ```
 
+push 前本地预检（与上面同一套门禁，实测约 47–100s；macOS 自带 bash 3.2 也可跑）：
+
+```bash
+./scripts/preflight.sh                  # 23 道静态门禁 + 15 个 self-test，顺序与 CI 一致
+./scripts/preflight.sh --with-warnings  # 追加 check-warnings core/app（需要本机构建）
+git config core.hooksPath .githooks     # 启用 pre-push 自动跑（git push --no-verify 可绕过）
+```
+
+本机没装 shellcheck 时，preflight 自动把 gitignored 的 `.gather/shellcheck` 前置到 `PATH`；
+CI 侧用 ubuntu-latest 预装的 shellcheck。命名刻意不用 `check-*.sh`：`check-docs-facts.sh`
+会把 `scripts/check-*.sh` 计成门禁脚本数，新增 check-all.sh 会让「24 道门禁」失配。
+
 门禁与扫描以当前工作树为准；未暂存的删除仍会被 `git ls-files` 列出，不能据此判断
 文件仍然存在。
 

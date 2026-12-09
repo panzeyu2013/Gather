@@ -85,7 +85,8 @@ TEST_HITS="$TMP/tests.txt"
 # Perl 词法扫描：保留字符串内容，抹掉 Swift 注释；再按行抹掉 SQL -- 注释。
 # 只在字符串/多行字符串中匹配 SELECT [DISTINCT] [qualifier.]*，避免把 Swift
 # 文档/普通注释里的示例算进来（R1 的 44 行字面命中里 10 行不是语句）。
-PERL_PROGRAM=$(cat <<'PERL'
+PERL_PROGRAM="$TMP/select-star-scan.pl"
+cat > "$PERL_PROGRAM" <<'PERL'
 use strict;
 use warnings;
 
@@ -179,12 +180,11 @@ for my $path (@ARGV) {
     }
 }
 PERL
-)
 
 find "$CORE_SRC" "$APP_SRC" -type f -name '*.swift' -not -path '*/.build/*' -print0 \
-  | xargs -0 perl -e "$PERL_PROGRAM" | sort > "$SOURCE_HITS"
+  | xargs -0 perl "$PERL_PROGRAM" | sort > "$SOURCE_HITS"
 find "$CORE_TESTS" "$APP_TESTS" -type f -name '*.swift' -not -path '*/.build/*' -print0 \
-  | xargs -0 perl -e "$PERL_PROGRAM" | sort > "$TEST_HITS"
+  | xargs -0 perl "$PERL_PROGRAM" | sort > "$TEST_HITS"
 
 SOURCE_COUNT=$(wc -l < "$SOURCE_HITS" | tr -d ' ')
 TEST_COUNT=$(wc -l < "$TEST_HITS" | tr -d ' ')

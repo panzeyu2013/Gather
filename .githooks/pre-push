@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# pre-push 薄包装：只看一道门（scripts/preflight.sh），门禁清单不在这里重复维护。
+# 启用：git config core.hooksPath .githooks（只写 .git/config，不随 clone 传播）。
+# 绕过：git push --no-verify 或 GATHER_SKIP_PREFLIGHT=1（CI 仍会跑全量）。
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+if [ "${GATHER_SKIP_PREFLIGHT:-0}" = 1 ]; then
+  echo "pre-push: 已跳过（GATHER_SKIP_PREFLIGHT=1）"
+  exit 0
+fi
+
+if [ -n "$(git status --porcelain)" ]; then
+  echo "pre-push: 工作区有未提交改动，门禁按工作树当前内容判定" >&2
+fi
+
+echo "pre-push: 运行 ./scripts/preflight.sh（约 1 分钟；--no-verify 可绕过）"
+./scripts/preflight.sh || {
+  echo "pre-push: 本地门禁失败；修复后重试，或 git push --no-verify 明确绕过（CI 仍会跑）" >&2
+  exit 1
+}

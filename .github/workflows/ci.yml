@@ -139,27 +139,18 @@ jobs:
     name: Sources warnings
     # 拆独立 job：check-warnings 与 swift test 的编译 flags 不同，同一 job 串跑会让
     # SwiftPM 全量重编两遍（实测 core job 543 s 中 452 s 是构建）。独立 job 与两个
-    # 测试 job 并行，测试 job 只构建一次；它的 .build 命中自己的 key，不与测试共享。
+    # 测试 job 并行，测试 job 只构建一次。.build 不缓存：2026-12-08 同 commit rerun 实测
+    # 3/3 命中主 key 后 wall 反而 321→354s（fresh checkout 让 llbuild FileInfo 的 inode/mtime
+    # 全失效，命中仍全量重编，只多花解包时间）。
     runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain version
-        id: toolchain
         run: |
           SWIFT_INFO="$(swift --version)"
           XCODE_INFO="$(xcodebuild -version 2>/dev/null || true)"
           printf '%s\n' "$SWIFT_INFO" "$XCODE_INFO"
-          echo "fingerprint=$(printf '%s\n' "$SWIFT_INFO" "$XCODE_INFO" | shasum -a 256 | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-      - name: Cache SwiftPM (warnings)
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            desktop/native/gather-core/.build
-            desktop/native/gather-app/.build
-            ~/Library/Caches/org.swift.swiftpm
-          key: warnings-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('desktop/native/gather-core/Package.swift', 'desktop/native/gather-app/Package.swift') }}
-          restore-keys: warnings-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Core warnings
         run: ./scripts/check-warnings.sh core
       - name: App warnings
@@ -179,23 +170,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain version
         # 排障入口：runner 镜像换代（Xcode/SDK/Swift）先看这一行，别再靠猜。
-        # 同时输出工具链指纹（Swift + Xcode 版本）给下面 Cache 的 key/restore-keys：
-        # 旧工具链的 SwiftPM 缓存（manifest/模块产物）换代后不复用，避免半旧缓存。
-        id: toolchain
         run: |
           SWIFT_INFO="$(swift --version)"
           XCODE_INFO="$(xcodebuild -version 2>/dev/null || true)"
           printf '%s\n' "$SWIFT_INFO" "$XCODE_INFO"
-          echo "fingerprint=$(printf '%s\n' "$SWIFT_INFO" "$XCODE_INFO" | shasum -a 256 | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-      - name: Cache SwiftPM
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            desktop/native/gather-core/.build
-            ~/Library/Caches/org.swift.swiftpm
-          # key = OS + 架构 + 工具链指纹 + manifest 哈希；restore 只在前三者相同时匹配。
-          key: core-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('desktop/native/gather-core/Package.swift') }}
-          restore-keys: core-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Core tests
         # 串行 + 输出落盘 + 1200s 看门狗（2026-10-29 假死复盘）：swift-testing 的
         # --parallel 是同进程并发（worker≈核数），本仓大量阻塞型锁（GatherLogger /
@@ -227,23 +205,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain version
-        # 与 gather-core job 同口径：排障入口 + 下面的 Cache key 工具链指纹因子。
-        id: toolchain
+        # 与 gather-core job 同口径：排障入口，镜像换代先看这一行。
         run: |
           SWIFT_INFO="$(swift --version)"
           XCODE_INFO="$(xcodebuild -version 2>/dev/null || true)"
           printf '%s\n' "$SWIFT_INFO" "$XCODE_INFO"
-          echo "fingerprint=$(printf '%s\n' "$SWIFT_INFO" "$XCODE_INFO" | shasum -a 256 | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-      - name: Cache SwiftPM
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            desktop/native/gather-app/.build
-            ~/Library/Caches/org.swift.swiftpm
-          # app 以 path 依赖 ../gather-core：core 的 Package.swift 变化同样会让 app 的
-          # .build 失效，所以 manifest 哈希同时包含两个包的 Package.swift。
-          key: app-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('desktop/native/gather-app/Package.swift', 'desktop/native/gather-core/Package.swift') }}
-          restore-keys: app-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-
       # T8：原独立 "App executable build" 已删——swift build 默认构建全部 target
       # （含 GatherApp 可执行）。Sources 告警由独立 warnings job 统一执行（避免 flags
       # 不同导致本 job 全量重编两遍）；本 job 只构建 test target，.app 组装与 SDK/linker

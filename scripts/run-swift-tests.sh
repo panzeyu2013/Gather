@@ -93,6 +93,7 @@ else
 fi
 
 echo "== gather-${TARGET} tests（日志：${LOG}；看门狗：${TEST_TIMEOUT}s）"
+START=$SECONDS
 if ! "${CMD[@]}" >"$LOG" 2>&1; then
     echo "::error::gather-${TARGET} tests failed or timed out"
     echo "=== failures ==="
@@ -101,4 +102,11 @@ if ! "${CMD[@]}" >"$LOG" 2>&1; then
     tail -120 "$LOG"
     exit 1
 fi
+# 成功路径摘要（2026-12-08）：CI 只留 tail-20 时看不到构建耗时与测试构建告警，这里补一行。
+# swift test 不打印 Build complete!，用 wall −「Test run … after Ns」估算构建段；告警只打前 20 条。
+WALL=$((SECONDS - START))
+TEST_S=$(grep -oE 'after [0-9.]+ seconds' "$LOG" | tail -1 | awk '{print $2}' || true)
+TEST_I=$(printf '%s' "${TEST_S:-}" | cut -d. -f1)
+echo "== gather-${TARGET} 摘要：wall=${WALL}s test=${TEST_S:-?}s build=$((WALL - ${TEST_I:-0}))s warnings=$(grep -c 'warning:' "$LOG" || true)"
+grep 'warning:' "$LOG" | head -20 || true
 tail -20 "$LOG"
