@@ -16,6 +16,7 @@ struct CullingSyncControls: View {
 
     /// Wave5 batch6 / R6：淘汰红标的确认弹窗（覆盖色标属于有影响的写入，必须显式确认）。
     @State private var showRejectedColorTagConfirm = false
+    @State private var handoffMode: CaptureOneHandoffSheet.Mode?
 
     @Environment(\.languageStore) private var languageStore
     private var l10n: L10n { languageStore?.l10n ?? L10n(language: .zhCN) }
@@ -41,12 +42,18 @@ struct CullingSyncControls: View {
             Button(l10n("在 Capture One 中显示")) { Task { await viewModel.showInCaptureOne() } }
                 .disabled(isBusy)
                 .help(l10n("在 Capture One 中选中这些照片；只改变选中，不导入"))
-            // Wave3 / G4：在线通道——直接写 C1 catalog 的 variant 属性（不用关键词表达 pick）。
-            Button(l10n("在 Capture One 中写回判断（变体级）")) {
-                Task { await viewModel.writeVariantJudgementsToCaptureOne() }
+            if viewModel.captureOne is any CaptureOneHandoffBridging {
+                Button(l10n("在 Capture One 中写回判断（变体级）…")) { handoffMode = .judgements }
+                    .disabled(isBusy || !viewModel.captureOne.c1Installed)
+                Button(l10n("交接保留项到 Capture One…")) { handoffMode = .keptAlbum }
+                    .disabled(isBusy || !viewModel.captureOne.c1Installed)
+            } else {
+                Button(l10n("在 Capture One 中写回判断（变体级）")) {
+                    Task { await viewModel.writeVariantJudgementsToCaptureOne() }
+                }
+                .disabled(isBusy)
+                .help(l10n("写回星级/色标/保留（keep）到 C1 当前页；C1 无淘汰位（淘汰不写回），跨页请分批"))
             }
-            .disabled(isBusy)
-            .help(l10n("写回星级/色标/保留（keep）到 C1 当前页；C1 无淘汰位（淘汰不写回），跨页请分批"))
             // Wave5 batch6 / R6：C1 没有 reject 位，淘汰用**显式红标约定**表达
             // （只改色标=红，覆盖原色标；不写星级/关键词/pick）。
             Button(l10n(C1RejectedColorTagCopy.menuTitle)) {
@@ -99,6 +106,11 @@ struct CullingSyncControls: View {
         .fixedSize()
         .help(l10n("先在 Capture One 中 Load Metadata，再返回 Gather 确认同步"))
         .accessibilityLabel(l10n("同步与写回"))
+        .sheet(item: $handoffMode) { mode in
+            if let bridge = viewModel.captureOne as? any CaptureOneHandoffBridging {
+                CaptureOneHandoffSheet(viewModel: viewModel, bridge: bridge, mode: mode)
+            }
+        }
         // 覆盖语义在弹窗正文里写清；标题带张数（用户确认的是"影响多少张"）。
         .confirmationDialog(
             l10n.format(

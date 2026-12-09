@@ -140,6 +140,7 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
     private var debounceTask: Task<Void, Never>?
     /// 串行队列尾（手动/自动共用：任何时刻最多一个 reload 在飞）。
     private var lastOperation: Task<Void, Never>?
+    private var operationGeneration = 0
     /// 待 reload 的会话（合并同一批的多次事件；同一会话只排一次）。
     private var pendingSessions: [String] = []
     /// 失败抑制：sessionId → 失败时的 written 计数（同批不重试）。
@@ -282,8 +283,7 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
         debounceTask = nil
         pendingSessions.removeAll()
         settleRetries.removeAll()
-        lastOperation?.cancel()
-        lastOperation = nil
+        operationGeneration += 1
     }
 
     // MARK: 自动路径
@@ -369,16 +369,30 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
 
     // MARK: 串行队列
 
-    /// 排队执行：尾插到 `lastOperation` 之后，保证任何时刻最多一个 reload。
-    private func enqueue(_ operation: @escaping @MainActor () async -> C1RoundTripOutcome) async -> C1RoundTripOutcome {
+    private func enqueue(
+        _ operation: @escaping @MainActor () async -> C1RoundTripOutcome
+    ) async -> C1RoundTripOutcome {
+        (try? await performC1Operation(operation)) ?? .skipped(.suppressedAfterFailure)
+    }
+
+    func performC1Operation<Value: Sendable>(
+        _ operation: @escaping @MainActor () async throws -> Value
+    ) async throws -> Value {
+        try Task.checkCancellation()
         let previous = lastOperation
-        let task = Task { @MainActor () -> C1RoundTripOutcome in
-            if let previous { _ = await previous.value }
-            if Task.isCancelled { return .skipped(.suppressedAfterFailure) }
-            return await operation()
+        let generation = operationGeneration
+        let task = Task<Value, Error> { @MainActor in
+            await previous?.value
+            try Task.checkCancellation()
+            guard generation == self.operationGeneration else { throw CancellationError() }
+            return try await operation()
         }
-        lastOperation = Task { @MainActor in _ = await task.value }
-        return await task.value
+        lastOperation = Task { @MainActor in _ = await task.result }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private func publish(sessionId: String, outcome: C1RoundTripOutcome) {
@@ -434,7 +448,7 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
 
 extension C1RoundTripCoordinator: C1RoundTripExtending {
     public func selectVariants(paths: [String]) async throws -> C1SelectionOutcome {
-        try await extras.select(paths)
+        try await performC1Operation { try await self.extras.select(paths) }
     }
 
     public func adjustmentHints(paths: [String]) -> [C1AdjustmentHint] {

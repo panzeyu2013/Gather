@@ -428,11 +428,18 @@ extension CullingViewModel {
         } else {
             targets = []
         }
-        var seen = Set<String>()
+        var seenPaths = Set<String>()
+        return Self.c1WritebackItems(from: targets, seenPaths: &seenPaths)
+    }
+
+    static func c1WritebackItems(
+        from targets: [CullingAsset],
+        seenPaths: inout Set<String>
+    ) -> [C1VariantWritebackItem] {
         return targets.compactMap { asset in
             let path = asset.photo.filepath
             guard path.hasPrefix("/"),
-                  seen.insert(ScanPath.canonical(path)).inserted else { return nil }
+                  seenPaths.insert(ScanPath.canonical(path)).inserted else { return nil }
             return C1VariantWritebackItem(
                 photoPath: path,
                 rating: Int(asset.state.rating.rounded()),

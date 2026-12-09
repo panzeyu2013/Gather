@@ -243,21 +243,7 @@ extension CaptureOneBridge {
 
     // MARK: - G3：导出选中 variant 的判断数据（只读）
 
-    /// G3 只读脚本：导出当前选中 variant 的判断数据。
-    ///
-    /// C1 16.7 sdef 依据（本机 CaptureOne.sdef，16.7.8.16）：
-    /// - selected variants 是 application 属性（`:244-247`；前端文档浏览器的选中项）；
-    /// - 路径：variant 没有 path，路径在 parent image（`:1081`）的 path（`:1541`）；
-    /// - 判断：rating（`:1097`）、color tag（`:1096`）、pick（`:1084`）是 variant 属性；
-    /// - 关键词：variant 的 keyword 元素（`:1073`）→ keyword.name（`:966`）；
-    /// - 无文档时先取 current document 抛错（宿主归一到 C1_NO_DOCUMENT）。
-    ///
-    /// 输出契约：P 行 = TAB 分隔的 4 个带前缀字段（P=路径、R=rating、T=color tag、
-    /// K=pick 0/1）；W 行 = 一个关键词（挂到最近一条 P 记录）。值内的反斜杠 /
-    /// 换行 / 回车 / TAB 由 escapeField 转义（路径与关键词可含任意字符），解析见
-    /// parseVariantJudgements。转义只影响可读性，不改变 AppleScript 侧的数据语义。
-    static func selectedVariantJudgementsScript(appName: String) -> String {
-        #"""
+    static let escapedFieldHandler = #"""
         on escapeField(theText)
           set savedDelimiters to AppleScript's text item delimiters
           set AppleScript's text item delimiters to "\\"
@@ -279,6 +265,24 @@ extension CaptureOneBridge {
           set AppleScript's text item delimiters to savedDelimiters
           return theText
         end escapeField
+        """#
+
+    /// G3 只读脚本：导出当前选中 variant 的判断数据。
+    ///
+    /// C1 16.7 sdef 依据（本机 CaptureOne.sdef，16.7.8.16）：
+    /// - selected variants 是 application 属性（`:244-247`；前端文档浏览器的选中项）；
+    /// - 路径：variant 没有 path，路径在 parent image（`:1081`）的 path（`:1541`）；
+    /// - 判断：rating（`:1097`）、color tag（`:1096`）、pick（`:1084`）是 variant 属性；
+    /// - 关键词：variant 的 keyword 元素（`:1073`）→ keyword.name（`:966`）；
+    /// - 无文档时先取 current document 抛错（宿主归一到 C1_NO_DOCUMENT）。
+    ///
+    /// 输出契约：P 行 = TAB 分隔的 4 个带前缀字段（P=路径、R=rating、T=color tag、
+    /// K=pick 0/1）；W 行 = 一个关键词（挂到最近一条 P 记录）。值内的反斜杠 /
+    /// 换行 / 回车 / TAB 由 escapeField 转义（路径与关键词可含任意字符），解析见
+    /// parseVariantJudgements。转义只影响可读性，不改变 AppleScript 侧的数据语义。
+    static func selectedVariantJudgementsScript(appName: String) -> String {
+        #"""
+        \#(escapedFieldHandler)
 
         tell application "\#(appName)"
           set frontDocument to current document

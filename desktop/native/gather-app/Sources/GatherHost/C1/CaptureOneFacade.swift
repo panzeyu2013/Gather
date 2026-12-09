@@ -56,7 +56,9 @@ final class CaptureOneBridgeFacade: CaptureOneBridging, C1RoundTripReloading, C1
         sessionId: String?,
         items: [C1VariantWritebackItem]
     ) async throws -> C1VariantWritebackReport {
-        try await bridge.writeVariantJudgements(sessionId: sessionId, items: items)
+        try await coordinator.performC1Operation {
+            try await self.bridge.writeVariantJudgements(sessionId: sessionId, items: items)
+        }
     }
 
     /// P2（Wave4b）：转发具体桥的本机安装判定（Hot Folder 提示 gate）。
@@ -83,6 +85,31 @@ final class CaptureOneBridgeFacade: CaptureOneBridging, C1RoundTripReloading, C1
 
     func adjustmentHints(paths: [String]) -> [C1AdjustmentHint] {
         coordinator.adjustmentHints(paths: paths)
+    }
+}
+
+extension CaptureOneBridgeFacade: CaptureOneHandoffBridging {
+    func handoffDocuments() async throws -> [CaptureOneHandoffDocument] {
+        try await bridge.handoffDocuments()
+    }
+
+    func previewHandoff(
+        document: CaptureOneHandoffDocument,
+        paths: [String]
+    ) async throws -> CaptureOneHandoffPreview {
+        try await bridge.previewHandoff(document: document, paths: paths)
+    }
+
+    func performHandoff(
+        document: CaptureOneHandoffDocument,
+        collectionID: String,
+        targets: [CaptureOneHandoffTarget],
+        action: CaptureOneHandoffAction
+    ) async throws -> CaptureOneHandoffResult {
+        try await coordinator.performC1Operation {
+            try await self.bridge.performHandoff(
+                document: document, collectionID: collectionID, targets: targets, action: action)
+        }
     }
 }
 

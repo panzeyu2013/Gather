@@ -128,6 +128,35 @@ private struct C1Bookkeeping {
 @Suite("C1 自动 reload 协调器（C4 收敛判据）")
 @MainActor
 struct C1RoundTripCoordinatorTests {
+    @Test("A metadata reload waits until the handoff releases the Capture One browser")
+    func reloadWaitsForHandoff() async throws {
+        let bridge = C1BridgeStub()
+        let coordinator = C1RoundTripCoordinator(
+            bridge: bridge, syncStatus: { _ in Self.settled() })
+        let handoffStarted = AsyncStream<Void>.makeStream()
+        let reloadRequested = AsyncStream<Void>.makeStream()
+        var finishHandoff: CheckedContinuation<Void, Never>?
+        let handoff = Task {
+            try await coordinator.performC1Operation {
+                await withCheckedContinuation { continuation in
+                    finishHandoff = continuation
+                    handoffStarted.continuation.yield()
+                }
+            }
+        }
+        _ = await handoffStarted.stream.first(where: { @Sendable _ in true })
+        let reload = Task {
+            reloadRequested.continuation.yield()
+            try await coordinator.reloadMetadata(sessionId: "other-workspace")
+        }
+        _ = await reloadRequested.stream.first(where: { @Sendable _ in true })
+        #expect(bridge.preflightCalls == 0)
+        finishHandoff?.resume()
+        try await handoff.value
+        try await reload.value
+        #expect(bridge.reloadSessionIds == ["other-workspace"])
+    }
+
     /// 收敛：written>0、pending/writing/conflict 全 0。
     private static func settled(written: Int = 2) -> CullingSyncStatus {
         CullingSyncStatus(summary: summary(written: written))

@@ -122,7 +122,7 @@
       "note": "每 target 文件数/LOC/最大文件 LOC + 包级 Sources/Tests LOC。Sources LOC 合计与最大文件 LOC 只降不升（上涨需 --allow-growth 并记账）；Tests 规模只告警；文件数上涨只告警不失败（拆文件是合法重构）；Tests/Sources 行比只记录、不参与 ratchet。",
       "scan": {
         "target_dirs": 18,
-        "swift_files": 1113
+        "swift_files": 1118
       },
       "packages": {
         "desktop/native/gather-core": {
@@ -133,11 +133,11 @@
           "tests_to_sources_ratio": 0.6153
         },
         "desktop/native/gather-app": {
-          "sources_loc": 74818,
-          "tests_loc": 36871,
-          "sources_files": 342,
-          "tests_files": 132,
-          "tests_to_sources_ratio": 0.4928
+          "sources_loc": 75733,
+          "tests_loc": 37052,
+          "sources_files": 346,
+          "tests_files": 133,
+          "tests_to_sources_ratio": 0.4892
         }
       },
       "targets": {
@@ -160,8 +160,8 @@
           "max_file": "desktop/native/gather-app/Sources/GatherApp/GatherAutomationIntents.swift"
         },
         "GatherAppTests": {
-          "files": 132,
-          "loc": 36871,
+          "files": 133,
+          "loc": 37052,
           "max_file_loc": 1707,
           "max_file": "desktop/native/gather-app/Tests/GatherAppTests/CullingViewModelAPITests.swift"
         },
@@ -196,8 +196,8 @@
           "max_file": "desktop/native/gather-core/Sources/GatherFaceBenchmarks/main.swift"
         },
         "GatherHost": {
-          "files": 53,
-          "loc": 13796,
+          "files": 55,
+          "loc": 14266,
           "max_file_loc": 862,
           "max_file": "desktop/native/gather-app/Sources/GatherHost/Startup/SceneAssembly.swift"
         },
@@ -244,8 +244,8 @@
           "max_file": "desktop/native/gather-core/Sources/GatherTriageEval/SimilarityEvalCommand.swift"
         },
         "GatherUI": {
-          "files": 279,
-          "loc": 58996,
+          "files": 281,
+          "loc": 59441,
           "max_file_loc": 1152,
           "max_file": "desktop/native/gather-app/Sources/GatherUI/Export/ExportView+Delivery.swift"
         }

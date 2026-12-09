@@ -2882,3 +2882,42 @@
 /* Round2 / task-13：CJK 标点分隔符与组合模板（中文 key，英文值；禁止把全角标点硬编码进 UI 文案） */
 "%@，%@" = "%@, %@";
 "%@（%@）" = "%@ (%@)";
+
+/* Capture One handoff */
+"在 Capture One 中写回判断（变体级）…" = "Write Variant Judgements to Capture One…";
+"交接保留项到 Capture One…" = "Hand Off Picks to Capture One…";
+"交接保留项到 Capture One" = "Hand Off Picks to Capture One";
+"写回 Capture One 变体" = "Write Capture One Variant Judgements";
+"目标文档" = "Destination Document";
+"选择 Capture One 文档" = "Select a Capture One document";
+"刷新文档" = "Refresh Documents";
+"相册名称" = "Album Name";
+"范围为整个工作区的保留照片。相册添加的是 Capture One 变体引用。" = "Includes picks from the entire workspace. The album references Capture One variants.";
+"预检变体" = "Check Variants";
+"创建相册并选中" = "Create Album and Select Variants";
+"写回判断" = "Write Judgements";
+"Gather 选片" = "Gather Picks";
+"Capture One 集合「%@」中可交接 %lld/%lld 张" = "Capture One collection “%@” has %lld of %lld photos ready";
+"%lld 张不在目标集合中。可在 Capture One 切换集合后重新预检。" = "%lld photos are outside this collection. Switch collections in Capture One and check again.";
+"%lld 张照片需要选择具体的 Capture One 变体。" = "Choose a Capture One variant for %lld photos.";
+"仅交接已确定变体的照片" = "Hand off photos with a confirmed variant only";
+"Capture One 变体" = "Capture One Variant";
+"选择变体" = "Select Variant";
+"变体 %lld · %lld 星 · %@" = "Variant %lld · %lld stars · %@";
+"已核验 %lld 个判断写回，%lld 个未确认。" = "Verified %lld written judgements. %lld could not be confirmed.";
+"已在 Capture One 相册「%@」中选中 %lld 个目标变体。" = "Capture One album “%@” has %lld selected target variants.";
+"相册「%@」中匹配到 %lld 个目标变体。请在 Capture One 检查选中状态。" = "Album “%@” contains %lld target variants. Check the selection in Capture One.";
+"相册还包含 %lld 个同组变体，当前选中的是本次交接目标。" = "The album also includes %lld sibling variants. The handoff targets are selected.";
+"请先在 Capture One 打开目标 Session 或 Catalog。" = "Open the destination Session or Catalog in Capture One.";
+"上次绑定的 Capture One 文档未打开，请打开它或选择新的目标。" = "The previously bound Capture One document is closed. Open it or select another destination.";
+"当前范围没有可交接的照片。" = "There are no photos to hand off in this scope.";
+"部分选中照片已不在工作区，请重新选择。" = "Some selected photos are no longer in the workspace. Select them again.";
+"交接目标已变化，请重新预检。" = "The handoff targets changed. Check the variants again.";
+"请输入 Capture One 相册名称。" = "Enter a Capture One album name.";
+"目标 Capture One 文档已关闭或变化，请重新选择。" = "The destination Capture One document was closed or changed. Select it again.";
+"Capture One 的目标集合已变化，请重新预检。" = "The destination collection in Capture One changed. Check the variants again.";
+"Capture One 的目标变体已变化，请重新预检。" = "The target variants in Capture One changed. Check them again.";
+"Capture One 的星级、色标或保留状态已变化，请重新预检。" = "Ratings, color labels, or pick states changed in Capture One. Check the variants again.";
+"Capture One 已有同名集合，请为本次交接使用其他相册名称。" = "A Capture One collection with that name already exists. Choose another album name.";
+"写回 %lld 星 · %@" = "Write %lld stars · %@";
+"同名相册的变体与当前预检不一致。请切换到该相册重新预检，或使用新相册名称。" = "The existing album’s variants differ from the preview. Check variants from that album or choose a new album name.";

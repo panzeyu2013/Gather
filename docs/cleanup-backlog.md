@@ -647,3 +647,8 @@ grep -rn 'class LockedBox\|class AsyncGate' --include=*.swift desktop/native/*/T
 
 ---
 *本文件由 Cut 0 盘点产出；任何删除动作前先在本表把对应项改为 in-progress 并写明目标 Cut 与 owner。*
+
+### 2026-12-09 Capture One 交接
+
+- 挑片工作区保存 Capture One 目标文档；写回前预检集合与变体，按结果核验判断写回及相册成员。
+- GatherHost 新增文档定位、变体预检与 AppleScript 回执，GatherUI 新增预检、变体选择及相册交接入口。G2 基线仅为本功能调整，测试覆盖同路径多变体、目标失效和部分回执。
