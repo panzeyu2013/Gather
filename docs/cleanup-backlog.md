@@ -587,6 +587,16 @@ grep -rn 'class LockedBox\|class AsyncGate' --include=*.swift desktop/native/*/T
 
 ---
 
+### 2026-12-09 性能剖析第二轮（sidecar 路径解析快路径）
+
+- 变更：SidecarXMPProvider.resolveSidecarPath 增加 open + fcntl(F_GETPATH) 快路径（取磁盘真实
+  大小写尾名），失败/符号链接/无权限时回退原目录枚举；测试新增 4 个等价性用例。
+- 理由：静态审计 + 微基准测得单目录 1 万条目枚举 13.9ms/次、每张 sidecar 写回约 10 次；
+  改用 F_GETPATH 后 0.013ms/次，返回值与旧实现逐字节一致（fixture 与 16 个 SidecarXMPProvider
+  测试全绿），不涉及 deliveries.xmp_path 等持久键迁移。
+- 基线：GatherAnalysis Sources LOC 只降（5988 → 5986），gather-core Sources 103077 → 103096（+19，
+  为本快路径与其注释），已用 check-module-size --write-baseline --allow-growth 显式批准。
+
 ### 2026-12-08 全量审计修复（三份 audit）
 
 - P0 已修：ExportSpecsWave2Tests 套件加 .serialized —— WatermarkLogoCache 是进程级 static，

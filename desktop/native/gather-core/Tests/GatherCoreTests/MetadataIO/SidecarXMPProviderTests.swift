@@ -396,4 +396,47 @@ struct SidecarXMPProviderTests {
                 photoPath: photo, attributes: MetadataWriteAttributes(rating: 3))
         }
     }
+
+    // MARK: - 路径解析（F_GETPATH 快路径的等价性）
+
+    @Test("路径解析：不存在返回规范小写；精确命中逐字返回")
+    func resolveSidecarPathCanonicalAndExact() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let photo = dir + "/photo.cr3"
+        let canonical = dir + "/photo.xmp"
+        #expect(SidecarXMPProvider.resolveSidecarPath(photo) == canonical)
+        try writeText(canonical, bareDescriptionDoc)
+        #expect(SidecarXMPProvider.resolveSidecarPath(photo) == canonical)
+    }
+
+    @Test("路径解析：大小写不敏感卷上返回磁盘真实大小写")
+    func resolveSidecarPathKeepsOnDiskCase() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let upper = dir + "/photo.XMP"
+        try writeText(upper, bareDescriptionDoc)
+        #expect(SidecarXMPProvider.resolveSidecarPath(dir + "/photo.cr3") == upper)
+    }
+
+    @Test("路径解析：sidecar 是符号链接时返回链接名，不追随目标名")
+    func resolveSidecarPathKeepsSymlinkName() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try writeText(dir + "/target.xmp", bareDescriptionDoc)
+        try FileManager.default.createSymbolicLink(
+            atPath: dir + "/photo.xmp", withDestinationPath: "target.xmp")
+        #expect(SidecarXMPProvider.resolveSidecarPath(dir + "/photo.cr3") == dir + "/photo.xmp")
+    }
+
+    @Test("路径解析：无读权限时回退枚举，仍返回磁盘真实大小写")
+    func resolveSidecarPathFallsBackWhenUnreadable() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let upper = dir + "/photo.XMP"
+        try writeText(upper, bareDescriptionDoc)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: upper)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: upper) }
+        #expect(SidecarXMPProvider.resolveSidecarPath(dir + "/photo.cr3") == upper)
+    }
 }
