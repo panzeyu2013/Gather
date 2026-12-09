@@ -126,11 +126,11 @@
       },
       "packages": {
         "desktop/native/gather-core": {
-          "sources_loc": 103096,
-          "tests_loc": 63373,
+          "sources_loc": 103118,
+          "tests_loc": 63377,
           "sources_files": 428,
           "tests_files": 211,
-          "tests_to_sources_ratio": 0.6147
+          "tests_to_sources_ratio": 0.6146
         },
         "desktop/native/gather-app": {
           "sources_loc": 74818,
@@ -167,7 +167,7 @@
         },
         "GatherApplication": {
           "files": 119,
-          "loc": 37975,
+          "loc": 37997,
           "max_file_loc": 919,
           "max_file": "desktop/native/gather-core/Sources/GatherApplication/Services/Output/S3ShareTransport.swift"
         },
@@ -179,7 +179,7 @@
         },
         "GatherCoreTests": {
           "files": 203,
-          "loc": 62479,
+          "loc": 62483,
           "max_file_loc": 2113,
           "max_file": "desktop/native/gather-core/Tests/GatherCoreTests/Services/CullingServiceTests.swift"
         },

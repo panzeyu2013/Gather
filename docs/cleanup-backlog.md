@@ -587,6 +587,14 @@ grep -rn 'class LockedBox\|class AsyncGate' --include=*.swift desktop/native/*/T
 
 ---
 
+### 2026-12-09 导出锐化并行化（P2）
+
+- 变更：ExportService.boxBlurRGBA 去边界检查 + 大图（≥1M 像素）按行/列 concurrentPerform 并行；
+  applyingOutputSharpening 的合成循环改 unsafe buffer。逐像素累加顺序不变，输出逐位相同。
+- 实测（36MP，radius=2）：模糊 378ms → 67ms；整条锐化路径 714ms → 404ms（draw 145 + blur 67 +
+  combine 191 + makeImage 0）。小图仍走顺序路径，避免并行开销与行为差异。
+- 验证：46 个导出/输出测试通过（含锐化边缘断言）；module-size Sources 103096 → 103118（+22），
+  用 --write-baseline --allow-growth 显式批准。
 ### 2026-12-09 性能剖析第二轮（sidecar 路径解析快路径）
 
 - 变更：SidecarXMPProvider.resolveSidecarPath 增加 open + fcntl(F_GETPATH) 快路径（取磁盘真实

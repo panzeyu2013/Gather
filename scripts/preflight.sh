@@ -34,7 +34,7 @@ run() {
   else
     printf 'FAIL  %-26s %ss\n' "$name" "$((SECONDS - t0))" >&2
     printf '%s\n' "$out" | tail -40 >&2
-    echo "preflight: FAILED（$name）；修完重跑，或 git push --no-verify 明确绕过（CI 仍会跑）" >&2
+    echo "preflight: FAILED（${name}）；修完重跑，或 git push --no-verify 明确绕过（CI 仍会跑）" >&2
     exit 1
   fi
 }

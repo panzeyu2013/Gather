@@ -732,6 +732,70 @@ struct ExportServiceTests {
                 < plainOutside.r + plainOutside.g + plainOutside.b - 30,
             "输出锐化应压暗边缘外侧像素：plain=\(plainOutside) sharp=\(sharpOutside)")
     }
+
+    /// 大图（≥1M 像素）走并行模糊分支：行为与小图一致——尺寸不变、边缘外侧被压暗。
+    @Test func outputSharpeningParallelBranchHandlesLargeImage() throws {
+        let db = try makeExportDatabase()
+        let source = testTempRoot().appendingPathComponent(
+            "gather-export-sharp-big-" + UUID().uuidString, isDirectory: true)
+        let plainDestination = testTempRoot().appendingPathComponent(
+            "gather-export-sharp-big-plain-" + UUID().uuidString, isDirectory: true)
+        let sharpDestination = testTempRoot().appendingPathComponent(
+            "gather-export-sharp-big-on-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            try? FileManager.default.removeItem(at: plainDestination)
+            try? FileManager.default.removeItem(at: sharpDestination)
+        }
+        let input = source.appendingPathComponent("big.jpg")
+        let image = try makeEdgeJPEG(width: 1400, height: 1200)
+        let data = NSMutableData()
+        let destinationRef = try #require(CGImageDestinationCreateWithData(
+            data, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(destinationRef, image,
+            [kCGImageDestinationLossyCompressionQuality: 1.0] as CFDictionary)
+        #expect(CGImageDestinationFinalize(destinationRef))
+        try (data as Data).write(to: input)
+        let session = try SessionRepo(connection: db).create(
+            name: "SharpBig", source: "local", sourcePath: source.path)
+        try seedExportPhoto(db, sessionId: session.id, photoId: "p1", filepath: input.path)
+        let service = ExportService(
+            photoRepo: PhotoRepo(connection: db),
+            sessionRepo: SessionRepo(connection: db),
+            connection: db)
+        func options(destination: String, sharpening: ExportSharpening?) -> ExportOptions {
+            ExportOptions(
+                scope: .session, format: .tiff, maxDimension: 1200, sharpening: sharpening,
+                tiffCompression: ExportTiffCompression.none,
+                naming: ExportNaming(pattern: "{original}"), includeXmp: false,
+                destination: destination)
+        }
+        #expect(try service.execute(
+            sessionId: session.id,
+            options: options(destination: plainDestination.path, sharpening: nil)).exported == 1)
+        #expect(try service.execute(
+            sessionId: session.id,
+            options: options(destination: sharpDestination.path,
+                sharpening: ExportSharpening(radius: 2, intensity: 1.5))).exported == 1)
+        func load(_ dir: URL) throws -> CGImage {
+            let sourceRef = try #require(CGImageSourceCreateWithURL(
+                dir.appendingPathComponent("big.tiff") as CFURL, nil))
+            return try #require(CGImageSourceCreateImageAtIndex(sourceRef, 0, nil))
+        }
+        let plainImage = try load(plainDestination)
+        let sharpImage = try load(sharpDestination)
+        #expect(plainImage.width == sharpImage.width && plainImage.height == sharpImage.height)
+        #expect(plainImage.width == 1200, "maxDimension 应把长边压到 1200（并行分支覆盖 ≥1M 像素）")
+        // 输出宽 1200 → inset = 300；取外缘第 2 个像素，避开 JPEG 振铃。
+        let centerY = sharpImage.height / 2
+        let plainOutside = try #require(pixel(of: plainImage, x: 298, y: centerY))
+        let sharpOutside = try #require(pixel(of: sharpImage, x: 298, y: centerY))
+        #expect(
+            sharpOutside.r + sharpOutside.g + sharpOutside.b
+                < plainOutside.r + plainOutside.g + plainOutside.b - 30,
+            "并行分支也应压暗边缘：plain=\(plainOutside) sharp=\(sharpOutside)")
+    }
 #endif
 
     /// 第四轮审计 #5（MED）：{time} 占位符 12h/24h 不一致。
