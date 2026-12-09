@@ -107,6 +107,8 @@ fi
 WALL=$((SECONDS - START))
 TEST_S=$(grep -oE 'after [0-9.]+ seconds' "$LOG" | tail -1 | awk '{print $2}' || true)
 TEST_I=$(printf '%s' "${TEST_S:-}" | cut -d. -f1)
-echo "== gather-${TARGET} 摘要：wall=${WALL}s test=${TEST_S:-?}s build=$((WALL - ${TEST_I:-0}))s warnings=$(grep -c 'warning:' "$LOG" || true)"
+BUILD=$((WALL - ${TEST_I:-0}))
+[ "$BUILD" -lt 0 ] && BUILD=0
+echo "== gather-${TARGET} 摘要：wall=${WALL}s test=${TEST_S:-?}s build=${BUILD}s warnings=$(grep -c 'warning:' "$LOG" || true)"
 grep 'warning:' "$LOG" | head -20 || true
 tail -20 "$LOG"

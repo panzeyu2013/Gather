@@ -399,10 +399,10 @@ CI 的 `boundary` / `gates` / `warnings` / 两个测试 job 执行以下命令�
 ./scripts/check-warnings.sh app         # app Sources -warnings-as-errors（CI 的 warnings job）
 ```
 
-push 前本地预检（与上面同一套门禁，实测约 47–100s；macOS 自带 bash 3.2 也可跑）：
+push 前本地预检（与上面同一套门禁，本机 18 核实测约 45–65s；macOS 自带 bash 3.2 也可跑）：
 
 ```bash
-./scripts/preflight.sh                  # 23 道静态门禁 + 15 个 self-test，顺序与 CI 一致
+./scripts/preflight.sh                  # 23 道静态门禁 + 15 个 self-test + hook 语法，顺序与 CI 一致
 ./scripts/preflight.sh --with-warnings  # 追加 check-warnings core/app（需要本机构建）
 git config core.hooksPath .githooks     # 启用 pre-push 自动跑（git push --no-verify 可绕过）
 ```

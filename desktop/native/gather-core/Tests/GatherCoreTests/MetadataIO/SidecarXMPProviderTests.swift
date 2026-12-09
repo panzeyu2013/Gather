@@ -429,6 +429,18 @@ struct SidecarXMPProviderTests {
         #expect(SidecarXMPProvider.resolveSidecarPath(dir + "/photo.cr3") == dir + "/photo.xmp")
     }
 
+    @Test("路径解析：符号链接目标大小写不同也返回链接名（F_GETPATH 不跟随）")
+    func resolveSidecarPathSymlinkCaseMismatchKeepsLinkName() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try FileManager.default.createDirectory(
+            atPath: dir + "/shared", withIntermediateDirectories: true)
+        try writeText(dir + "/shared/PHOTO.XMP", bareDescriptionDoc)
+        try FileManager.default.createSymbolicLink(
+            atPath: dir + "/photo.xmp", withDestinationPath: "shared/PHOTO.XMP")
+        #expect(SidecarXMPProvider.resolveSidecarPath(dir + "/photo.cr3") == dir + "/photo.xmp")
+    }
+
     @Test("路径解析：无读权限时回退枚举，仍返回磁盘真实大小写")
     func resolveSidecarPathFallsBackWhenUnreadable() throws {
         let dir = try makeTempDirectory()

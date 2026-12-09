@@ -100,7 +100,7 @@ jobs:
         run: ./scripts/check-port-row-surface.sh --strict
       # P1-2（2026-11-18 安全审计）：结构门禁的负样本自测进 CI —— 正则/解析器
       # 被改坏时 gate 自身会「静默全绿」，这里用 mktemp fixture 证明违规仍会红。
-      # 10 道各 <0.5s，不写仓库（cleanup/perf-ratchet 的 self-test 各约 20s，不进 per-PR）。
+      # 13 道各 <0.5s，不写仓库（cleanup/perf-ratchet 的 self-test 各约 20s，不进 per-PR）。
       - name: Lock order self-test
         run: ./scripts/check-lock-order.sh --self-test
       - name: Import graph self-test

@@ -236,7 +236,8 @@ public final class CosineLshIndex {
         if count == 0 {
             return LshHits(count: 0, indices: [], scores: [])
         }
-        guard query.count - queryOffset >= dim else {
+        // offset 契约：非负且不越界（旧实现在数组下标上 trap，指针实现下会是 UB）。
+        guard queryOffset >= 0, query.count - queryOffset >= dim else {
             throw VectorIndexError.queryShapeMismatch(
                 expected: dim,
                 received: query.count - queryOffset)

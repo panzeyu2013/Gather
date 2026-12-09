@@ -126,11 +126,11 @@
       },
       "packages": {
         "desktop/native/gather-core": {
-          "sources_loc": 103118,
-          "tests_loc": 63377,
+          "sources_loc": 103119,
+          "tests_loc": 63453,
           "sources_files": 428,
           "tests_files": 211,
-          "tests_to_sources_ratio": 0.6146
+          "tests_to_sources_ratio": 0.6153
         },
         "desktop/native/gather-app": {
           "sources_loc": 74818,
@@ -149,7 +149,7 @@
         },
         "GatherAnalysis": {
           "files": 20,
-          "loc": 5986,
+          "loc": 5987,
           "max_file_loc": 781,
           "max_file": "desktop/native/gather-core/Sources/GatherAnalysis/Face/EmbeddingModel.swift"
         },
@@ -167,7 +167,7 @@
         },
         "GatherApplication": {
           "files": 119,
-          "loc": 37997,
+          "loc": 37991,
           "max_file_loc": 919,
           "max_file": "desktop/native/gather-core/Sources/GatherApplication/Services/Output/S3ShareTransport.swift"
         },
@@ -179,7 +179,7 @@
         },
         "GatherCoreTests": {
           "files": 203,
-          "loc": 62483,
+          "loc": 62559,
           "max_file_loc": 2113,
           "max_file": "desktop/native/gather-core/Tests/GatherCoreTests/Services/CullingServiceTests.swift"
         },
@@ -203,7 +203,7 @@
         },
         "GatherMetadataIO": {
           "files": 12,
-          "loc": 4387,
+          "loc": 4393,
           "max_file_loc": 987,
           "max_file": "desktop/native/gather-core/Sources/GatherMetadataIO/SidecarXMPProvider+Patching.swift"
         },

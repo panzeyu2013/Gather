@@ -576,23 +576,16 @@ extension ExportService {
         let radius = max(1, Int(sharpening.radius.rounded()))
         let blurred = Self.boxBlurRGBA(pixels, width: width, height: height, radius: radius)
         let amount = min(max(sharpening.intensity, 0), 2)
-        let count = pixels.count
-        pixels.withUnsafeMutableBufferPointer { px in
-            blurred.withUnsafeBufferPointer { bl in
-                let p = px.baseAddress!
-                let b = bl.baseAddress!
-                for index in stride(from: 0, to: count, by: 4) {
-                    let alpha = Int(p[index + 3])
-                    for channel in 0..<3 {
-                        let original = Double(p[index + channel])
-                        let smooth = Double(b[index + channel])
-                        var value = Int((original + amount * (original - smooth)).rounded())
-                        value = min(max(value, 0), 255)
-                        // premultiplied 约束：半透明像素的通道不得大于 alpha。
-                        if alpha < 255 { value = min(value, alpha) }
-                        p[index + channel] = UInt8(value)
-                    }
-                }
+        for index in stride(from: 0, to: pixels.count, by: 4) {
+            let alpha = Int(pixels[index + 3])
+            for channel in 0..<3 {
+                let original = Double(pixels[index + channel])
+                let smooth = Double(blurred[index + channel])
+                var value = Int((original + amount * (original - smooth)).rounded())
+                value = min(max(value, 0), 255)
+                // premultiplied 约束：半透明像素的通道不得大于 alpha。
+                if alpha < 255 { value = min(value, alpha) }
+                pixels[index + channel] = UInt8(value)
             }
         }
         do {
@@ -617,6 +610,7 @@ extension ExportService {
         radius: Int
     ) -> [UInt8] {
         guard radius > 0, width > 0, height > 0 else { return pixels }
+        precondition(pixels.count == width * height * 4, "boxBlurRGBA 要求 RGBA 连续缓冲")
         let window = radius * 2 + 1
         var horizontal = [UInt8](repeating: 0, count: pixels.count)
         var output = [UInt8](repeating: 0, count: pixels.count)

@@ -587,20 +587,33 @@ grep -rn 'class LockedBox\|class AsyncGate' --include=*.swift desktop/native/*/T
 
 ---
 
+### 2026-12-09 全量评审修复（6 提交 review 后）
+
+- preflight.sh：`${arg}`/`${name}` 加花括号（bash 3.2 + UTF-8 下 `$name（` 会触发 unbound variable）；
+  run-swift-tests 的 build= 加 0 下限。
+- 导出锐化：boxBlurRGBA 入口加 precondition(pixels.count == w*h*4)；回退合成循环的 unsafe 改动
+  （实测 191→191ms 无收益）。
+- sidecar 快路径：仅本地卷启用（fstatfs + MNT_LOCAL），open 加 O_NOFOLLOW/O_NONBLOCK——符号链接、
+  FIFO、SMB/NFS 一律回退枚举，避免 F_GETPATH 在链接/网络卷上返回不同尾名；新增链接大小写用例。
+- VectorIndex.neighbors：queryOffset >= 0 守卫（旧实现数组下标 trap，指针实现会是 UB）。
+- 文档：CI self-test 计数 10→13、preflight 耗时/门禁计数校正、cleanup 段落空行。
+- Sources +1 行（103118→103119），用 --write-baseline --allow-growth 批准。
+
 ### 2026-12-09 导出锐化并行化（P2）
 
 - 变更：ExportService.boxBlurRGBA 去边界检查 + 大图（≥1M 像素）按行/列 concurrentPerform 并行；
-  applyingOutputSharpening 的合成循环改 unsafe buffer。逐像素累加顺序不变，输出逐位相同。
+  逐像素累加顺序不变，输出逐位相同。合成循环保持带边界检查版本（实测 191→191ms 无收益，已回退）。
 - 实测（36MP，radius=2）：模糊 378ms → 67ms；整条锐化路径 714ms → 404ms（draw 145 + blur 67 +
   combine 191 + makeImage 0）。小图仍走顺序路径，避免并行开销与行为差异。
 - 验证：46 个导出/输出测试通过（含锐化边缘断言）；module-size Sources 103096 → 103118（+22），
   用 --write-baseline --allow-growth 显式批准。
+
 ### 2026-12-09 性能剖析第二轮（sidecar 路径解析快路径）
 
 - 变更：SidecarXMPProvider.resolveSidecarPath 增加 open + fcntl(F_GETPATH) 快路径（取磁盘真实
   大小写尾名），失败/符号链接/无权限时回退原目录枚举；测试新增 4 个等价性用例。
-- 理由：静态审计 + 微基准测得单目录 1 万条目枚举 13.9ms/次、每张 sidecar 写回约 10 次；
-  改用 F_GETPATH 后 0.013ms/次，返回值与旧实现逐字节一致（fixture 与 16 个 SidecarXMPProvider
+- 理由：微基准测得单目录 1 万条目枚举 25.6ms/次（早前一轮 13.9ms）、每张 sidecar 写回约 10 次；
+  改用 F_GETPATH 后 0.008ms/次（本地卷；网络卷/符号链接/无权限回退枚举），与旧实现一致（fixture 与 16 个 SidecarXMPProvider
   测试全绿），不涉及 deliveries.xmp_path 等持久键迁移。
 - 基线：GatherAnalysis Sources LOC 只降（5988 → 5986），gather-core Sources 103077 → 103096（+19，
   为本快路径与其注释），已用 check-module-size --write-baseline --allow-growth 显式批准。

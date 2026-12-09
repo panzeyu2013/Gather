@@ -16,7 +16,7 @@ for arg in "$@"; do
   case "$arg" in
     --with-warnings) WITH_WARNINGS=1 ;;
     -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
-    *) echo "preflight: 未知参数 $arg（--with-warnings | --help）" >&2; exit 2 ;;
+    *) echo "preflight: 未知参数 ${arg}（--with-warnings | --help）" >&2; exit 2 ;;
   esac
 done
 

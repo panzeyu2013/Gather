@@ -20,6 +20,7 @@
 // 注（WP5 拆分）：写入管线（补丁 / 命名空间 / 原子落盘）见 SidecarXMPProvider+Patching.swift；
 
 import Foundation
+import Darwin
 import GatherProtocol
 import GatherPersistence
 import GatherAnalysis
@@ -239,8 +240,8 @@ public final class SidecarXMPProvider: XMPProvider {
     public static func resolveSidecarPath(_ photoPath: String) -> String {
         let canonical = TSPath.xmpSidecarPath(photoPath)
         // 快路径（2026-12-09 性能剖析）：open + F_GETPATH 取磁盘真实大小写尾名，跳过整目录枚举
-        // （10k 条目目录实测 13.9ms → 0.013ms）。返回值与枚举版本逐字节一致：符号链接会被
-        // F_GETPATH 解引用、无读权限或不存在取不到，一律回退下面的枚举。
+        // （10k 条目目录实测 25.6ms → 0.008ms）。只在本地卷上启用且不跟随符号链接，
+        // 其余情况（网络卷/链接/无读权限/不存在/特殊文件）一律回退下面的枚举，保证与旧实现一致。
         if let actual = onDiskBaseName(ofCanonical: canonical) {
             let directory = (canonical as NSString).deletingLastPathComponent
             return (directory as NSString).appendingPathComponent(actual)
@@ -258,9 +259,14 @@ public final class SidecarXMPProvider: XMPProvider {
 
     /// canonical 在磁盘上的真实尾名（大小写）；F_GETPATH 不可用/尾名被解析成别的名字时返回 nil。
     private static func onDiskBaseName(ofCanonical canonical: String) -> String? {
-        let fd = open(canonical, O_RDONLY)
+        // O_NOFOLLOW：符号链接不跟随（旧枚举返回链接名，F_GETPATH 会解析到目标名 → 必须回退）。
+        // O_NONBLOCK：避免 FIFO 等特殊文件把 open 阻塞住（普通文件无副作用）。
+        let fd = open(canonical, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
+        // 只在本地卷走快路径：SMB/NFS 的 F_GETPATH 大小写行为未验证，回退枚举更稳。
+        var fs = statfs()
+        guard fstatfs(fd, &fs) == 0, (fs.f_flags & UInt32(MNT_LOCAL)) != 0 else { return nil }
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard fcntl(fd, F_GETPATH, &buffer) == 0 else { return nil }
         let nul = buffer.firstIndex(of: 0) ?? buffer.count
