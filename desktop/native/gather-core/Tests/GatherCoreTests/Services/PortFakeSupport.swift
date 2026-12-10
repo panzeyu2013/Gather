@@ -453,7 +453,7 @@ final class PortFakeSimilarityRepo: SimilarityRepository {
     private(set) var lastReplaceThreshold: Int?
     private(set) var lastReplaceMemberships: [(photoId: String, groupIndex: Int)] = []
 
-    func getLatest(sessionId: String) throws -> SimilarityResultRow? {
+    func getLatest(sessionId: String, matchingCatalog: Bool) throws -> SimilarityResultRow? {
         latestCalls += 1
         return latest
     }

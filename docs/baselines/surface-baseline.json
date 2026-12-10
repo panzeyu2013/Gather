@@ -12,13 +12,13 @@
     },
     "protocol-surface-modules": {
       "public_types_gatherpersistence": 294,
-      "public_declarations_gatherpersistence": 2036,
+      "public_declarations_gatherpersistence": 2039,
       "public_types_gatherdelivery": 28,
       "public_declarations_gatherdelivery": 148,
       "public_types_gatheranalysis": 79,
       "public_declarations_gatheranalysis": 428,
       "public_types_gatherapplication": 258,
-      "public_declarations_gatherapplication": 1787,
+      "public_declarations_gatherapplication": 1786,
       "public_types_gathermetadataio": 5,
       "public_declarations_gathermetadataio": 26
     }

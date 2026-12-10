@@ -15,6 +15,23 @@ import Testing
 @testable import GatherAnalysis
 
 struct VectorIndexReconciliationTests {
+    @Test("Invalid sizes and offsets produce typed errors without integer overflow")
+    func rejectsOverflowingShapes() throws {
+        #expect(throws: VectorIndexError.invalidDimension(.max)) {
+            _ = try CosineLshIndex(dim: .max)
+        }
+        let index = try CosineLshIndex(dim: 2)
+        #expect(throws: VectorIndexError.buildShapeMismatch(rows: 0, expected: .max)) {
+            try index.build(rows: [], count: .max)
+        }
+        try index.build(rows: [1, 0], count: 1)
+        for offset in [Int.min, Int.max] {
+            #expect(throws: VectorIndexError.queryShapeMismatch(expected: 2, received: 0)) {
+                _ = try index.neighbors(query: [1, 0], queryOffset: offset, threshold: 0.65)
+            }
+        }
+    }
+
     @Test func rejectsInvalidConfigurations() throws {
         #expect(throws: VectorIndexError.invalidDimension(0)) {
             _ = try CosineLshIndex(dim: 0)

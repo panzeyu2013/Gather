@@ -146,13 +146,15 @@ public final class CosineLshIndex {
         guard (0...2).contains(config.probeRadius) else {
             throw VectorIndexError.invalidProbeRadius(config.probeRadius)
         }
+        let (planeSize, overflow) = config.bits.multipliedReportingOverflow(by: dim)
+        guard !overflow else { throw VectorIndexError.invalidDimension(dim) }
         self.dim = dim
         self.config = config
         self.probeMasks = Self.buildProbeMasks(bits: config.bits, radius: config.probeRadius)
 
         for t in 0..<config.tables {
             var rand = Mulberry32(seed: config.seed ^ (UInt32(t + 1) &* 0x9E3779B9))
-            var plane = [Float](repeating: 0, count: config.bits * dim)
+            var plane = [Float](repeating: 0, count: planeSize)
             for i in 0..<plane.count {
                 plane[i] = Float(gaussian(&rand))
             }
@@ -189,10 +191,11 @@ public final class CosineLshIndex {
 
     /// 对行主序扁平数组的每行哈希并建桶表（TS lsh-index.ts:176-219）。
     public func build(rows: [Float], count: Int) throws {
-        guard rows.count == count * dim else {
+        let (expected, overflow) = count.multipliedReportingOverflow(by: dim)
+        guard count >= 0, !overflow, rows.count == expected else {
             throw VectorIndexError.buildShapeMismatch(
                 rows: rows.count,
-                expected: count * dim)
+                expected: overflow ? Int.max : expected)
         }
         self.count = count
         self.rows = rows
@@ -237,10 +240,11 @@ public final class CosineLshIndex {
             return LshHits(count: 0, indices: [], scores: [])
         }
         // offset 契约：非负且不越界（旧实现在数组下标上 trap，指针实现下会是 UB）。
-        guard queryOffset >= 0, query.count - queryOffset >= dim else {
+        let remaining = (0...query.count).contains(queryOffset) ? query.count - queryOffset : 0
+        guard remaining >= dim else {
             throw VectorIndexError.queryShapeMismatch(
                 expected: dim,
-                received: query.count - queryOffset)
+                received: remaining)
         }
         guard !rows.isEmpty else {
             throw VectorIndexError.indexNotBuilt

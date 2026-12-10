@@ -225,6 +225,36 @@ public final class PhotoRepo: Sendable {
 
     /// 按逻辑资产分组的分页（RAW/JPEG 变体同页），返回每页行 + 游标。
     public func getAssetPage(sessionId: String, afterFirstRowid: Int64? = nil, limit: Int = 200) throws -> (rows: [PhotoPageRow], cursor: Int64?) {
+        try connection.withReadSnapshot { reader in
+            try PhotoRepo(connection: reader).readAssetPage(
+                sessionId: sessionId, afterFirstRowid: afterFirstRowid, limit: limit)
+        }
+    }
+
+    /// Select the asset keys, read the page's variants, and load their annotations from one catalog revision.
+    public func galleryPage(_ input: PhotoPageQuery) throws -> (
+        rows: [PhotoPageRow], cursor: Int64?, memberRoles: [String: String], faceCounts: [String: Int]
+    ) {
+        try connection.withReadSnapshot { reader in
+            let page = if input.hasCriteria {
+                try PhotoFilterQuery(connection: reader).assetPage(
+                    sessionId: input.sessionId, criteria: input.criteria,
+                    afterFirstRowid: input.afterFirstRowid, limit: input.limit, descending: input.isDescending)
+            } else {
+                try PhotoRepo(connection: reader).readAssetPage(
+                    sessionId: input.sessionId, afterFirstRowid: input.afterFirstRowid, limit: input.limit)
+            }
+            let ids = page.rows.map(\.id)
+            guard !ids.isEmpty else { return ([], page.cursor, [:], [:]) }
+            let roles = (try? AssetRepo(connection: reader).memberRoles(sessionId: input.sessionId, photoIds: ids)) ?? [:]
+            let counts = (try? FaceRepo(connection: reader).countsByPhoto(sessionId: input.sessionId, photoIds: ids)) ?? [:]
+            return (page.rows, page.cursor, roles, counts)
+        }
+    }
+
+    private func readAssetPage(
+        sessionId: String, afterFirstRowid: Int64?, limit: Int
+    ) throws -> (rows: [PhotoPageRow], cursor: Int64?) {
         let gids = try VisibleAssetPageKeys.page(
             connection: connection, sessionId: sessionId, after: afterFirstRowid ?? 0, limit: limit)
         guard let last = gids.last else { return ([], nil) }

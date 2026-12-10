@@ -309,8 +309,16 @@ public enum RAWDecoder {
 
     /// Orientation-correct source pixels for analysis without a JPEG round trip.
     public static func getAnalysisImage(path: String, maxDimension: Int) throws -> CGImage {
+        try imageWithSource(path: path, maxDimension: maxDimension).image
+    }
+
+    /// Supplies the source alongside its oriented pixels so export can read original metadata.
+    package static func imageWithSource(
+        path: String, maxDimension: Int
+    ) throws -> (image: CGImage, source: CGImageSource) {
         let (source, ext) = try openImageSource(path: path)
-        return try trueImage(source: source, path: path, ext: ext, maxPixel: max(1, maxDimension))
+        let image = try trueImage(source: source, path: path, ext: ext, maxPixel: max(1, maxDimension))
+        return (image, source)
     }
 
     private static func openImageSource(path: String) throws -> (CGImageSource, String) {

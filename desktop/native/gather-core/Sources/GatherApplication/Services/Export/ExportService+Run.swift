@@ -188,7 +188,13 @@ extension ExportService {
                         ".\(plan.fileName).gather-export-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
                     )
                     defer { try? FileManager.default.removeItem(at: temporary) }
+                    #if canImport(ObjectiveC)
+                    try autoreleasepool {
+                        try convert(source: plan.photo.filepath, destination: temporary, options: options)
+                    }
+                    #else
                     try convert(source: plan.photo.filepath, destination: temporary, options: options)
+                    #endif
                     installToken = try installFile(from: temporary, to: plan.url)
                 }
                 if options.includeXmp {
@@ -261,22 +267,16 @@ extension ExportService {
 
     private func convert(source: String, destination: URL, options: ExportOptions) throws {
 #if canImport(ImageIO)
-        let decoded: RAWDecodeResult
+        let image: CGImage
+        let imageSource: CGImageSource
         do {
-            decoded = try RAWDecoder.getPreview(
-                path: source,
-                maxDimension: options.maxDimension ?? Int.max,
-                quality: 1
-            )
+            (image, imageSource) = try RAWDecoder.imageWithSource(
+                path: source, maxDimension: options.maxDimension ?? Int.max)
         } catch {
             throw ExportServiceError.rawConvertUnsupported
         }
-        guard let sourceRef = CGImageSourceCreateWithData(decoded.buffer as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(sourceRef, 0, nil) else {
-            throw ExportServiceError.rawConvertUnsupported
-        }
         // P0-5 / Wave1：输出锐化在**最终输出像素**上做（缩图之后），只改灰度过渡、
-        // 不改尺寸；没有锐化参数时原样返回（旧路径逐字节不变）。
+        // 不改尺寸；没有锐化参数时保留已解码像素。
         let sharpened = try applyingOutputSharpening(image, sharpening: options.sharpening)
         // 色彩空间转换与文字水印共用一次目标空间重绘；两者都没要求时原样返回。
         let outputImage = try rendering(
@@ -312,10 +312,10 @@ extension ExportService {
         }
         // 交付保真：转码输出必须带上原片的 EXIF/GPS/TIFF/IPTC 与 XMP，
         // 否则客户拿到的成片没有版权、拍摄信息与关键词（旧实现全丢）。
-        let metadata = sourceMetadata(for: source)
+        let metadata = transferableMetadata(from: imageSource)
         // TIFF 段必须**嵌套合并**：顶层 merging 会把刚搬过来的 Make/Model/Artist
         // 整个压成只剩 Compression。
-        var transferable = transferableProperties(from: source)
+        var transferable = transferableProperties(from: imageSource)
         var extra = properties
         if let newTIFF = extra[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
             let oldTIFF = transferable[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
@@ -345,11 +345,8 @@ extension ExportService {
 #if canImport(ImageIO)
     /// 可搬运的 EXIF/TIFF/GPS/IPTC 子集：**不含** 像素尺寸、Orientation、缩略图与压缩参数
     /// （输出已按方向归一化、尺寸可能被 maxDimension 改过，照搬会双重旋转/尺寸失真）。
-    private func transferableProperties(from path: String) -> [CFString: Any] {
-        #if canImport(ImageIO)
-        guard let source = CGImageSourceCreateWithURL(
-                URL(fileURLWithPath: path) as CFURL, nil),
-              let original = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+    private func transferableProperties(from source: CGImageSource) -> [CFString: Any] {
+        guard let original = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         else { return [:] }
         var result: [CFString: Any] = [:]
         let exifKeys: [CFString] = [
@@ -381,19 +378,10 @@ extension ExportService {
             result[kCGImagePropertyIPTCDictionary] = iptc
         }
         return result
-        #else
-        return [:]
-        #endif
     }
 
-    /// 读取原片的元数据（只取可跨格式搬运的段；缩略图/私有段不复制）。
-    private func sourceMetadata(for path: String) -> CGImageMetadata? {
-        #if canImport(ImageIO)
-        guard let source = CGImageSourceCreateWithURL(
-                URL(fileURLWithPath: path) as CFURL, nil),
-              let metadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil) else {
-            return nil
-        }
+    private func transferableMetadata(from source: CGImageSource) -> CGImageMetadata? {
+        guard let metadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil) else { return nil }
         guard let mutable = CGImageMetadataCreateMutableCopy(metadata) else { return nil }
         // 方向与像素尺寸属于"已被像素侧处理过"的字段：拷贝过去会造成双重旋转
         // 或尺寸与实际输出不符。
@@ -405,9 +393,6 @@ extension ExportService {
             CGImageMetadataRemoveTagWithPath(mutable, nil, path as CFString)
         }
         return mutable
-        #else
-        return nil
-        #endif
     }
 
     /// 输出重绘：把图渲染进目标色彩空间，可选叠加文字水印（P0-5 / Wave1）。
@@ -548,7 +533,7 @@ extension ExportService {
     /// 模糊用可分离盒式平均近似高斯：不引入 GPU/CoreImage 依赖、结果确定，
     /// 单测能在任意机器复现；半径按输出像素解释（UI 0.5-3）。只处理 RGB：
     /// 尺寸与 alpha 不变，非不透明像素仍满足 premultiplied 约束。
-    /// 没有锐化参数 / 强度为 0 时原样返回（既有路径字节不变）。
+    /// 没有锐化参数 / 强度为 0 时直接返回输入图像。
     private func applyingOutputSharpening(
         _ image: CGImage,
         sharpening: ExportSharpening?
@@ -563,110 +548,105 @@ extension ExportService {
             : CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
             | CGBitmapInfo.byteOrder32Big.rawValue
-        let bytesPerRow = width * 4
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        do {
-            // 先渲进缓冲；context 在代码块结束时释放，之后才能安全改写数组内存。
-            guard let context = CGContext(
-                data: &pixels, width: width, height: height, bitsPerComponent: 8,
-                bytesPerRow: bytesPerRow, space: bufferSpace, bitmapInfo: bitmapInfo
-            ) else { throw ExportServiceError.formatUnsupported }
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        }
-        let radius = max(1, Int(sharpening.radius.rounded()))
-        let blurred = Self.boxBlurRGBA(pixels, width: width, height: height, radius: radius)
-        let amount = min(max(sharpening.intensity, 0), 2)
-        for index in stride(from: 0, to: pixels.count, by: 4) {
-            let alpha = Int(pixels[index + 3])
-            for channel in 0..<3 {
-                let original = Double(pixels[index + channel])
-                let smooth = Double(blurred[index + channel])
-                var value = Int((original + amount * (original - smooth)).rounded())
-                value = min(max(value, 0), 255)
-                // premultiplied 约束：半透明像素的通道不得大于 alpha。
-                if alpha < 255 { value = min(value, alpha) }
-                pixels[index + channel] = UInt8(value)
-            }
-        }
-        do {
-            guard let context = CGContext(
-                data: &pixels, width: width, height: height, bitsPerComponent: 8,
-                bytesPerRow: bytesPerRow, space: bufferSpace, bitmapInfo: bitmapInfo
-            ), let output = context.makeImage() else {
-                throw ExportServiceError.formatUnsupported
-            }
-            return output
-        }
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: bufferSpace, bitmapInfo: bitmapInfo
+        ), let data = context.data else { throw ExportServiceError.formatUnsupported }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        // CGContext 拥有像素，并把同一缓冲交给最终图像。整个过程只创建一次绘图上下文。
+        let pixels = UnsafeMutableBufferPointer(
+            start: data.assumingMemoryBound(to: UInt8.self), count: width * height * 4)
+        Self.sharpenRGBA(
+            pixels, width: width, height: height, radius: max(1, Int(sharpening.radius.rounded())),
+            amount: min(max(sharpening.intensity, 0), 2))
+        guard let output = context.makeImage() else { throw ExportServiceError.formatUnsupported }
+        return output
     }
 
-    /// 可分离盒式模糊（水平 + 垂直各一遍）近似高斯，RGBA 8-bit，边缘按夹取处理。
-    /// 滑动窗口使单遍复杂度 O(像素)，半径按输出像素解释。
-    ///
-    /// 2026-12-09：去边界检查 + 大图按行/列并行，36MP 378ms→67ms；累加顺序不变、输出逐位相同，小图走顺序路径。
-    private static func boxBlurRGBA(
-        _ pixels: [UInt8],
-        width: Int,
-        height: Int,
-        radius: Int
-    ) -> [UInt8] {
-        guard radius > 0, width > 0, height > 0 else { return pixels }
-        precondition(pixels.count == width * height * 4, "boxBlurRGBA 要求 RGBA 连续缓冲")
+    /// 水平盒式平均存 RGB，垂直平均和锐化在同一步写回原 RGBA。
+    /// 每一遍保留原算法的整数取整、边缘夹取和 alpha 约束。
+    static func sharpenRGBA(
+        _ rgba: UnsafeMutableBufferPointer<UInt8>, width: Int, height: Int, radius: Int, amount: Double
+    ) {
+        guard radius > 0, amount > 0, width > 0, height > 0 else { return }
+        precondition(rgba.count == width * height * 4)
         let window = radius * 2 + 1
-        var horizontal = [UInt8](repeating: 0, count: pixels.count)
-        var output = [UInt8](repeating: 0, count: pixels.count)
-        pixels.withUnsafeBufferPointer { src in
-            horizontal.withUnsafeMutableBufferPointer { hbuf in
-                output.withUnsafeMutableBufferPointer { obuf in
-                    let sBits = Int(bitPattern: src.baseAddress!)
-                    let hBits = Int(bitPattern: hbuf.baseAddress!)
-                    let oBits = Int(bitPattern: obuf.baseAddress!)
-                    let rowPass: @Sendable (Int) -> Void = { (y: Int) in
-                        let s = UnsafePointer<UInt8>(bitPattern: sBits)!, h = UnsafeMutablePointer<UInt8>(bitPattern: hBits)!
-                        let row = y * width * 4
-                        var c0 = 0, c1 = 0, c2 = 0, c3 = 0
-                        for offset in -radius...radius {
-                            let p = row + min(max(offset, 0), width - 1) * 4
-                            c0 += Int(s[p]); c1 += Int(s[p + 1]); c2 += Int(s[p + 2]); c3 += Int(s[p + 3])
-                        }
-                        for x in 0..<width {
-                            let p = row + x * 4
-                            h[p] = UInt8(c0 / window); h[p + 1] = UInt8(c1 / window)
-                            h[p + 2] = UInt8(c2 / window); h[p + 3] = UInt8(c3 / window)
-                            let r = row + min(max(x - radius, 0), width - 1) * 4
-                            let a = row + min(max(x + radius + 1, 0), width - 1) * 4
-                            c0 += Int(s[a]) - Int(s[r]); c1 += Int(s[a + 1]) - Int(s[r + 1])
-                            c2 += Int(s[a + 2]) - Int(s[r + 2]); c3 += Int(s[a + 3]) - Int(s[r + 3])
-                        }
+        let averages = (0...(255 * window)).map { UInt8($0 / window) }
+        let tileWidth = 32
+        let tiles = (width + tileWidth - 1) / tileWidth
+        let parallel = width * height >= 1_000_000
+        var horizontal = [UInt8](repeating: 0, count: width * height * 3)
+        horizontal.withUnsafeMutableBufferPointer { rgb in
+            averages.withUnsafeBufferPointer { average in
+                let rgbaAddress = Int(bitPattern: rgba.baseAddress!)
+                let rgbAddress = Int(bitPattern: rgb.baseAddress!)
+                let averageAddress = Int(bitPattern: average.baseAddress!)
+                let rowPass: @Sendable (Int) -> Void = { y in
+                    let source = UnsafePointer<UInt8>(bitPattern: rgbaAddress)! + y * width * 4
+                    let row = UnsafeMutablePointer<UInt8>(bitPattern: rgbAddress)! + y * width * 3
+                    let average = UnsafePointer<UInt8>(bitPattern: averageAddress)!
+                    var red = 0
+                    var green = 0
+                    var blue = 0
+                    for offset in -radius...radius {
+                        let i = min(max(offset, 0), width - 1) * 4
+                        red += Int(source[i])
+                        green += Int(source[i + 1])
+                        blue += Int(source[i + 2])
                     }
-                    let columnPass: @Sendable (Int) -> Void = { (x: Int) in
-                        let h = UnsafePointer<UInt8>(bitPattern: hBits)!, o = UnsafeMutablePointer<UInt8>(bitPattern: oBits)!
-                        let column = x * 4
-                        var c0 = 0, c1 = 0, c2 = 0, c3 = 0
+                    for x in 0..<width {
+                        let i = x * 3
+                        row[i] = average[red]
+                        row[i + 1] = average[green]
+                        row[i + 2] = average[blue]
+                        let drop = max(0, x - radius) * 4
+                        let add = min(width - 1, x + radius + 1) * 4
+                        red += Int(source[add]) - Int(source[drop])
+                        green += Int(source[add + 1]) - Int(source[drop + 1])
+                        blue += Int(source[add + 2]) - Int(source[drop + 2])
+                    }
+                }
+                let tilePass: @Sendable (Int) -> Void = { tile in
+                    let pixels = UnsafeMutablePointer<UInt8>(bitPattern: rgbaAddress)!
+                    let rows = UnsafePointer<UInt8>(bitPattern: rgbAddress)!
+                    let average = UnsafePointer<UInt8>(bitPattern: averageAddress)!
+                    let x = tile * tileWidth
+                    let channels = min(tileWidth, width - x) * 3
+                    var sums = [Int](repeating: 0, count: channels)
+                    sums.withUnsafeMutableBufferPointer { buffer in
+                        let sums = buffer.baseAddress!
                         for offset in -radius...radius {
-                            let p = min(max(offset, 0), height - 1) * width * 4 + column
-                            c0 += Int(h[p]); c1 += Int(h[p + 1]); c2 += Int(h[p + 2]); c3 += Int(h[p + 3])
+                            let row = rows + (min(max(offset, 0), height - 1) * width + x) * 3
+                            for c in 0..<channels { sums[c] += Int(row[c]) }
                         }
                         for y in 0..<height {
-                            let p = y * width * 4 + column
-                            o[p] = UInt8(c0 / window); o[p + 1] = UInt8(c1 / window)
-                            o[p + 2] = UInt8(c2 / window); o[p + 3] = UInt8(c3 / window)
-                            let r = min(max(y - radius, 0), height - 1) * width * 4 + column
-                            let a = min(max(y + radius + 1, 0), height - 1) * width * 4 + column
-                            c0 += Int(h[a]) - Int(h[r]); c1 += Int(h[a + 1]) - Int(h[r + 1])
-                            c2 += Int(h[a + 2]) - Int(h[r + 2]); c3 += Int(h[a + 3]) - Int(h[r + 3])
+                            let drop = rows + (max(0, y - radius) * width + x) * 3
+                            let add = rows + (min(height - 1, y + radius + 1) * width + x) * 3
+                            let row = pixels + (y * width + x) * 4
+                            for pixel in 0..<(channels / 3) {
+                                let alpha = Int(row[pixel * 4 + 3])
+                                for channel in 0..<3 {
+                                    let c = pixel * 3 + channel
+                                    let i = pixel * 4 + channel
+                                    let original = Double(row[i])
+                                    let smooth = Double(average[sums[c]])
+                                    let sharpened = Int((original + amount * (original - smooth)).rounded())
+                                    row[i] = UInt8(min(max(sharpened, 0), alpha))
+                                    sums[c] += Int(add[c]) - Int(drop[c])
+                                }
+                            }
                         }
                     }
-                    if width * height >= 1_000_000 {
-                        DispatchQueue.concurrentPerform(iterations: height, execute: rowPass)
-                        DispatchQueue.concurrentPerform(iterations: width, execute: columnPass)
-                    } else {
-                        for y in 0..<height { rowPass(y) }
-                        for x in 0..<width { columnPass(x) }
-                    }
+                }
+                if parallel {
+                    DispatchQueue.concurrentPerform(iterations: height, execute: rowPass)
+                    DispatchQueue.concurrentPerform(iterations: tiles, execute: tilePass)
+                } else {
+                    for y in 0..<height { rowPass(y) }
+                    for tile in 0..<tiles { tilePass(tile) }
                 }
             }
         }
-        return output
     }
 #endif
 

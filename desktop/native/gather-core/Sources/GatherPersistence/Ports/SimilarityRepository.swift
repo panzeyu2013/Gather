@@ -3,7 +3,7 @@
 import Foundation
 
 public protocol SimilarityRepository {
-    func getLatest(sessionId: String) throws -> SimilarityResultRow?
+    func getLatest(sessionId: String, matchingCatalog: Bool) throws -> SimilarityResultRow?
     func getByThreshold(sessionId: String, threshold: Int) throws -> SimilarityResultRow?
     func replace(
         sessionId: String,
@@ -28,6 +28,12 @@ public protocol SimilarityRepository {
     func groupMemberCounts(sessionId: String, resultId: Int64) throws -> [Int: Int]
     /// 成员全部归档的组数（摘要 totalGroups 用它从 stats 快照里扣掉）。
     func countFullyArchivedGroups(sessionId: String, resultId: Int64) throws -> Int
+}
+
+public extension SimilarityRepository {
+    func getLatest(sessionId: String) throws -> SimilarityResultRow? {
+        try getLatest(sessionId: sessionId, matchingCatalog: false)
+    }
 }
 
 public protocol SimilarityClusterStateRepository {

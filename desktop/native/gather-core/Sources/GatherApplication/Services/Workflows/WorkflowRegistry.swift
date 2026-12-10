@@ -233,15 +233,24 @@ public enum WorkflowRegistry {
             // 剩余待回填 checksum 时入队 checksum.backfill。
             (.metadataScan, { [indexerService, metadataService, photoRepo, assetRepo, jobService] job, context in
                 let scope = try MetadataScanScope(checkpoint: job.checkpoint)
-                let result = try await indexerService.scanSession(
+                let (result, metadataPaths) = try await indexerService.scanSession(
                     sessionId: job.scopeId,
                     scope: scope,
                     context: context
                 )
                 try context.throwIfCancelled()
-                let photoIds = try photoRepo.getBySessionProjection(sessionId: job.scopeId)
-                    .filter { $0.status != "missing" }
-                    .map(\.id)
+                let photoIds: [String]
+                if metadataPaths?.isEmpty == true {
+                    photoIds = []
+                } else {
+                    photoIds = try photoRepo.getBySessionProjection(sessionId: job.scopeId).compactMap { photo in
+                        guard photo.status != "missing" else { return nil }
+                        if let metadataPaths, !metadataPaths.contains(ScanPath.canonical(photo.filepath)) {
+                            return nil
+                        }
+                        return photo.id
+                    }
+                }
                 context.updateProgress(JobProgressUpdate(
                     current: 0, total: photoIds.count, phase: "index.metadata-read"
                 ))

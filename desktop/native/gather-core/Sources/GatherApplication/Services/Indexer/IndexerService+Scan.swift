@@ -26,14 +26,16 @@ extension IndexerService {
     ) async throws -> IndexScanResult {
         try await scanSession(
             sessionId: sessionId, scope: requestedPaths.map(MetadataScanScope.paths) ?? .directory,
-            context: context)
+            context: context).result
     }
 
+    /// Returns canonical paths for a complete explicit scan so the workflow can
+    /// refresh just those photos. A nil set retains the session-wide refresh.
     func scanSession(
         sessionId: String,
         scope: MetadataScanScope,
         context: JobRunContext?
-    ) async throws -> IndexScanResult {
+    ) async throws -> (result: IndexScanResult, metadataPaths: Set<String>?) {
         let session = try self.sessionRepo.get(id: sessionId)
         guard let session else { throw IndexerServiceError.sessionNotFound }
         var existing = try self.photoRepo.getBySessionProjection(sessionId: sessionId)
@@ -369,6 +371,7 @@ extension IndexerService {
             // 本次扫描真正覆盖到的路径（显式集合展开后的并集）：末段用它决定
             // 哪些存量照片需要参与 missing 对账。
             var requestedCoverage = Set<String>()
+            var readAllRequestedDirectories = true
             if let requestedPaths {
                 // 显式集合作用域：扫描集合 == 调用方给定的路径集合，不因集合里
                 // 出现目录而扩张到 source_path 全树。目录条目仅在自身范围内递归
@@ -413,6 +416,7 @@ extension IndexerService {
                     if excludedRoots.contains(where: { ScanPath.isWithin(candidate: filepath, root: $0) }) { continue }
                     if ScanPath.isDirectory(filepath) {
                         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: filepath) else {
+                            readAllRequestedDirectories = false
                             continue
                         }
                         for name in entries.sorted() {
@@ -543,7 +547,7 @@ extension IndexerService {
             // Wave5（F4）：不支持格式汇总（日志可见；DTO 扩展留给后续任务）。
             unsupportedTally.logSummary("metadata.scan")
             context?.updateProgress(JobProgressUpdate(current: discovered, total: discovered, phase: "index.done"))
-            return IndexScanResult(
+            let result = IndexScanResult(
                 sessionId: sessionId,
                 discovered: discovered,
                 added: added,
@@ -551,6 +555,13 @@ extension IndexerService {
                 missing: missing.count,
                 failed: failed
             )
+            // Keep an explicit empty selection empty. An incomplete scan or
+            // truncated workspace retains the existing session-wide refresh.
+            if case .paths(let paths) = scope,
+               paths.isEmpty || (session.truncatedImport == 0 && readAllRequestedDirectories && failed.isEmpty) {
+                return (result, requestedCoverage)
+            }
+            return (result, nil)
         } catch {
             // 取消/失败路径同样推进已提交批次的 index_seq（独立事务，
             // best-effort 不掩盖原错误）：已导入照片对已完成分析可见。

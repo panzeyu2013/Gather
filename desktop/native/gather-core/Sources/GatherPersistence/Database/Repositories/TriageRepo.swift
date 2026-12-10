@@ -7,13 +7,6 @@ import Foundation
 import GatherProtocol
 
 public final class TriageRepo: TriageRepository {
-    private static let precomputedMarker = "%\"precomputed\":true%"
-    private static let currentSimilarity = """
-        CASE WHEN json_valid(stats_json) THEN
-            COALESCE(json_extract(stats_json, '$.indexSeq') =
-                (SELECT s.index_seq FROM sessions s WHERE s.id = ?1), 1)
-        ELSE 0 END
-        """
     private static let chunkSize = 800
 
     private let connection: DBConnection
@@ -664,11 +657,11 @@ public final class TriageRepo: TriageRepository {
 
         // similarity：最新非预计算结果
         let latest = try connection.prepare("""
-            SELECT id FROM similarity_results
-            WHERE session_id = ?1 AND stats_json NOT LIKE ?2
-              AND \(Self.currentSimilarity)
-            ORDER BY id DESC LIMIT 1
-            """).get([.text(sessionId), .text(Self.precomputedMarker)])
+            SELECT sr.id FROM similarity_results sr
+            WHERE sr.session_id = ? AND \(SimilarityResultRepo.primaryResult)
+              AND \(SimilarityResultRepo.readableCatalog)
+            ORDER BY sr.id DESC LIMIT 1
+            """).get([.text(sessionId)])
         if let latest, let resultId = latest[0].intValue {
             let rows = try connection.prepare("""
                 SELECT group_index, photo_id FROM similarity_result_members
@@ -784,10 +777,10 @@ public final class TriageRepo: TriageRepository {
 
     private func latestSimilarityId(sessionId: String) throws -> Int64 {
         let row = try connection.prepare("""
-            SELECT COALESCE(MAX(id), 0) FROM similarity_results
-            WHERE session_id = ?1 AND stats_json NOT LIKE ?2
-              AND \(Self.currentSimilarity)
-            """).get([.text(sessionId), .text(Self.precomputedMarker)])
+            SELECT COALESCE(MAX(sr.id), 0) FROM similarity_results sr
+            WHERE sr.session_id = ? AND \(SimilarityResultRepo.primaryResult)
+              AND \(SimilarityResultRepo.readableCatalog)
+            """).get([.text(sessionId)])
         return row?[0].intValue ?? 0
     }
 

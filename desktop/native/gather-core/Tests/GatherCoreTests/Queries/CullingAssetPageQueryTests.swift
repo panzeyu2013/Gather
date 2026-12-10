@@ -193,6 +193,39 @@ struct CullingAssetPageQueryBoundaryTests {
         #expect(try query.countSimilarity(sessionId: "s", similarity: .latest) == 2)
     }
 
+    @Test("挑片组分页和计数拒绝陈旧结果，历史结果仍可查阅")
+    func similarityScopesReadOnlyCompatibleCatalogRevisions() throws {
+        let db = try makeQueryTestDB()
+        try queryInsertSession(db, id: "s")
+        for id in ["a", "b", "c"] {
+            try queryInsertPhoto(db, id: id, sessionId: "s", filepath: "/s/\(id).jpg")
+        }
+        _ = try queryInsertSimilarityResult(db, sessionId: "s", members: [
+            (photoId: "a", groupIndex: 0), (photoId: "b", groupIndex: 0),
+        ])
+        let current = try queryInsertSimilarityResult(db, sessionId: "s", members: [
+            (photoId: "b", groupIndex: 0), (photoId: "c", groupIndex: 0),
+        ], statsJSON: #"{"totalGroups":1,"indexSeq":0}"#)
+        _ = try queryInsertSimilarityResult(db, sessionId: "s", members: [
+            (photoId: "a", groupIndex: 0), (photoId: "c", groupIndex: 0),
+        ], statsJSON: #"{"totalGroups":1,"indexSeq":0,"precomputed":true}"#)
+        let query = CullingAssetPageQuery(connection: db)
+        let scope = CullingSimilarityScope.group(resultId: current, groupIndex: 0)
+        func photoIds(_ scope: CullingSimilarityScope) throws -> [String] {
+            try query.similarity(sessionId: "s", similarity: scope, afterRowId: nil, limit: 10)
+                .rows.map(\.id)
+        }
+
+        #expect(try photoIds(.latest) == ["b", "c"])
+        #expect(try photoIds(scope) == ["b", "c"])
+        try db.exec("UPDATE sessions SET index_seq = index_seq + 1 WHERE id = 's'")
+        #expect(try photoIds(scope).isEmpty)
+        #expect(try query.countSimilarity(sessionId: "s", similarity: scope) == 0)
+        #expect(try photoIds(.latest) == ["a", "b"])
+        #expect(try query.countSimilarity(sessionId: "s", similarity: .latest) == 2)
+        #expect(try SimilarityResultRepo(connection: db).getLatest(sessionId: "s")?.id == current)
+    }
+
     @Test("资产行装配跨 800 参数分块边界：801 个资产一次取回")
     func assetMaterializationChunkBoundary() throws {
         let db = try makeQueryTestDB()

@@ -32,9 +32,15 @@ public struct SimilarityGroupMember: Equatable, Sendable {
 }
 
 public final class SimilarityResultRepo {
-    /// TS 常量 PRECOMPUTED_TIER_MARKER：预计算阈值行在 stats_json 中带
-    /// `"precomputed":true`，getLatest 据此排除。
-    private static let precomputedTierMarker = "\"precomputed\":true"
+    // Shared by the latest-result lookup and group membership queries. Old
+    // snapshots without a revision remain visible until they are reanalyzed.
+    static let primaryResult = #"sr.stats_json NOT LIKE '%"precomputed":true%'"#
+    static let readableCatalog = """
+        CASE WHEN json_valid(sr.stats_json) THEN
+            COALESCE(json_extract(sr.stats_json, '$.indexSeq') =
+                (SELECT s.index_seq FROM sessions s WHERE s.id = sr.session_id), 1)
+        ELSE 0 END
+        """
 
     private static let photoGroupMapCacheMax = 32
     /// 成员投影缓存（TS: photoGroupMapCache），键为 "sessionId:resultId"。
@@ -51,12 +57,17 @@ public final class SimilarityResultRepo {
     }
 
     public func getLatest(sessionId: String) throws -> SimilarityResultRow? {
-        // similarity_results：7 列（TableColumns.similarityResults，列序 = SimilarityResultRow 0-6）
-        guard let row = try connection.prepare(
-            "SELECT \(TableColumns.sql(TableColumns.similarityResults)) FROM similarity_results WHERE session_id = ? AND stats_json NOT LIKE ? ORDER BY id DESC LIMIT 1"
-        ).get([.text(sessionId), .text("%\(Self.precomputedTierMarker)%")]) else {
-            return nil
-        }
+        try getLatest(sessionId: sessionId, matchingCatalog: false)
+    }
+
+    public func getLatest(sessionId: String, matchingCatalog: Bool) throws -> SimilarityResultRow? {
+        let catalogFilter = matchingCatalog ? "AND \(Self.readableCatalog)" : ""
+        guard let row = try connection.prepare("""
+            SELECT \(TableColumns.sql(TableColumns.similarityResults))
+            FROM similarity_results sr
+            WHERE sr.session_id = ? AND \(Self.primaryResult) \(catalogFilter)
+            ORDER BY sr.id DESC LIMIT 1
+            """).get([.text(sessionId)]) else { return nil }
         return try SimilarityResultRow(row: row)
     }
 

@@ -31,7 +31,7 @@ extension CullingDecisionService {
     }
     /// TS: getGroups —— 相似度分组（决策计数 + 成员轻投影）。
     public func getGroups(sessionId: String) throws -> [CullingGroup] {
-        guard let resultRow = try similarityResultRepo.getLatest(sessionId: sessionId) else {
+        guard let resultRow = try similarityResultRepo.getLatest(sessionId: sessionId, matchingCatalog: true) else {
             return []
         }
         // 轻投影：只取 id/filepath/filename，重 JSON 列跳过；归档变体不参与组结构。

@@ -30,10 +30,7 @@ private struct PhotoFileOpsAPIFixture {
 
     init() throws {
         let db = try makeTestDB()
-        let sessionRepo = SessionRepo(connection: db)
         let photoRepo = PhotoRepo(connection: db)
-        let faceRepo = FaceRepo(connection: db)
-        let personRepo = PersonRepo(connection: db)
         let settingsService = SettingsService(repo: SettingsRepo(connection: db))
         let jobService = JobService(repo: AnalysisJobRepo(connection: db))
         self.db = db
@@ -41,12 +38,6 @@ private struct PhotoFileOpsAPIFixture {
         self.api = LivePhotoAPI(
             photoRepo: photoRepo,
             assetRepo: AssetRepo(connection: db),
-            faceKwService: FaceKwService(
-                photoRepo: photoRepo,
-                sessionRepo: sessionRepo,
-                faceRepo: faceRepo,
-                personRepo: personRepo,
-                connection: db),
             filterEngine: FilterEngine(connection: db),
             imagePreloadService: ImagePreloadService(),
             settingsService: settingsService,

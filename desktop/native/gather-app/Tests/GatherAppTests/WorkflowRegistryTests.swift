@@ -32,7 +32,7 @@ private struct WorkflowFixture {
     let jobService: JobService
     let registeredTypes: [AnalysisJobType]
 
-    init() throws {
+    init(truncatedImport: Bool) throws {
         let root = testTempRoot()
             .appendingPathComponent("gather-executor-registry-\(UUID().uuidString)", isDirectory: true)
         let exportRoot = root.appendingPathComponent("export", isDirectory: true)
@@ -44,7 +44,7 @@ private struct WorkflowFixture {
         let assetRepo = AssetRepo(connection: db)
         let faceRepo = FaceRepo(connection: db)
         let personRepo = PersonRepo(connection: db)
-        let session = try sessionRepo.create(name: "B8.3a", source: "test")
+        let session = try sessionRepo.create(name: "B8.3a", source: "test", truncatedImport: truncatedImport)
         // 唯一实例：ExportService 持有 runId/cancelledRuns 账本，OutputService 必须共用它。
         let exportService = ExportService(
             photoRepo: photoRepo, sessionRepo: sessionRepo, connection: db)
@@ -116,9 +116,10 @@ private struct WorkflowFixture {
 }
 
 private func withRegistryFixture(
+    truncatedImport: Bool = false,
     _ body: (WorkflowFixture) async throws -> Void
 ) async throws {
-    let fixture = try WorkflowFixture()
+    let fixture = try WorkflowFixture(truncatedImport: truncatedImport)
     do {
         try await body(fixture)
         await fixture.jobService.stop()
@@ -265,6 +266,41 @@ struct WorkflowRegistryTests {
             #expect(terminal?.errorCode == "EXPORT_ALL_FAILED")
             #expect(terminal?.checkpoint["exported"]?.numberValue == 0)
             #expect((terminal?.checkpoint["failed"]?.numberValue ?? 0) >= 1)
+        }
+    }
+
+    @Test("metadata.scan：目录范围只刷新覆盖照片，截断库仍刷新全部", arguments: [false, true])
+    func metadataRefreshRespectsRequestedDirectory(truncatedImport: Bool) async throws {
+        try await withRegistryFixture(truncatedImport: truncatedImport) { fixture in
+            try seedMissingSourcePhoto(fixture, photoId: "outside")
+            let directory = fixture.root.appendingPathComponent("selection", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let input = directory.appendingPathComponent("pixel.png")
+            let png = try #require(Data(base64Encoded:
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="))
+            try png.write(to: input)
+            let job = try fixture.jobService.create(.metadataScan(
+                sessionId: fixture.sessionId, scope: .paths([directory.path])))
+            let terminal = try await waitForTerminal(fixture.jobService, jobId: job.id)
+
+            #expect(terminal?.status == .succeeded)
+            #expect(terminal?.progressTotal == (truncatedImport ? 2 : 1))
+            let photos = try PhotoRepo(connection: fixture.db).getBySessionProjection(sessionId: fixture.sessionId)
+            #expect(photos.contains { ScanPath.canonical($0.filepath) == ScanPath.canonical(input.path) })
+            #expect(photos.first { $0.id == "outside" }?.status != "missing")
+        }
+    }
+
+    @Test("metadata.scan：显式空集合刷新零张照片")
+    func emptyPathSelectionDoesNotRefreshSession() async throws {
+        try await withRegistryFixture(truncatedImport: true) { fixture in
+            try seedMissingSourcePhoto(fixture, photoId: "outside")
+            let job = try fixture.jobService.create(.metadataScan(
+                sessionId: fixture.sessionId, scope: .paths([])))
+            let terminal = try await waitForTerminal(fixture.jobService, jobId: job.id)
+
+            #expect(terminal?.status == .succeeded)
+            #expect(terminal?.progressTotal == 0)
         }
     }
 

@@ -709,7 +709,15 @@ extension CullingDecisionService {
         keepPhotoIds: [String]
     ) throws -> [CullingUpdateResult] {
         guard keepPhotoIds.count <= Self.batchMax else { throw CullingServiceError.tooManyKeepPhotoIds }
-        guard let resultRow = try similarityResultRepo.getLatest(sessionId: sessionId) else {
+        return try transactions.transaction {
+            try applySimilarityGroupDecision(sessionId: sessionId, groupId: groupId, keepPhotoIds: keepPhotoIds)
+        }
+    }
+
+    private func applySimilarityGroupDecision(
+        sessionId: String, groupId: String, keepPhotoIds: [String]
+    ) throws -> [CullingUpdateResult] {
+        guard let resultRow = try similarityResultRepo.getLatest(sessionId: sessionId, matchingCatalog: true) else {
             throw CullingServiceError.noSimilarity
         }
         // TS: `[...membership.entries()].filter(...)` —— Map 插入序即成员表行序；

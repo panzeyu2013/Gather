@@ -463,23 +463,25 @@ public final class CullingAssetPageQuery {
                 sql: """
                 EXISTS (
                   SELECT 1 FROM similarity_result_members srm
-                  WHERE srm.result_id = ? AND srm.group_index = ? AND srm.session_id = ?
-                    AND srm.photo_id = p.id
+                  WHERE srm.result_id = (
+                      SELECT sr.id FROM similarity_results sr
+                      WHERE sr.id = ? AND \(SimilarityResultRepo.readableCatalog)
+                    )
+                    AND srm.group_index = ? AND srm.session_id = ? AND srm.photo_id = p.id
                 )
                 """,
                 params: [.int(resultId), .int(groupIndex), .text(sessionId)]
             )
         case .latest:
-            // 预计算阈值层共享同一张表：裸 MAX(id) 会选中最新层而非 getLatest 解析到的
-            // 分析/重聚类行，故 JS 侧相似度映射与 SQL 谓词必须一致。
             return (
                 sql: """
                 EXISTS (
                   SELECT 1 FROM similarity_result_members srm
                   WHERE srm.session_id = ? AND srm.photo_id = p.id
                     AND srm.result_id = (
-                      SELECT MAX(id) FROM similarity_results
-                      WHERE session_id = ? AND stats_json NOT LIKE '%"precomputed":true%'
+                      SELECT MAX(sr.id) FROM similarity_results sr
+                      WHERE sr.session_id = ? AND \(SimilarityResultRepo.primaryResult)
+                        AND \(SimilarityResultRepo.readableCatalog)
                     )
                 )
                 """,

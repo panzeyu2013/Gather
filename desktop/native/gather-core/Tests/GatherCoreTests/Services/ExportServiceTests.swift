@@ -493,6 +493,50 @@ struct ExportServiceTests {
         #expect(try Data(contentsOf: output).count > 0)
     }
 
+    @Test func tiffTranscodePreservesSourceAlpha() throws {
+        let db = try makeExportDatabase()
+        let root = testTempRoot().appendingPathComponent("gather-export-alpha-" + UUID().uuidString)
+        let source = root.appendingPathComponent("in")
+        let destination = root.appendingPathComponent("out")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = source.appendingPathComponent("transparency.png")
+        let width = 4
+        let alphas: [UInt8] = [0, 64, 128, 255]
+        let context = try #require(CGContext(
+            data: nil, width: width, height: 1, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ))
+        let pixels = try #require(context.data).assumingMemoryBound(to: UInt8.self)
+        for (index, alpha) in alphas.enumerated() {
+            pixels[index * 4] = alpha
+            pixels[index * 4 + 3] = alpha
+        }
+        let image = try #require(context.makeImage())
+        let png = try #require(CGImageDestinationCreateWithURL(input as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(png, image, nil)
+        try #require(CGImageDestinationFinalize(png))
+
+        let session = try SessionRepo(connection: db).create(
+            name: "Alpha", source: "local", sourcePath: source.path)
+        try seedExportPhoto(db, sessionId: session.id, photoId: "p1", filepath: input.path)
+        let service = ExportService(
+            photoRepo: PhotoRepo(connection: db), sessionRepo: SessionRepo(connection: db), connection: db)
+        let result = try service.execute(
+            sessionId: session.id,
+            options: ExportOptions(scope: .session, format: .tiff, naming: ExportNaming(pattern: "{original}"),
+                                   includeXmp: false, destination: destination.path))
+        try #require(result.exported == 1)
+        let output = destination.appendingPathComponent("transparency.tiff")
+        let tiff = try #require(CGImageSourceCreateWithURL(output as CFURL, nil))
+        let exported = try #require(CGImageSourceCreateImageAtIndex(tiff, 0, nil))
+        context.clear(CGRect(x: 0, y: 0, width: width, height: 1))
+        context.draw(exported, in: CGRect(x: 0, y: 0, width: width, height: 1))
+        let outputPixels = try #require(context.data).assumingMemoryBound(to: UInt8.self)
+        #expect((0..<width).map { outputPixels[$0 * 4 + 3] } == alphas)
+    }
+
     @Test func convertPreservesExifAndIPTC() throws {
         let db = try makeExportDatabase()
         let source = testTempRoot()
@@ -731,6 +775,45 @@ struct ExportServiceTests {
             sharpOutside.r + sharpOutside.g + sharpOutside.b
                 < plainOutside.r + plainOutside.g + plainOutside.b - 30,
             "输出锐化应压暗边缘外侧像素：plain=\(plainOutside) sharp=\(sharpOutside)")
+    }
+
+    @Test func sharpeningTilesAgreeWithScalarReference() {
+        let width = 65
+        let height = 5
+        let radius = 2
+        let amount = 1.5
+        let input = (0..<(width * height)).flatMap { i -> [UInt8] in
+            let alpha = i % 256
+            return [UInt8(min(alpha, (i * 7) % 256)), UInt8(min(alpha, (i * 19) % 256)),
+                    UInt8(min(alpha, (i * 3) % 256)), UInt8(alpha)]
+        }
+        var expected = input
+        for y in 0..<height {
+            for x in 0..<width {
+                for c in 0..<3 {
+                    var sum = 0
+                    for dy in -radius...radius {
+                        let row = min(max(y + dy, 0), height - 1)
+                        var horizontal = 0
+                        for dx in -radius...radius {
+                            let col = min(max(x + dx, 0), width - 1)
+                            horizontal += Int(input[(row * width + col) * 4 + c])
+                        }
+                        sum += horizontal / (2 * radius + 1)
+                    }
+                    let i = (y * width + x) * 4
+                    let value = Double(input[i + c])
+                    let blurred = Double(sum / (2 * radius + 1))
+                    let sharpened = Int((value + amount * (value - blurred)).rounded())
+                    expected[i + c] = UInt8(min(max(sharpened, 0), Int(input[i + 3])))
+                }
+            }
+        }
+        var tiled = input
+        tiled.withUnsafeMutableBufferPointer {
+            ExportService.sharpenRGBA($0, width: width, height: height, radius: radius, amount: amount)
+        }
+        #expect(tiled == expected)
     }
 
     /// 大图（≥1M 像素）走并行模糊分支：行为与小图一致——尺寸不变、边缘外侧被压暗。

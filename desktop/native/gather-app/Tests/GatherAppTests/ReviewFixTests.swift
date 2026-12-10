@@ -24,6 +24,23 @@ private final class ReviewFixFlag: @unchecked Sendable {
     func set() { lock.withLock { value = true } }
 }
 
+/// Holds one worker even after cancellation, like a synchronous ImageIO decode.
+private actor PausedThumbnailDecode {
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { waiter = $0 }
+    }
+
+    func release() {
+        released = true
+        waiter?.resume()
+        waiter = nil
+    }
+}
+
 @MainActor
 @Suite("review fixes")
 struct ReviewFixTests {
@@ -1072,6 +1089,58 @@ struct ReviewFixTests {
         #expect(acquired == false, "被取消的等待者必须返回 false（否则 inFlight 永不清理）")
         await gate.release()
     }
+    @Test("取消一个缩略图订阅无需等待共享解码结束")
+    func cancellingOneSubscriberKeepsSharedDecode() async throws {
+        let gate = PhotoDecodeGate(limit: 1)
+        let decode = PausedThumbnailDecode()
+        defer { Task { await decode.release() } }
+        let first = try await gate.subscribe(for: "shared") {
+            Task { await decode.wait(); return Data([1]) }
+        }
+        let second = try await gate.subscribe(for: "shared") {
+            Task { Data([2]) }
+        }
+        #expect(first.box === second.box)
+        let done = ReviewFixFlag()
+        let cancelledSubscriber = Task {
+            defer { done.set() }
+            return try await first.box.value(for: first.subscriber)
+        }
+        cancelledSubscriber.cancel()
+        #expect(await waitUntilAsync(timeout: 0.5) { done.isSet })
+        #expect(!first.box.task.isCancelled)
+        await decode.release()
+        await #expect(throws: CancellationError.self) { try await cancelledSubscriber.value }
+        #expect(try await second.box.value(for: second.subscriber) == Data([1]))
+    }
+
+    @Test("最后一个订阅取消后，同键请求可使用新解码")
+    func abandonedDecodeDoesNotBlockReplacement() async throws {
+        let gate = PhotoDecodeGate(limit: 1)
+        let decode = PausedThumbnailDecode()
+        defer { Task { await decode.release() } }
+        let old = try await gate.subscribe(for: "shared") {
+            Task { await decode.wait(); return Data([1]) }
+        }
+        let done = ReviewFixFlag()
+        let cancelledSubscriber = Task {
+            defer { done.set() }
+            return try await old.box.value(for: old.subscriber)
+        }
+        cancelledSubscriber.cancel()
+        let finished = await waitUntilAsync(timeout: 0.5) { done.isSet }
+        #expect(finished)
+        #expect(old.box.task.isCancelled)
+
+        let replacement = try await gate.subscribe(for: "shared") {
+            Task { Data([2]) }
+        }
+        #expect(old.box !== replacement.box)
+        await decode.release()
+        await #expect(throws: CancellationError.self) { try await cancelledSubscriber.value }
+        #expect(try await replacement.box.value(for: replacement.subscriber) == Data([2]))
+    }
+
 }
 
 @Suite("交付 job 身份")

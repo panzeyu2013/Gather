@@ -127,7 +127,7 @@ extension CullingDecisionService {
     /// TS: getSessionLookup —— 最新相似度结果行 + 由其派生的版本键控查询。
     /// 结果 id 即版本：替换即原子重建条目，一个结果的缓存行绝不与另一结果混杂。
     func getSessionLookup(sessionId: String) throws -> SessionLookupEntry {
-        let resultRow = try similarityResultRepo.getLatest(sessionId: sessionId)
+        let resultRow = try similarityResultRepo.getLatest(sessionId: sessionId, matchingCatalog: true)
         let now = Date()
         if let cached = sessionLookupCache[sessionId],
            cached.resultRow?.id == resultRow?.id, cached.expiresAt > now {

@@ -471,26 +471,71 @@ public struct FaceCropThumbnailView: View {
 /// 旧实现用 `DispatchSemaphore(4)` 在 `Task.detached` 里**阻塞**协作线程池，
 /// 且取消只丢弃结果——快速滚动时最多 200 个任务排队占线程，屏上内容被排在
 /// 陈旧请求之后。actor 版：排队不占线程、取名额前检查取消、同键在飞去重。
-/// 在飞去重的任务盒子（引用语义：用于「只清理自己登记的那一份」的 identity 校验）。
+/// The lock protects reservations, suspended continuations, and the terminal result.
 final class PhotoDecodeTaskBox: @unchecked Sendable {
+    private struct State {
+        var subscribers = Set<UUID>()
+        var waiters: [UUID: CheckedContinuation<Data, Error>] = [:]
+        var result: Result<Data, Error>?
+        var abandoned = false
+    }
+
     let task: Task<Data, Error>
-    /// 等待者计数（A-2 残余，第二轮验证）：归零即取消在飞解码——否则滚走/切图后
-    /// 已没人要的结果仍会占着闸门名额跑完（RAW 100-800ms）。
     private let lock = NSLock()
-    private var waiters = 0
+    private var state = State()
 
     init(_ task: Task<Data, Error>) { self.task = task }
 
-    func addWaiter() {
-        lock.lock(); waiters += 1; lock.unlock()
+    func reserve() -> UUID? {
+        lock.withLock {
+            guard !state.abandoned, !task.isCancelled else { return nil }
+            let id = UUID()
+            state.subscribers.insert(id)
+            return id
+        }
     }
 
-    func removeWaiter() {
-        lock.lock()
-        waiters -= 1
-        let noWaitersLeft = waiters <= 0
-        lock.unlock()
-        if noWaitersLeft { task.cancel() }
+    func value(for subscriber: UUID) async throws -> Data {
+        defer { withdraw(subscriber) }
+        let bytes = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Data, Error>) in
+                let immediate = lock.withLock { () -> Result<Data, Error>? in
+                    guard !Task.isCancelled, state.subscribers.contains(subscriber) else {
+                        return .failure(CancellationError())
+                    }
+                    if let result = state.result { return result }
+                    state.waiters[subscriber] = waiter
+                    return nil
+                }
+                if let immediate { waiter.resume(with: immediate) }
+            }
+        } onCancel: {
+            withdraw(subscriber)
+        }
+        try Task.checkCancellation()
+        return bytes
+    }
+
+    private func withdraw(_ subscriber: UUID) {
+        let (waiter, shouldCancel) = lock.withLock { () -> (CheckedContinuation<Data, Error>?, Bool) in
+            guard state.subscribers.remove(subscriber) != nil else { return (nil, false) }
+            let waiter = state.waiters.removeValue(forKey: subscriber)
+            let abandon = state.subscribers.isEmpty && state.result == nil
+            if abandon { state.abandoned = true }
+            return (waiter, abandon)
+        }
+        waiter?.resume(throwing: CancellationError())
+        if shouldCancel { task.cancel() }
+    }
+
+    func finish(_ result: Result<Data, Error>) {
+        let waiters = lock.withLock {
+            state.result = result
+            let suspended = Array(state.waiters.values)
+            state.waiters.removeAll()
+            return suspended
+        }
+        for waiter in waiters { waiter.resume(with: result) }
     }
 }
 
@@ -512,7 +557,7 @@ public actor PhotoDecodeGate {
     /// 永不清理）。退避把空转的 actor hop 从固定 20ms 降到 2→4→…→20ms。
     func acquire() async -> Bool {
         var backoff = Duration.milliseconds(2)
-        while true {
+        while !Task.isCancelled {
             if running < limit {
                 running += 1
                 return true
@@ -522,28 +567,33 @@ public actor PhotoDecodeGate {
             } catch {
                 return false   // 已取消
             }
-            if Task.isCancelled { return false }
             backoff = backoff < .milliseconds(20) ? backoff * 2 : .milliseconds(20)
         }
+        return false
     }
 
     func release() {
         running = max(0, running - 1)
     }
 
-    /// 单次 actor 事务完成「查已有 / 创建并登记」——两次独立 await（check-then-act）
-    /// 会让同键并发调用各自建一个任务（重复解码），这里合并掉这个窗口。
-    func taskBox(for key: String, make: () -> PhotoDecodeTaskBox) -> PhotoDecodeTaskBox {
-        if let existing = inFlight[key] { return existing }
-        let box = make()
+    /// Reserve before returning from the actor so another subscriber cannot
+    /// cancel the worker between lookup and registration.
+    func subscribe(
+        for key: String, start: @Sendable () -> Task<Data, Error>
+    ) throws -> (box: PhotoDecodeTaskBox, subscriber: UUID) {
+        if let existing = inFlight[key], let subscriber = existing.reserve() {
+            return (existing, subscriber)
+        }
+        let box = PhotoDecodeTaskBox(start())
+        guard let subscriber = box.reserve() else { throw CancellationError() }
         inFlight[key] = box
-        return box
+        Task {
+            box.finish(await box.task.result)
+            if inFlight[key] === box { inFlight[key] = nil }
+        }
+        return (box, subscriber)
     }
 
-    /// 只清理**自己**登记的那一份（避免清掉后来者的在飞任务）。
-    func remove(_ box: PhotoDecodeTaskBox, for key: String) {
-        if inFlight[key] === box { inFlight[key] = nil }
-    }
 }
 
 /// 后台解码（并发上限由 PhotoDecodeGate 管；磁盘缓存见 ThumbnailDiskCache）。
@@ -569,9 +619,8 @@ public enum PhotoThumbnailDecoder {
     public static func decodeAsync(path: String, size: Int, preview: Bool) async throws -> Data {
         try Task.checkCancellation()
         let key = "\(preview ? "preview" : "thumb"):\(path)#\(size)"
-        // 单次 actor 事务：查已有 / 否则创建并登记（关闭 check-then-act 的重复解码窗口）。
-        let box = await PhotoDecodeGate.shared.taskBox(for: key) {
-            PhotoDecodeTaskBox(Task<Data, Error> {
+        let (box, subscriber) = try await PhotoDecodeGate.shared.subscribe(for: key) {
+            Task<Data, Error> {
                 // Capture the source revision once. A file changed during decode
                 // must not receive this result under its new cache key.
                 let entry = ThumbnailDiskCache.entryURL(path: path, size: size, preview: preview)
@@ -579,10 +628,9 @@ public enum PhotoThumbnailDecoder {
                     return cached
                 }
                 try Task.checkCancellation()
+                guard await PhotoDecodeGate.shared.acquire() else { throw CancellationError() }
                 let data: Data
                 do {
-                    guard await PhotoDecodeGate.shared.acquire() else { throw CancellationError() }
-                    defer { Task { await PhotoDecodeGate.shared.release() } }
                     try Task.checkCancellation()
                     data = try await withCheckedThrowingContinuation { continuation in
                         DispatchQueue.global(qos: .userInitiated).async {
@@ -591,36 +639,19 @@ public enum PhotoThumbnailDecoder {
                             })
                         }
                     }
+                } catch {
+                    await PhotoDecodeGate.shared.release()
+                    throw error
                 }
+                await PhotoDecodeGate.shared.release()
+                try Task.checkCancellation()
                 if let entry, entry == ThumbnailDiskCache.entryURL(path: path, size: size, preview: preview) {
                     ThumbnailDiskCache.store(data, at: entry)
                 }
                 return data
-            })
-        }
-        defer { Task { await PhotoDecodeGate.shared.remove(box, for: key) } }
-        box.addWaiter()
-        defer { box.removeWaiter() }
-        return try await Self.awaitShared(box)
-    }
-
-    /// 等待共享解码结果，**等待期间被取消就立刻返回**。
-    ///
-    /// 直接 await box.task.value 时，取消等待者并不会让它提前返回——defer 里的
-    /// removeWaiter 就永远不会执行，在飞任务也就不会被取消。这里用一个可取消的
-    /// 探针任务与共享结果赛跑：取消时探针抛错、函数立刻返回，等待者计数随之归零。
-    private static func awaitShared(_ box: PhotoDecodeTaskBox) async throws -> Data {
-        try await withThrowingTaskGroup(of: Data.self) { group in
-            group.addTask { try await box.task.value }
-            group.addTask {
-                // 取消时 Task.sleep 抛出；正常路径由 group.next() 先拿到结果后 cancelAll。
-                while true { try await Task.sleep(for: .milliseconds(50)) }
-                throw CancellationError()
             }
-            let first = try await group.next()!
-            group.cancelAll()
-            return first
         }
+        return try await box.value(for: subscriber)
     }
 
     /// **区域解码**（异步）：独立闸门（limit 2，不与整图解码互相排队），

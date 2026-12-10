@@ -80,6 +80,28 @@ struct FaceConsolidationTests {
         #expect(try group(identical, separations: [.init(members: [0, 1], peers: [2, 3])]) == [[0, 1], [2, 3]])
     }
 
+    @Test("Batched screens keep custom embedding dimensions and weak assignments separate")
+    func screensGrowingGroupsAcrossBatches() throws {
+        let dimension = 96
+        let axes = (0..<dimension).map { axis in
+            (0..<dimension).map { Float($0 == axis ? 1 : 0) }
+        }
+        let other = axes[0] + [0]
+        for mixedDimensions in [false, true] {
+            var entries = axes.enumerated().map { entry($0.offset, $0.element) }
+            if mixedDimensions {
+                entries += [entry(dimension, other), entry(dimension + 1, other)]
+            }
+            let coreStart = entries.count
+            entries += axes.enumerated().map { entry(coreStart + $0.offset, $0.element) }
+            let weakStart = entries.count
+            entries += axes.enumerated().map { entry(weakStart + $0.offset, $0.element, quality: 0.2) }
+            var expected = axes.indices.map { [$0, coreStart + $0, weakStart + $0] }
+            if mixedDimensions { expected.append([dimension, dimension + 1]) }
+            #expect(try group(entries) == expected)
+        }
+    }
+
     @Test("Shared photos, contradictions and weak evidence do not join core groups")
     func keepsConflictingGroupsSeparate() throws {
         let vectors = splitIdentityVectors()

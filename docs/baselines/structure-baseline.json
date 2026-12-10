@@ -126,18 +126,18 @@
       },
       "packages": {
         "desktop/native/gather-core": {
-          "sources_loc": 106732,
-          "tests_loc": 65005,
+          "sources_loc": 106805,
+          "tests_loc": 65187,
           "sources_files": 439,
           "tests_files": 212,
-          "tests_to_sources_ratio": 0.609
+          "tests_to_sources_ratio": 0.6103
         },
         "desktop/native/gather-app": {
-          "sources_loc": 75467,
-          "tests_loc": 37134,
+          "sources_loc": 75465,
+          "tests_loc": 37246,
           "sources_files": 346,
           "tests_files": 133,
-          "tests_to_sources_ratio": 0.4921
+          "tests_to_sources_ratio": 0.4936
         }
       },
       "targets": {
@@ -149,7 +149,7 @@
         },
         "GatherAnalysis": {
           "files": 25,
-          "loc": 7167,
+          "loc": 7196,
           "max_file_loc": 781,
           "max_file": "desktop/native/gather-core/Sources/GatherAnalysis/Face/EmbeddingModel.swift"
         },
@@ -161,13 +161,13 @@
         },
         "GatherAppTests": {
           "files": 133,
-          "loc": 37134,
+          "loc": 37246,
           "max_file_loc": 1707,
           "max_file": "desktop/native/gather-app/Tests/GatherAppTests/CullingViewModelAPITests.swift"
         },
         "GatherApplication": {
           "files": 120,
-          "loc": 38690,
+          "loc": 38692,
           "max_file_loc": 1053,
           "max_file": "desktop/native/gather-core/Sources/GatherApplication/Services/Face/FaceKwService+Clusters.swift"
         },
@@ -179,8 +179,8 @@
         },
         "GatherCoreTests": {
           "files": 204,
-          "loc": 64107,
-          "max_file_loc": 2112,
+          "loc": 64289,
+          "max_file_loc": 2139,
           "max_file": "desktop/native/gather-core/Tests/GatherCoreTests/Services/CullingServiceTests.swift"
         },
         "GatherDelivery": {
@@ -197,7 +197,7 @@
         },
         "GatherHost": {
           "files": 55,
-          "loc": 13952,
+          "loc": 13919,
           "max_file_loc": 786,
           "max_file": "desktop/native/gather-app/Sources/GatherHost/Startup/SceneAssembly.swift"
         },
@@ -209,7 +209,7 @@
         },
         "GatherPersistence": {
           "files": 137,
-          "loc": 27028,
+          "loc": 27070,
           "max_file_loc": 1368,
           "max_file": "desktop/native/gather-core/Sources/GatherPersistence/Database/Queries/PhotoFilterQuery.swift"
         },
@@ -245,7 +245,7 @@
         },
         "GatherUI": {
           "files": 281,
-          "loc": 59489,
+          "loc": 59520,
           "max_file_loc": 1152,
           "max_file": "desktop/native/gather-app/Sources/GatherUI/Export/ExportView+Delivery.swift"
         }

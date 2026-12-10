@@ -668,6 +668,33 @@ struct CullingBatchTests {
         #expect(try harness.decision("p2")?.groupId == groupId)
     }
 
+    @Test("目录变化后挑片摘要、列表和整组决策都跳过陈旧相似组")
+    func staleGroupsCannotBeUsedForCulling() throws {
+        let harness = try makeCullingHarness()
+        for id in ["p1", "p2"] { try addPhoto(harness.db, id: id) }
+        let result = try harness.similarityRepo.replace(
+            sessionId: "session", groupsJson: #"{"groups":[]}"#,
+            statsJson: #"{"totalGroups":1,"indexSeq":0}"#, threshold: 10, minGroupSize: 2,
+            memberships: [(photoId: "p1", groupIndex: 0), (photoId: "p2", groupIndex: 0)]
+        )
+        let groupId = "\(result):0"
+        #expect(try harness.service.getGroups(sessionId: "session").map(\.groupId) == [groupId])
+        #expect(try harness.service.getSummary(sessionId: "session").totalGroups == 1)
+        #expect(try harness.service.getSummary(sessionId: "session").totalPhotos == 2)
+
+        try harness.db.exec("UPDATE sessions SET index_seq = index_seq + 1 WHERE id = 'session'")
+
+        #expect(try harness.service.getSummary(sessionId: "session").totalGroups == 0)
+        #expect(try harness.service.getGroups(sessionId: "session").isEmpty)
+        #expect(try harness.service.list(sessionId: "session", scope: .similarityGroup).isEmpty)
+        #expect(throws: CullingServiceError.noSimilarity) {
+            try harness.service.decideSimilarityGroup(sessionId: "session", groupId: groupId, keepPhotoIds: ["p1"])
+        }
+        #expect(try harness.decision("p1") == nil)
+        #expect(try harness.decision("p2") == nil)
+        #expect(try harness.similarityRepo.getLatest(sessionId: "session")?.id == result)
+    }
+
     @Test("成员表为空时回退 groups_json 重建组索引")
     func groupIndexFallsBackToGroupsJson() throws {
         let harness = try makeCullingHarness()

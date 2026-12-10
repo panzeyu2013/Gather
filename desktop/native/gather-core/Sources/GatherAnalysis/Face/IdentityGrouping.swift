@@ -81,18 +81,20 @@ extension FaceClusterer {
         }
 
         let batchSize = 32
+        var coreScreen = RepresentativeScreen()
         for start in stride(from: 0, to: cores.count, by: batchSize) {
             try isCancelled?()
             let batch = cores[start..<min(start + batchSize, cores.count)]
-            let screen = RepresentativeScreen(
-                batch: batch, groups: groups, floor: similarityThreshold - max(0, ambiguityMargin))
+            let screenedCount = groups.count
+            let candidates = coreScreen.candidates(
+                for: batch, groups: groups, floor: similarityThreshold - max(0, ambiguityMargin))
             for (offset, sample) in batch.enumerated() {
                 try isCancelled?()
                 let tags = separationTags[sample.entry.observationId] ?? []
                 switch try destination(
                     for: sample, in: groups, threshold: similarityThreshold, margin: ambiguityMargin,
                     separationTags: tags,
-                    candidates: screen?.indices[offset], screenedCount: screen?.groupCount ?? 0,
+                    candidates: candidates?[offset], screenedCount: screenedCount,
                     isCancelled: isCancelled
                 ) {
                 case .group(let index):
@@ -121,11 +123,12 @@ extension FaceClusterer {
                 &groups, threshold: similarityThreshold, margin: ambiguityMargin,
                 suggestedPersonIds: suggestedPersonIds, isCancelled: isCancelled)
             : []
+        var deferredScreen = RepresentativeScreen()
         for start in stride(from: 0, to: deferred.count, by: batchSize) {
             try isCancelled?()
             let batch = deferred[start..<min(start + batchSize, deferred.count)]
-            let screen = RepresentativeScreen(
-                batch: batch, groups: groups, floor: min(1, similarityThreshold) - max(0.02, ambiguityMargin))
+            let candidates = deferredScreen.candidates(
+                for: batch, groups: groups, floor: min(1, similarityThreshold) - max(0.02, ambiguityMargin))
             for (offset, sample) in batch.enumerated() {
                 try isCancelled?()
                 let corroboration = sample.entry.needsDetectorCorroboration
@@ -136,7 +139,7 @@ extension FaceClusterer {
                     margin: corroboration ? max(0.02, ambiguityMargin) : ambiguityMargin,
                     minimumCores: corroboration ? 2 : 1,
                     separationTags: tags,
-                    candidates: screen?.indices[offset], screenedCount: screen?.groupCount ?? 0,
+                    candidates: candidates?[offset], screenedCount: groups.count,
                     isCancelled: isCancelled
                 ) {
                     groups[index].add(sample, asCore: false, separationTags: tags)
@@ -162,17 +165,30 @@ extension FaceClusterer {
 /// comparisons in blocks, then verify candidates against every core with the
 /// original cosine implementation. Leaders added during a block are checked individually.
 private struct RepresentativeScreen {
-    let groupCount: Int
-    let indices: [[Int]]
+    #if canImport(Accelerate)
+    private var leaders: [Float] = []
+    private var leaderCount = 0
+    private var dimension: Int?
+    #endif
 
-    init?(batch: ArraySlice<IdentityVector>, groups: [IdentityGroup], floor: Double) {
+    /// Groups are appended within one phase. Their first core stays fixed until
+    /// consolidation, which starts a separate screen.
+    mutating func candidates(
+        for batch: ArraySlice<IdentityVector>, groups: [IdentityGroup], floor: Double
+    ) -> [[Int]]? {
         #if canImport(Accelerate)
         guard groups.count >= 64, batch.count >= 4,
               let dimension = batch.first?.values.count, dimension > 0,
-              batch.allSatisfy({ $0.values.count == dimension }),
-              groups.allSatisfy({ $0.core[0].values.count == dimension }) else { return nil }
+              self.dimension == nil || self.dimension == dimension,
+              batch.allSatisfy({ $0.values.count == dimension }) else { return nil }
+        self.dimension = dimension
+        for group in groups[leaderCount...] {
+            let leader = group.core[0].values
+            guard leader.count == dimension else { return nil }
+            leaders.append(contentsOf: leader)
+            leaderCount += 1
+        }
         let queries = batch.flatMap(\.values)
-        let leaders = groups.flatMap { $0.core[0].values }
         var transposed = [Float](repeating: 0, count: queries.count)
         vDSP_mtrans(queries, 1, &transposed, 1, vDSP_Length(dimension), vDSP_Length(batch.count))
         var products = [Float](repeating: 0, count: batch.count * groups.count)
@@ -191,8 +207,7 @@ private struct RepresentativeScreen {
                 if !score.isFinite || score >= lowerBound { matches[sample].append(group) }
             }
         }
-        groupCount = groups.count
-        indices = matches
+        return matches
         #else
         return nil
         #endif
@@ -390,6 +405,7 @@ private func consolidateIdentityGroups(
         rankings[right].record(left, score: score, acceptable: acceptable)
     }
 
+    var consolidationScreen = RepresentativeScreen()
     func rank(_ queries: [Int], excluding excluded: Set<Int>) throws {
         let querySet = Set(queries)
         let allCandidates = Array(eligible.indices)
@@ -398,10 +414,11 @@ private func consolidateIdentityGroups(
             try isCancelled?()
             let indices = queries[start..<min(start + batchSize, queries.count)]
             let leaders = indices.map { eligible[$0].core[0] }
-            let screen = RepresentativeScreen(batch: leaders[...], groups: eligible, floor: contradictionFloor)
+            let matches = consolidationScreen.candidates(
+                for: leaders[...], groups: eligible, floor: contradictionFloor)
             for (offset, left) in indices.enumerated() {
                 try isCancelled?()
-                let candidates = screen?.indices[offset] ?? allCandidates
+                let candidates = matches?[offset] ?? allCandidates
                 for right in candidates {
                     if right.isMultiple(of: 128) { try isCancelled?() }
                     guard left != right, !excluded.contains(right),

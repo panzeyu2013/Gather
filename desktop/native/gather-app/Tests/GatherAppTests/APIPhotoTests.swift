@@ -36,19 +36,10 @@ private struct PhotoAPIFixture {
         let db = try makeTestDB()
         let sessionRepo = SessionRepo(connection: db)
         let photoRepo = PhotoRepo(connection: db)
-        let faceRepo = FaceRepo(connection: db)
-        let personRepo = PersonRepo(connection: db)
         let settingsService = SettingsService(repo: SettingsRepo(connection: db))
         let jobService = JobService(repo: AnalysisJobRepo(connection: db))
         let assetRepo = AssetRepo(connection: db)
         let filterEngine = FilterEngine(connection: db)
-        let faceKwService = FaceKwService(
-            photoRepo: photoRepo,
-            sessionRepo: sessionRepo,
-            faceRepo: faceRepo,
-            personRepo: personRepo,
-            connection: db
-        )
         let jobAPI = LiveJobAPI(jobService: jobService)
 
         self.db = db
@@ -59,11 +50,11 @@ private struct PhotoAPIFixture {
         self.photoAPI = LivePhotoAPI(
             photoRepo: photoRepo,
             assetRepo: assetRepo,
-            faceKwService: faceKwService,
             filterEngine: filterEngine,
             imagePreloadService: ImagePreloadService(),
             settingsService: settingsService,
-            jobAPI: jobAPI
+            jobAPI: jobAPI,
+            facetQuery: FacetQuery(connection: db)
         )
         self.assetAPI = LiveAssetAPI(assetRepo: assetRepo)
         self.albumAPI = LiveAlbumAPI(
@@ -144,6 +135,30 @@ struct APIPhotoTests {
         )
         #expect(empty.rows.isEmpty)
         #expect(empty.cursor == nil)
+    }
+
+    @Test("photo.page preserves separate assets for legacy empty asset IDs")
+    func pageKeepsLegacyUngroupedPhotosSeparate() async throws {
+        let fixture = try PhotoAPIFixture()
+        let session = try fixture.makeSession()
+        try fixture.addPhotos(session, ["/legacy/a.jpg", "/legacy/b.jpg"])
+        try fixture.db.exec("PRAGMA foreign_keys = OFF")
+        try fixture.db.exec("UPDATE photos SET asset_id = ''")
+        try fixture.db.exec("PRAGMA foreign_keys = ON")
+
+        let filter = FilterGroup(logic: .and, conditions: [
+            .rule(FilterRule(field: "filename", operator: .contains, value: .string(".jpg"))),
+        ])
+        for criteria in [nil, filter] {
+            for expand in [false, true] {
+                let page = try await fixture.photoAPI.page(
+                    try PhotoPageQuery(sessionId: session, expandVariants: expand, criteria: criteria))
+                #expect(page.rows.map(\.filename) == ["a.jpg", "b.jpg"])
+                #expect(page.rows.allSatisfy { row in
+                    row.assetId == nil && row.variantCount == 1 && row.variants?.first?.photoId == row.id
+                })
+            }
+        }
     }
 
     @Test("photo.search / suggestions：全局投影与 total")

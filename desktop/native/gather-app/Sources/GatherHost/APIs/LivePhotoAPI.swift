@@ -35,15 +35,11 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
     public let pathPolicy: any PhotoPathPolicy
 
     private let photoRepo: PhotoRepo
-    private let assetRepo: AssetRepo
-    private let faceKwService: FaceKwService
     private let filterEngine: FilterEngine
     private let imagePreloadService: ImagePreloadService
     private let settingsService: SettingsService
     private let jobAPI: any JobAPI
     /// P1 / C：facet 计数（与 filter 引擎同库；nil = 未接线，返回空面板）。
-    /// P1 下一波起它还持有公开的过滤分页入口（filterQuery），网格的 criteria
-    /// 分页与 facet 计数因此共用同一条 WHERE。
     private let facetQuery: FacetQuery?
     /// P1 下一波 §3.7.3：保存查询（nil = 未接线，列表空、写入显式失败）。
     private let savedSearchRepo: SavedSearchRepo?
@@ -62,7 +58,6 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
     public init(
         photoRepo: PhotoRepo,
         assetRepo: AssetRepo,
-        faceKwService: FaceKwService,
         filterEngine: FilterEngine,
         imagePreloadService: ImagePreloadService,
         settingsService: SettingsService,
@@ -74,8 +69,6 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
         fileOps: PhotoFileOpsService? = nil
     ) {
         self.photoRepo = photoRepo
-        self.assetRepo = assetRepo
-        self.faceKwService = faceKwService
         self.filterEngine = filterEngine
         self.imagePreloadService = imagePreloadService
         self.settingsService = settingsService
@@ -132,40 +125,20 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
     // MARK: - PhotoAPI
 
     public func page(_ query: PhotoPageQuery) async throws -> PhotoPage {
-        // §3.7.1：带 criteria 时走 PhotoFilterQuery 的同一条 WHERE + rowid 游标；
-        // 无 criteria 保持原样（PhotoRepo.getAssetPage），两条路径的行序与游标语义一致。
-        let page: (rows: [PhotoPageRow], cursor: Int64?)
-        if query.hasCriteria {
-            guard let facetQuery else {
-                // 未接线时不能静默返回未筛选的页：UI 会显示"筛选生效"但列的是全部照片。
-                throw GatherError.invalidParameter(
-                    field: "criteria",
-                    reason: "server-side filtering is not available in this build")
-            }
-            do {
-                page = try facetQuery.filterQuery.assetPage(
-                    sessionId: query.sessionId,
-                    criteria: query.criteria,
-                    afterFirstRowid: query.afterFirstRowid,
-                    limit: query.limit,
-                    descending: query.isDescending)
-            } catch let error as PhotoFilterQueryError {
-                throw Self.mappedFilterError(error)
-            }
-        } else {
-            page = try photoRepo.getAssetPage(
-                sessionId: query.sessionId,
-                afterFirstRowid: query.afterFirstRowid,
-                limit: query.limit)
+        if query.hasCriteria && facetQuery == nil {
+            throw GatherError.invalidParameter(
+                field: "criteria", reason: "server-side filtering is not available in this build")
         }
-        return PhotoPage(
-            rows: assemblePhotoRows(
-                page.rows,
-                sessionId: query.sessionId,
-                expandVariants: query.expandVariants
-            ),
-            cursor: page.cursor
-        )
+        do {
+            let page = try photoRepo.galleryPage(query)
+            return PhotoPage(
+                rows: assemblePhotoRows(
+                    page.rows, expandVariants: query.expandVariants,
+                    memberRoles: page.memberRoles, faceCounts: page.faceCounts),
+                cursor: page.cursor)
+        } catch let error as PhotoFilterQueryError {
+            throw Self.mappedFilterError(error)
+        }
     }
 
     public func search(_ query: PhotoQuery) async throws -> PhotoSearchResult {
@@ -460,23 +433,24 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
 
     // MARK: - 装配（对齐旧命令面 assemblePhotoRows）
 
-    /// TS photo.ipc.ts assemblePhotos：按逻辑资产分组（asset_id ?? "photo:<id>"），
-    /// expandVariants=false 时每组取 raw → camera_jpeg → 首行，并带成员角色与
-    /// 人脸计数（页级三次小查询）。
     private func assemblePhotoRows(
-        _ rows: [PhotoPageRow],
-        sessionId: String,
-        expandVariants: Bool
+        _ rows: [PhotoPageRow], expandVariants: Bool,
+        memberRoles: [String: String], faceCounts: [String: Int]
     ) -> [PhotoData] {
-        let ids = rows.map(\.id)
-        guard !ids.isEmpty else { return [] }
+        func groupKey(_ row: PhotoPageRow) -> String {
+            if let assetId = row.assetId, !assetId.isEmpty { return assetId }
+            return "photo:\(row.id)"
+        }
 
-        // 角色/人脸计数是页级辅助信息：单个小查询失败不应让整页打不开，保持旧
-        // 旧实现的 try? 降级语义。
-        let memberRoles = (try? assetRepo.memberRoles(sessionId: sessionId, photoIds: ids)) ?? [:]
-        let faceCounts = (try? faceKwService.faceCounts(sessionId: sessionId, photoIds: ids)) ?? [:]
+        func toVariants(_ rows: [PhotoPageRow]) -> [PhotoVariant] {
+            rows.map { row in
+                PhotoVariant(
+                    photoId: row.id, filepath: row.filepath, filename: row.filename,
+                    role: memberRoles[row.id] ?? "unknown")
+            }
+        }
 
-        func toPhotoData(_ row: PhotoPageRow, variants: [PhotoPageRow]) -> PhotoData {
+        func toPhotoData(_ row: PhotoPageRow, variants: [PhotoVariant]) -> PhotoData {
             PhotoData(
                 id: row.id,
                 sessionId: row.sessionId,
@@ -490,16 +464,9 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
                 metadata: [:],
                 result: [:],
                 status: row.status,
-                assetId: row.assetId,
+                assetId: row.assetId?.isEmpty == true ? nil : row.assetId,
                 variantCount: variants.count,
-                variants: variants.map { variant in
-                    PhotoVariant(
-                        photoId: variant.id,
-                        filepath: variant.filepath,
-                        filename: variant.filename,
-                        role: memberRoles[variant.id] ?? "unknown"
-                    )
-                },
+                variants: variants,
                 createdAt: row.createdAt,
                 updatedAt: row.updatedAt
             )
@@ -508,13 +475,14 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
         var groups: [String: [PhotoPageRow]] = [:]
         var order: [String] = []
         for row in rows {
-            let key = row.assetId ?? "photo:\(row.id)"
+            let key = groupKey(row)
             if groups[key] == nil { order.append(key) }
             groups[key, default: []].append(row)
         }
         if expandVariants {
+            let variants = groups.mapValues(toVariants)
             return rows.map { row in
-                toPhotoData(row, variants: groups[row.assetId ?? "photo:\(row.id)"] ?? [row])
+                toPhotoData(row, variants: variants[groupKey(row)] ?? toVariants([row]))
             }
         }
         return order.compactMap { key in
@@ -522,7 +490,7 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
             let preferred = variants.first { memberRoles[$0.id] == "raw" }
                 ?? variants.first { memberRoles[$0.id] == "camera_jpeg" }
                 ?? variants[0]
-            return toPhotoData(preferred, variants: variants)
+            return toPhotoData(preferred, variants: toVariants(variants))
         }
     }
 
