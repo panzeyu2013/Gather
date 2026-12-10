@@ -19,19 +19,22 @@ public struct DuplicateScanPhoto: Equatable, Sendable {
     public let checksum: String
     public let checksumFileSize: Int64
     public let checksumFileMtimeMs: Double
+    public let assetFileId: String?
 
     public init(
         id: String,
         filepath: String,
         checksum: String,
         checksumFileSize: Int64,
-        checksumFileMtimeMs: Double
+        checksumFileMtimeMs: Double,
+        assetFileId: String? = nil
     ) {
         self.id = id
         self.filepath = filepath
         self.checksum = checksum
         self.checksumFileSize = checksumFileSize
         self.checksumFileMtimeMs = checksumFileMtimeMs
+        self.assetFileId = assetFileId
     }
 }
 
@@ -58,17 +61,6 @@ public struct DuplicateExactGroup: Equatable, Sendable {
     public init(checksum: String, photoIds: [String]) {
         self.checksum = checksum
         self.photoIds = photoIds
-    }
-}
-
-/// 视觉 hash 行（similarity_hashes JOIN photos，按 photo_id 排序）。
-public struct DuplicateVisualHashRow: Equatable, Sendable {
-    public let photoId: String
-    public let hashHex: String
-
-    public init(photoId: String, hashHex: String) {
-        self.photoId = photoId
-        self.hashHex = hashHex
     }
 }
 
@@ -233,10 +225,11 @@ public struct DuplicateMemberKeptWrite: Equatable, Sendable {
 
 /// 扫描/重建/决策/照片状态写路径。
 public protocol DuplicateRepository {
+    func scanIndexSeq(sessionId: String) throws -> Int?
+    func publishScan(sessionId: String, indexSeq: Int, fingerprint: String) throws
     // 扫描读
     func getScanPhotos(sessionId: String) throws -> [DuplicateScanPhoto]
     func getExactGroups(sessionId: String) throws -> [DuplicateExactGroup]
-    func getOrderedVisualHashes(sessionId: String) throws -> [DuplicateVisualHashRow]
     /// TS: PRAGMA group_concat_limit = 0（GROUP_CONCAT 不截断）。
     func enableUnlimitedGroupConcat() throws
     // 扫描写

@@ -78,7 +78,7 @@ struct Wave5FakeAssemblyTests {
     func waveFiveFakeThrowsOnUnimplementedWrite() throws {
         let repo = PortFakeNavigationRepo()
         #expect(throws: Wave5FakeUnimplemented.self) {
-            try repo.replaceAutomaticGroups(sessionId: "s1", groups: [])
+            try repo.replaceAutomaticGroups(sessionId: "s1", indexSeq: 0, fingerprint: "") { _, _ in [] }
         }
         #expect(repo.replaceAutomaticGroupsCalls == ["s1/0"])
     }

@@ -2,7 +2,7 @@
 // WP3b-3：duplicate_groups / duplicate_group_members / photos.status 写路径下沉。
 //
 // SQL 文本从 GatherApplication/Services/DuplicateService.swift 原样搬入：
-//   - 扫描读：photos 投影、按 checksum 聚合、similarity_hashes JOIN photos；
+//   - 扫描读：photos 投影与按 checksum 聚合；
 //   - 重建事务（组/成员 DELETE + INSERT、决策读取）；
 //   - resolveGroup / resolveMember 的 UPDATE；
 //   - photos.status 的三个写者（markDiscarded / restoreOrphanedRemoved /
@@ -17,12 +17,21 @@ public final class DuplicateRepo {
         self.connection = connection
     }
 
+    public func scanIndexSeq(sessionId: String) throws -> Int? {
+        try GroupAnalysisRepo(connection: connection).indexSeq(sessionId: sessionId)
+    }
+
+    public func publishScan(sessionId: String, indexSeq: Int, fingerprint: String) throws {
+        try GroupAnalysisRepo(connection: connection).publish(
+            sessionId: sessionId, kind: .duplicates, indexSeq: indexSeq, fingerprint: fingerprint)
+    }
+
     // MARK: - 扫描读
 
     /// 会话内的 photos 投影（checksum 复用判定）。
     public func getScanPhotos(sessionId: String) throws -> [DuplicateScanPhoto] {
         try connection.prepare("""
-            SELECT id, filepath, checksum, checksum_file_size, checksum_file_mtime_ms
+            SELECT id, filepath, checksum, checksum_file_size, checksum_file_mtime_ms, asset_file_id
             FROM photos WHERE session_id IN (?)
             """).query([.text(sessionId)]).map { row in
                 DuplicateScanPhoto(
@@ -30,7 +39,8 @@ public final class DuplicateRepo {
                     filepath: row[1].textValue ?? "",
                     checksum: row[2].textValue ?? "",
                     checksumFileSize: row[3].intValue ?? 0,
-                    checksumFileMtimeMs: row[4].doubleValue ?? 0
+                    checksumFileMtimeMs: row[4].doubleValue ?? 0,
+                    assetFileId: row[5].textValue
                 )
             }
     }
@@ -47,23 +57,6 @@ public final class DuplicateRepo {
                 DuplicateExactGroup(
                     checksum: row[0].textValue ?? "",
                     photoIds: (row[2].textValue ?? "").split(separator: ",").map(String.init)
-                )
-            }
-    }
-
-    /// 视觉聚类输入：similarity_hashes JOIN photos，按 photo_id 排序
-    /// （组代表 hash 取组内首个成员，顺序是契约）。
-    public func getOrderedVisualHashes(sessionId: String) throws -> [DuplicateVisualHashRow] {
-        try connection.prepare("""
-            SELECT sh.photo_id, sh.hash_hex
-            FROM similarity_hashes sh
-            JOIN photos p ON p.id = sh.photo_id
-            WHERE p.session_id IN (?)
-            ORDER BY sh.photo_id
-            """).query([.text(sessionId)]).map { row in
-                DuplicateVisualHashRow(
-                    photoId: row[0].textValue ?? "",
-                    hashHex: row[1].textValue ?? ""
                 )
             }
     }

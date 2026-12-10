@@ -1,33 +1,6 @@
-// desktop/native/gather-core/Sources/GatherApplication/Services/FaceKwService.swift
-// TS 源: desktop/src/main/services/face-kw/face-kw.service.ts（Phase 3.5 移植，
-// 全量：analyze / recluster / getClusters / bind / unbind / merge / remove_member /
-// preview / writeback / confirmSync / cleanup / cancel）
-//
-// 移植差异说明（均为有意取舍，行为对账以 TS 单测为基线）：
-// - 推理与解码经注入的 inferenceProvider / decodeProvider 接入（对齐
-//   SimilarityService 的 thumbnailProvider 模式）。默认 provider 走
-//   FaceInferenceEngine（Vision feature print，768 维）与 RAWDecoder；
-//   Vision 不可用且未注入时抛 FACE_WORKERS_INIT_FAILED（TS 的 worker init
-//   失败聚合路径；Vision 无模型加载，该分支只在缺注入时触发）。
-// - TS 的滑动窗口解码预取与 per-worker 背压（MAX_IN_FLIGHT_BATCHES_PER_WORKER）
-//   是 sharp/worker 延迟优化；Swift 侧逐张解码、按 decodeWindow 攒批、批内
-//   单图失败不拖垮整批（TS worker 语义保留），不做预取（注入解码为纯函数，
-//   无去重需求）。face_inference_parallel_workers 仍按 TS 语义读取并轮询分配，
-//   但默认 provider 内部共用单引擎（Vision 无 ONNX 线程池可分）。
-// - TS 的 fs.stat 区分 ENOENT（缺失照片清理）与其他错误（算检测失败）；Swift
-//   用 POSIX stat + errno 复刻该分支。
-// - 取消语义对齐 SimilarityService：聚类为同步调用，abort 在聚类返回后补查
-//   抛取消（TS worker 可中途拒绝；Swift 更严格，取消不落库）。
-// - analysis_runs.params 经 JSONEncoder 编码，键序不保证与 TS JSON.stringify
-//   的插入序一致；消费方按 JSON 语义解析。
-// - 写回（fkw.unbind 的 removeOwnedFaceKeywords、fkw.preview / writeback）
-//   经注入的 FaceWritebackProvider 调用；宿主已注入 WritebackService 适配器。
-//   S5c-2b-2 起：writeback 执行后按 xmpPath 镜像 deliveries（module=face-keyword），
-//   confirm_sync / confirm_cleanup / cleanup 改由 DeliveryModuleAdapter
-//   （module=.faceKeyword）执行。未注入 provider 时 writeback 仍明确抛出
-//   WRITEBACK_PROVIDER_NOT_INJECTED，避免误报写回成功。
-// - TS 侧 analyze/错误路径会 invalidateSessionLookup（culling 缓存）；Swift
-//   侧通过原生挑片页面重新加载 session 数据，保持同进程状态一致。
+// Coordinates face analysis, review and metadata delivery. Each run chooses one
+// engine. The system engine returns entity assignments; Vision + Core ML returns
+// identity vectors. Both publish through the same observation and cluster stores.
 import Foundation
 import GatherAnalysis
 import GatherPersistence
@@ -45,26 +18,29 @@ public final class FaceKwService {
     /// TS: FaceInferenceWorker.analyzeBatch(images, config, signal) →
     /// 逐图 FaceInferenceBatchItem（与输入序对齐；单图失败不拖垮整批）。
     public typealias FaceInferenceProvider = ([Data], FaceInferenceConfig, JobAbortSignal?) async throws -> [FaceInferenceItem]
-    /// TS: clusterFacesInWorker（eps/minPts 聚类，同步 CPU 实现）。
-    /// options 携带"质量核心点门槛 / 二遍核心点阈值"（竞品对标新增，语义见 FaceClusterOptions）。
-    /// 末位参数是 Cut 5 / 5c-2 注入的取消检查闭包（B 阶段调用方 = FaceKwService 的
-    /// JobAbortSignal；默认实现把它转发进 FaceClusterer 的 DBSCAN 检查点）。
+    public typealias SystemAnalysisProvider = (
+        [SystemFaceAsset], URL, Int, SystemFaceAnalysisMode, Set<String>?,
+        @escaping @Sendable () -> Bool, ((Int, Int) -> Void)?, (() -> Void)?
+    ) async throws -> [String: [SystemFace]]
+    /// Computes Vision + Core ML groups from normalized identity vectors.
     public typealias FaceClusterProvider = ([EmbeddingEntry], Double, Int, FaceClusterOptions, ((Int, Int) -> Void)?, (() throws -> Void)?) throws -> FaceClusterResult
 
-    /// 聚类调参（竞品对标：PhotoPrism 的 CLUSTER_CORE / CLUSTER_CORE_RETRY）。
-    /// 默认 `disabled` 使既有调用语义逐位不变；服务层按 settings 组装具体值。
+    /// Quality and ambiguity controls for grouping.
     public struct FaceClusterOptions: Sendable {
         /// 只有 quality ≥ 此值的点能成为核心点或扩展簇（0 = 不设门槛）。
         /// 低质量点仍可被吸收为边界点——不会从结果里消失，只是不能"带簇"。
         public var coreQualityFloor: Double
-        /// 第二遍核心点 minPts（≥ 2；nil = 关闭）。用于恢复被严格首遍漏掉的小簇。
+        /// Legacy DBSCAN option for injected clustering providers.
         public var retryMinSamples: Int?
+        public var ambiguityMargin: Double
+        public var separations: [FaceIdentitySeparation] = []
 
         public static let disabled = FaceClusterOptions(coreQualityFloor: 0, retryMinSamples: nil)
 
-        public init(coreQualityFloor: Double = 0, retryMinSamples: Int? = nil) {
+        public init(coreQualityFloor: Double = 0, retryMinSamples: Int? = nil, ambiguityMargin: Double = 0.01) {
             self.coreQualityFloor = coreQualityFloor
             self.retryMinSamples = retryMinSamples
+            self.ambiguityMargin = ambiguityMargin
         }
     }
 
@@ -73,6 +49,12 @@ public final class FaceKwService {
     /// 单条约 250 B），12 ≈ 3 KB/簇，远小于一张预览图；上限只影响**载荷裁剪**，
     /// 不影响聚类/合并/绑定语义（按成员计数的地方都在仓库层）。
     static let maxPreviewMembers = 12
+
+    /// Older settings sliders could save 1, below the service's two-photo minimum.
+    public static func configuredMinimumSamples(from settings: any SettingsReading) -> Double {
+        let value = settings.double(.defaultMinSamples)
+        return value == 1 ? 2 : value
+    }
 
     /// P1-1：仓储依赖一律走 Persistence 端口（any XxxRepository），具体 SQLite
     /// Repo 只在组合根构造；测试可用 fake 替换。
@@ -93,6 +75,23 @@ public final class FaceKwService {
     let decodeProvider: DecodeProvider?
     /// TS: FaceInferenceWorker 注入（默认走 FaceInferenceEngine）。
     let inferenceProvider: FaceInferenceProvider?
+    let systemFaceDirectory: URL?
+    let systemAnalyzer: SystemAnalysisProvider
+
+    public var selectedAnalysisBackend: FaceAnalysisBackend {
+        FaceAnalysisBackend(rawValue: settings.string(.faceAnalysisBackend)) ?? .defaultBackend
+    }
+
+    public var activeAnalysisBackend: FaceAnalysisBackend {
+        resolveAnalysisBackend(selectedAnalysisBackend)
+    }
+
+    func resolveAnalysisBackend(_ preference: FaceAnalysisBackend) -> FaceAnalysisBackend {
+        guard preference == .automatic else { return preference }
+        return systemFaceDirectory == nil ? .visionCoreML : .fused
+    }
+
+    public var systemAnalyzerAvailable: Bool { systemFaceDirectory != nil }
     /// TS: clusterFacesInWorker 注入。
     let clusterProvider: FaceClusterProvider
     /// TS: writebackService 注入（3.4 Wave 实现）。
@@ -102,6 +101,7 @@ public final class FaceKwService {
 
     /// TS: controllers（Map<sessionId, AbortController>）。
     var controllers: [String: JobAbortSignal] = [:]
+    private var pendingSystemCacheRemoval = Set<String>()
     let controllersLock = NSLock()
 
     /// F0 复核缓存：key 含 session/cluster/includeResolved/thresholds；value 带
@@ -133,10 +133,37 @@ public final class FaceKwService {
 
     func removeControllerIfCurrent(_ signal: JobAbortSignal, for sessionId: String) {
         controllersLock.lock()
+        var removeCache = false
         if controllers[sessionId] === signal {
             controllers.removeValue(forKey: sessionId)
+            removeCache = pendingSystemCacheRemoval.remove(sessionId) != nil
         }
         controllersLock.unlock()
+        if removeCache { removeSystemCache(sessionId) }
+    }
+
+    /// After a workspace is deleted, cancel active analysis and wait for its owner to
+    /// release the analyzer before removing that workspace's derived index.
+    public func discardSystemFaceCache(sessionId: String) {
+        guard systemFaceDirectory != nil else { return }
+        controllersLock.lock()
+        let signal = controllers[sessionId]
+        if signal != nil { pendingSystemCacheRemoval.insert(sessionId) }
+        controllersLock.unlock()
+        if let signal { signal.abort() }
+        else { removeSystemCache(sessionId) }
+    }
+
+    private func removeSystemCache(_ sessionId: String) {
+        guard let root = systemFaceDirectory else { return }
+        let url = SystemFaceAnalyzer.workingDirectory(for: sessionId, under: root)
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            // A workspace that used the Vision track may have no index.
+        } catch {
+            GatherLogger.log("Could not remove the workspace's system face index: \(error)", level: .warn)
+        }
     }
 
     public init(
@@ -151,13 +178,15 @@ public final class FaceKwService {
         settings: any SettingsReading = ClosureSettingsReader { _ in nil },
         decodeProvider: DecodeProvider? = nil,
         inferenceProvider: FaceInferenceProvider? = nil,
+        systemFaceDirectory: URL? = nil,
+        systemAnalyzer: @escaping SystemAnalysisProvider = SystemFaceAnalyzer.analyze,
         clusterProvider: @escaping FaceClusterProvider = { entries, eps, minPts, options, onProgress, isCancelled in
-            try FaceClusterer.clusterEmbeddings(
+            try FaceClusterer.groupIdentities(
                 entries: entries,
-                eps: eps,
-                minPts: minPts,
+                similarityThreshold: eps,
+                minSamples: minPts,
                 coreQualityFloor: options.coreQualityFloor,
-                retryMinSamples: options.retryMinSamples,
+                ambiguityMargin: options.ambiguityMargin, separations: options.separations,
                 onProgress: onProgress,
                 isCancelled: isCancelled)
         },
@@ -175,6 +204,8 @@ public final class FaceKwService {
         self.settings = settings
         self.decodeProvider = decodeProvider
         self.inferenceProvider = inferenceProvider
+        self.systemFaceDirectory = systemFaceDirectory
+        self.systemAnalyzer = systemAnalyzer
         self.clusterProvider = clusterProvider
         self.writebackProvider = writebackProvider
         // WP3b-2：不再按 connection 自建 coordinator（Application 不持 DBConnection）。

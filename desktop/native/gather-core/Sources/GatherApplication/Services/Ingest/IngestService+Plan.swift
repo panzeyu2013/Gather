@@ -98,6 +98,7 @@ extension IngestService {
         var skipped: [String] = []
         var unreadable: [String] = []
         var alreadyPresent: [String] = []
+        var existingItems: [IngestItem] = []
         // Wave2（task-15）：跨工作区重复的分类账（与策略无关）。
         var libraryDuplicatePaths: [String] = []
         var librarySkippedPaths: [String] = []
@@ -113,7 +114,26 @@ extension IngestService {
         /// .xmp，RAW/JPEG 的配对键（stem）也会一起失配。
         var sharedStems: [String: String] = [:]
         /// 每项所属的 stem 组（与 items 平行）；冲突传播在收集结束后统一做。
-        var stemKeys: [String] = []
+        var stemKeys: [String?] = []
+        var existingStemKeys: [String] = []
+        var sidecarChecksums: [String: String] = [:]
+
+        func plannedItem(
+            _ file: String, dest: String, conflict: Bool, size: Int,
+            sidecar: String?, replace: Bool = false, sourceChecksum: String?
+        ) -> IngestItem {
+            var item = IngestItem(
+                sourcePath: file, destPath: dest, conflict: conflict,
+                size: size, sidecarPath: sidecar, replaceExisting: replace)
+            if options.moveInsteadOfCopy, !conflict, let checksum = sourceChecksum ?? (try? self.checksum(file)) {
+                if let sidecar, sidecarChecksums[sidecar] == nil {
+                    sidecarChecksums[sidecar] = try? self.checksum(sidecar)
+                }
+                item.moveProof = IngestMoveProof(
+                    photoChecksum: checksum, sidecarChecksum: sidecar.flatMap { sidecarChecksums[$0] })
+            }
+            return item
+        }
 
         for source in sourcePaths {
             // 同一目录与其子项一起传入时只处理一次，避免同文件两份拷贝。
@@ -184,13 +204,10 @@ extension IngestService {
                                 fileManager.fileExists(atPath: replaceSidecarCandidate)
                                     ? replaceSidecarCandidate : nil
                             replacedSources.append(file)
-                            items.append(IngestItem(
-                                sourcePath: file,
-                                destPath: target.filepath,
-                                conflict: false,
-                                size: size,
-                                sidecarPath: replaceSidecar,
-                                replaceExisting: true))
+                            items.append(plannedItem(
+                                file, dest: target.filepath, conflict: false, size: size,
+                                sidecar: replaceSidecar, replace: true, sourceChecksum: sum))
+                            stemKeys.append(nil)
                             continue
                         }
                     } else if libraryDuplicates.isEmpty, existingChecksums[sum] != nil {
@@ -240,27 +257,32 @@ extension IngestService {
                 usedDestinations.insert(dest)
                 usedDestinationsFolded.insert(destKey)
 
-                var conflict = false
-                if fileManager.fileExists(atPath: dest) {
-                    // 同名但内容一致 → 跳过；不一致 → 冲突（绝不覆盖）。
-                    let sourceSum = try? checksum(file)
-                    let destSum = try? checksum(dest)
-                    if let sourceSum, let destSum, sourceSum == destSum {
-                        // 目标已存在且内容一致：不复制，但必须让调用方登记目标路径。
-                        alreadyPresent.append(dest)
-                        continue
-                    }
-                    conflict = true
-                }
-                // 冲突项也占序号：同名模板（{seq}）下不占位会与后续照片撞名。
+                // An existing file occupies the same sequence slot and shared stem as a
+                // newly published file. Otherwise a retry renames the following items.
                 if sharedStems[stemKey] == nil {
                     sequence += 1
                     sharedStems[stemKey] = (relative as NSString).deletingPathExtension
                 }
+                var conflict = false
+                if fileManager.fileExists(atPath: dest) {
+                    // 同名但内容一致 → 跳过；不一致 → 冲突（绝不覆盖）。
+                    let sourceSum = probedChecksum ?? (try? checksum(file))
+                    let destSum = try? checksum(dest)
+                    if let sourceSum, let destSum, sourceSum == destSum {
+                        // 目标已存在且内容一致：不复制，但必须让调用方登记目标路径。
+                        alreadyPresent.append(dest)
+                        existingItems.append(plannedItem(
+                            file, dest: dest, conflict: false, size: size,
+                            sidecar: sidecarPath, sourceChecksum: sourceSum))
+                        existingStemKeys.append(stemKey)
+                        continue
+                    }
+                    conflict = true
+                }
                 stemKeys.append(stemKey)
-                items.append(IngestItem(
-                    sourcePath: file, destPath: dest, conflict: conflict, size: size,
-                    sidecarPath: sidecarPath))
+                items.append(plannedItem(
+                    file, dest: dest, conflict: conflict, size: size,
+                    sidecar: sidecarPath, sourceChecksum: probedChecksum))
             }
         }
         // 冲突传播（整组）：同 stem 兄弟只要有一张与既有文件内容不同，整组都不能落地，
@@ -268,19 +290,24 @@ extension IngestService {
         // 因为先出现的项当时还不知道后面的兄弟会冲突。
         var conflicted = Set<String>()
         for (index, key) in stemKeys.enumerated() where items[index].conflict {
-            conflicted.insert(key)
+            if let key { conflicted.insert(key) }
         }
         if !conflicted.isEmpty {
-            for index in items.indices where conflicted.contains(stemKeys[index]) {
+            for (index, key) in stemKeys.enumerated() where key.map(conflicted.contains) == true {
                 items[index].conflict = true
             }
+            for index in existingItems.indices where conflicted.contains(existingStemKeys[index]) {
+                existingItems[index].conflict = true
+            }
         }
-        return IngestPlan(
+        var plan = IngestPlan(
             items: items, skipped: skipped, unreadable: unreadable,
             alreadyPresent: alreadyPresent,
             libraryDuplicates: libraryDuplicatePaths,
             librarySkipped: librarySkippedPaths,
             replaced: replacedSources,
             unsupportedFormats: unsupportedTally.snapshot())
+        plan.existingItems = existingItems
+        return plan
     }
 }

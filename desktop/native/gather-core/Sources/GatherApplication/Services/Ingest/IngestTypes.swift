@@ -144,6 +144,8 @@ public struct IngestItem: Equatable, Sendable {
     /// Wave2（task-15）：replace 策略下**覆盖库内已登记照片的原路径**。
     /// 为 true 时 destPath 就是库内那条照片的路径，执行阶段先备份原文件再覆盖。
     public var replaceExisting: Bool
+    // The exact move plan can attest to the original bytes after source cleanup.
+    var moveProof: IngestMoveProof?
     public init(sourcePath: String, destPath: String, conflict: Bool, size: Int,
                 sidecarPath: String? = nil, replaceExisting: Bool = false) {
         self.sourcePath = sourcePath
@@ -161,6 +163,11 @@ public struct IngestItem: Equatable, Sendable {
     }
 }
 
+struct IngestMoveProof: Equatable, Sendable {
+    let photoChecksum: String
+    let sidecarChecksum: String?
+}
+
 public struct IngestPlan: Equatable, Sendable {
     public var items: [IngestItem]
     public var skipped: [String]
@@ -169,6 +176,8 @@ public struct IngestPlan: Equatable, Sendable {
     /// 崩溃恢复时这批文件是最容易漏登记的一类（源 checksum 不在库里，plan 又会
     /// 因目标已存在而跳过；只登记 copied 会让它们永久停留在 _ingest）。
     public var alreadyPresent: [String]
+    // Source mappings let execution finish sidecars and mirrors after an interrupted publish.
+    var existingItems: [IngestItem] = []
     /// Wave2（task-15）：命中**全库**（跨工作区）已登记照片的源文件（无论策略）。
     /// 预览据此给「库内重复」计数；实际动作由 duplicatePolicy 决定。
     public var libraryDuplicates: [String]

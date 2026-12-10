@@ -10,7 +10,7 @@
 //   sips -s format jpeg -Z 1600 <photo.NEF> --out /tmp/face.jpg
 //
 // 覆盖目标：
-//   · 真实照片真的能走通 检测 → 5 点对齐 → 768 维单位向量（合成数据只验证了算法逻辑）；
+//   · 真实照片走通 Vision 检测、五点对齐与 Core ML 归一化编码。
 //   · 编码失败必须被计数而不是静默吞掉（对抗审查阻断项 2 的上游半段）：
 //     抛错的嵌入器 + 有脸的照片 → faces 为空且 encodeFailures > 0，上层据此才不会把
 //     "编码全失败"当成"这张照片没有脸"（进而删旧簇与人工绑定）。
@@ -39,10 +39,11 @@ struct FaceRealPhotoPipelineTests {
     // 到期：2026-12-31（真实照片夹具纳入受控 fixture，或移入 scripts/manual 后删除本 gate）。
     // 原因：真实照片夹具需手动提供 GATHER_FACE_FIXTURE；CI 不设置该变量，用例必然 skip。
     // 手动 CI 条件：GATHER_FACE_FIXTURE=/tmp/face.jpg swift test --filter FaceRealPhotoPipelineTests。
-    @Test("真实人像：检测 + 对齐 + 768 维单位向量 + 质量/框合法", .enabled(if: fixtureImageData != nil))
+    @Test("真实人像：检测、对齐、Core ML 单位向量与有效的人脸框", .enabled(if: fixtureImageData != nil))
     func realPhotoProducesValidEmbedding() throws {
         let data = try #require(Self.fixtureImageData)
-        let batch = try FaceEncoder.encodeFacesDetailed(in: data)
+        let model = try FaceEmbeddingModelFactory.make(modelPath: "", modelVersion: "")
+        let batch = try FaceEncoder.encodeFacesDetailed(in: data, embedder: model)
         #expect(!batch.faces.isEmpty, "真实人像应至少检测到一张脸")
         // 一行证据输出：跑这条用例的人能直接看到"真实素材上到底检测到几张、维度多少"。
         print(
@@ -50,7 +51,9 @@ struct FaceRealPhotoPipelineTests {
                 + "quality=\(String(format: "%.3f", batch.faces.first?.quality ?? 0)) "
                 + "encodeFailures=\(batch.encodeFailures)")
         for face in batch.faces {
-            #expect(face.embedding.count == 768, "Vision feature print 应为 768 维")
+            #expect(face.embedding.count == model.spec.dimension)
+            #expect(face.modelId == model.spec.modelId)
+            #expect(face.aligned)
             let norm = sqrt(face.embedding.reduce(0) { $0 + $1 * $1 })
             #expect(abs(norm - 1) < 1e-6, "落库前必须归一化（实际模长 \(norm)）")
             #expect(face.quality > 0 && face.quality <= 1)

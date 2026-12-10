@@ -6,11 +6,11 @@
 import Foundation
 
 public protocol SimilarityHashRepository {
-    func getRecords(sessionId: String) throws -> [SimilarityHashRecord]
-    func getHashMap(sessionId: String) throws -> [String: String]
+    func getRecords(sessionId: String, profile: String?) throws -> [SimilarityHashRecord]
+    func getHashMap(sessionId: String, profile: String?) throws -> [String: String]
     func upsert(_ rows: [SimilarityHashWrite]) throws
     func getPhotoAssetFileIds(sessionId: String) throws -> [PhotoAssetFileRef]
-    func getReuseCandidates(assetFileIds: [String]) throws -> [SimilarityHashCandidate]
+    func getReuseCandidates(assetFileIds: [String], profile: String?) throws -> [SimilarityHashCandidate]
 }
 
 extension SimilarityHashRepo: SimilarityHashRepository {}

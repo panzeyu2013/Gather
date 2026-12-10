@@ -8,6 +8,16 @@
 
 import Foundation
 
+/// The engine to use when starting a new face analysis run.
+public enum FaceAnalysisBackend: String, CaseIterable, Codable, Sendable {
+    case automatic = "auto"
+    case fused
+    case macOS = "macos"
+    case visionCoreML = "vision-coreml"
+
+    public static let defaultBackend: Self = .visionCoreML
+}
+
 // TS: ClusterMember
 public struct ClusterMember: Codable, Equatable, Sendable {
     public var memberId: Int

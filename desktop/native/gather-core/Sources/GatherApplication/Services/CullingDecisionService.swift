@@ -57,7 +57,7 @@ public final class CullingDecisionService {
 
     /// TS: PREFERRED_RAW_EXTENSIONS —— RAW 判定只用共享表
     /// PhotoFileTypes.sortedRawExtensions（与 PhotoRepo.rawExtensions、
-    /// preferredRowOrderSQL 里 LIKE 链同源；唯一真相源在 GatherProtocol），
+    /// preferredRowOrderSQL 的后缀判定同源；唯一真相源在 GatherProtocol），
     /// 本文件不另立扩展名表。
     /// 内存态代表行选择为何不能直接调用 SQL 排序，见 assembleAssets 的注释。
     static let preferredRawExtensions: Set<String> = Set(PhotoFileTypes.sortedRawExtensions)

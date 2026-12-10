@@ -280,7 +280,7 @@ struct CullingContractTests {
         ])
         #expect(Set(FaceReviewFlag.allCases.map(\.rawValue)) == [
             "suspect", "low_quality", "small_face",
-            "unresolved_observation", "incompatible_model",
+            "unresolved_observation", "incompatible_model", "system_only_detection",
         ])
     }
 }

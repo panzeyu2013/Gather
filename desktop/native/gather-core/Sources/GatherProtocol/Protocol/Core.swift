@@ -119,9 +119,9 @@ public extension JSONValue {
 /// keywords/descriptive、人脸 bbox、分析指纹等），旧实现每次调用新建
 /// JSONEncoder/JSONDecoder。默认配置下二者没有跨调用可变状态（Foundation 已标
 /// Sendable），复用不改变任何输出字节；损坏输入的抛错/回落语义也不变。
-enum JSONValueCoding {
-    static let encoder = JSONEncoder()
-    static let decoder = JSONDecoder()
+package enum JSONValueCoding {
+    package static let encoder = JSONEncoder()
+    package static let decoder = JSONDecoder()
 }
 
 extension JSONValue {

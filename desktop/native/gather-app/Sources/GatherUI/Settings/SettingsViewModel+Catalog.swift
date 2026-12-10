@@ -80,7 +80,7 @@ extension SettingsViewModel {
             zhDesc: "仅相似度不低于该值的人脸才归为同一人；值越大越严格"
         ),
         SliderSetting(
-            key: "default_min_samples", min: 1, max: 20, step: 1, isInteger: true, defaultValue: 2,
+            key: "default_min_samples", min: 2, max: 20, step: 1, isInteger: true, defaultValue: 2,
             zhLabel: "最小样本数",
             zhDesc: "一个人至少出现 N 张照片才形成聚类"
         ),
@@ -102,11 +102,6 @@ extension SettingsViewModel {
             key: "face_core_quality", min: 0, max: 1, step: 0.05, isInteger: false, defaultValue: 0.35,
             zhLabel: "核心点质量门槛",
             zhDesc: "质量低于此值的人脸不能带动聚类（只可能被并入），0 = 不设限；调高可减少模糊/侧脸造成的误聚"
-        ),
-        SliderSetting(
-            key: "face_core_retry_min_samples", min: 1, max: 10, step: 1, isInteger: true, defaultValue: 2,
-            zhLabel: "二遍最小样本数",
-            zhDesc: "首遍漏掉的小簇在二遍中恢复；小于 2 视为关闭"
         ),
         SliderSetting(
             key: "face_match_margin", min: 0, max: 0.2, step: 0.005, isInteger: false, defaultValue: 0.01,
@@ -252,6 +247,16 @@ extension SettingsViewModel {
             ),
         ]),
         SettingGroup(id: "face", titleZh: "人脸模型", fields: [
+            SettingField(
+                key: SettingsKey.faceAnalysisBackend.rawValue, type: .select([
+                    SelectOption(value: FaceAnalysisBackend.visionCoreML.rawValue, labelZh: "Vision + Core ML"),
+                    SelectOption(value: FaceAnalysisBackend.macOS.rawValue, labelZh: "macOS 系统分析（27 或更新版本）"),
+                    SelectOption(value: FaceAnalysisBackend.fused.rawValue, labelZh: "融合检测（macOS 27 或更新版本）"),
+                    SelectOption(value: FaceAnalysisBackend.automatic.rawValue, labelZh: "自动选择"),
+                ]),
+                zhLabel: "人脸分析引擎",
+                zhDesc: "下次分析时生效。默认使用 Vision + Core ML。自动选择会在系统引擎可用时融合检测，系统引擎不可用时使用 Vision + Core ML。"
+            ),
             SettingField(
                 key: "face_embedding_model_path", type: .text,
                 zhLabel: "专用人脸模型路径",

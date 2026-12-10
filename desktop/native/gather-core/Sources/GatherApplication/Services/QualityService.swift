@@ -8,7 +8,7 @@
 // 移植差异说明（均为有意取舍）：
 // - TS 的图片管线（imageService.getThumbnail(512) + sharp greyscale raw）经注入的
 //   imageProvider 接入，产出与 sharp(raw) 等价的灰度像素网格（1 字节/像素）+ 宽高；
-//   默认实现走 RAWDecoder.getThumbnail + CoreGraphics 灰度重编码（macOS），
+//   默认实现走 RAWDecoder + CoreGraphics 灰度绘制（macOS），
 //   与 TS 语义对齐；测试注入 fake 避免真解码慢路径。
 // - stat 经 statProvider 注入（TS 无此接缝，用 node:fs 直读）；错误消息透传
 //   String(describing:) 对齐 TS error.message 语义。
@@ -117,7 +117,7 @@ private func regionPixels(
 public final class QualityService: @unchecked Sendable {
     /// TS: MODEL_ID / MODEL_VERSION。
     public static let modelId = "technical-quality"
-    public static let modelVersion = "2"
+    public static let modelVersion = "3"
     /// TS: ANALYZE_CONCURRENCY —— 解码/stat/像素计算的并发窗口。
     public static let analyzeConcurrency = 6
     /// TS: IN_CHUNK_SIZE —— IN 列表分块，避免 SQLite 变量上限。
@@ -174,12 +174,11 @@ public final class QualityService: @unchecked Sendable {
         return (size: Int64(s.st_size), mtimeMs: mtimeMs)
     }
 
-    /// 默认图像提供者：RAWDecoder.getThumbnail(512) → JPEG → CoreGraphics 灰度
-    /// 像素网格（等价 sharp(buffer).greyscale().raw()）。
+    /// Default analysis input is an oriented, grayscale pixel grid.
     public static func defaultImageProvider(path: String, maxDimension: Int) async throws -> (pixels: [UInt8], width: Int, height: Int) {
         #if canImport(ImageIO)
-        let decoded = try RAWDecoder.getThumbnail(path: path, size: maxDimension)
-        guard let grayscale = grayscalePixels(jpeg: decoded.buffer) else {
+        let image = try RAWDecoder.getAnalysisImage(path: path, maxDimension: maxDimension)
+        guard let grayscale = grayscalePixels(image: image) else {
             throw QualityServiceError.noAssetFile
         }
         return grayscale
@@ -529,28 +528,23 @@ private struct FaceBox {
 }
 
 #if canImport(ImageIO)
-/// JPEG 数据 → 设备灰度像素网格（sharp .greyscale().raw() 等价物）。
-private func grayscalePixels(jpeg: Data) -> (pixels: [UInt8], width: Int, height: Int)? {
-    guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
-          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+/// Render in device gray with a top-down pixel layout.
+private func grayscalePixels(image: CGImage) -> (pixels: [UInt8], width: Int, height: Int)? {
     let width = image.width
     let height = image.height
     var pixels = [UInt8](repeating: 0, count: width * height)
-    guard let colorSpace = CGColorSpaceCreateDeviceGray() as CGColorSpace?,
-          let context = CGContext(
-              data: &pixels,
-              width: width,
-              height: height,
-              bitsPerComponent: 8,
-              bytesPerRow: width,
-              space: colorSpace,
-              bitmapInfo: CGImageAlphaInfo.none.rawValue
-          ) else { return nil }
-    context.interpolationQuality = .high
-    // 翻转坐标系：内存第 0 行 = 图像顶部（sharp raw 的 top-down 行序）。
-    context.translateBy(x: 0, y: CGFloat(height))
-    context.scaleBy(x: 1, y: -1)
-    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-    return (pixels, width, height)
+    let rendered = pixels.withUnsafeMutableBytes { buffer in
+        guard let context = CGContext(
+            data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return false }
+        context.interpolationQuality = .high
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: 1, y: -1)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return true
+    }
+    return rendered ? (pixels, width, height) : nil
 }
 #endif

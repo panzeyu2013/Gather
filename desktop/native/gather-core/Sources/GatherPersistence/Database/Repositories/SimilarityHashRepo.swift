@@ -1,11 +1,16 @@
 // desktop/native/gather-core/Sources/GatherPersistence/Database/Repositories/SimilarityHashRepo.swift
-// WP3b-2：similarity_hashes 读写下沉。
-//
-// 三个消费者（SimilarityService 的 analyze/recluster、DuplicateService 的视觉去重、
-// IndexerService 的内容变更失效）此前各写各的内联 SQL：同一 UPSERT 曾出现三份。
-// 这里收敛成唯一实现，SQL 逐字保留（冲突目标仍是
-// idx_similarity_hashes_session_photo），事务仍由调用方通过 TransactionRunner 提供。
+// 版本化哈希与旧快照分开保存。现行分析只复用同一提取配置和源文件的产物。
 import Foundation
+
+/// Identity of the pixel extraction and dHash algorithm used by the persisted hash.
+public enum SimilarityHashProfile {
+    public static let canonicalDimension = 256
+    public static let canonical = value(maxDimension: canonicalDimension)
+
+    public static func value(maxDimension: Int) -> String {
+        "dhash64.imageio-gray9x8-v1.\(maxDimension)"
+    }
+}
 
 /// similarity_hashes 行（analyze 的 size/mtime 复用判定）。
 public struct SimilarityHashRecord: Equatable, Sendable {
@@ -29,19 +34,25 @@ public struct SimilarityHashWrite: Equatable, Sendable {
     public let hashHex: String
     public let fileSize: Int
     public let fileMtimeMs: Double
+    public let profile: String?
+    public let assetFileId: String?
 
     public init(
         sessionId: String,
         photoId: String,
         hashHex: String,
         fileSize: Int,
-        fileMtimeMs: Double
+        fileMtimeMs: Double,
+        profile: String? = nil,
+        assetFileId: String? = nil
     ) {
         self.sessionId = sessionId
         self.photoId = photoId
         self.hashHex = hashHex
         self.fileSize = fileSize
         self.fileMtimeMs = fileMtimeMs
+        self.profile = profile
+        self.assetFileId = assetFileId
     }
 }
 
@@ -89,11 +100,23 @@ public final class SimilarityHashRepo {
         self.connection = connection
     }
 
-    /// 会话的全部 hash 行（含 size/mtime，供复用判定）。
-    public func getRecords(sessionId: String) throws -> [SimilarityHashRecord] {
-        try connection.prepare(
-            "SELECT photo_id, hash_hex, file_size, file_mtime_ms FROM similarity_hashes WHERE session_id = ?"
-        ).query([.text(sessionId)]).map { row in
+    /// 当前照片的同一提取配置下的全部已知哈希。nil 专用于旧结果的阈值重聚类。
+    public func getRecords(sessionId: String, profile: String? = nil) throws -> [SimilarityHashRecord] {
+        let rows: [DBRow]
+        if let profile {
+            rows = try connection.prepare("""
+                SELECT h.photo_id, h.hash_hex, h.file_size, h.file_mtime_ms
+                FROM photos p
+                JOIN similarity_hash_artifacts h
+                  ON h.photo_id = p.id AND h.profile = ? AND h.asset_file_id IS p.asset_file_id
+                WHERE p.session_id = ?
+                """).query([.text(profile), .text(sessionId)])
+        } else {
+            rows = try connection.prepare("""
+                SELECT photo_id, hash_hex, file_size, file_mtime_ms FROM similarity_hashes WHERE session_id = ?
+                """).query([.text(sessionId)])
+        }
+        return rows.map { row in
             SimilarityHashRecord(
                 photoId: row[0].textValue ?? "",
                 hashHex: row[1].textValue ?? "",
@@ -104,11 +127,22 @@ public final class SimilarityHashRepo {
     }
 
     /// 会话的 photo_id → hash_hex（recluster 用的窄投影）。
-    public func getHashMap(sessionId: String) throws -> [String: String] {
+    public func getHashMap(sessionId: String, profile: String? = nil) throws -> [String: String] {
+        let rows: [DBRow]
+        if let profile {
+            rows = try connection.prepare("""
+                SELECT h.photo_id, h.hash_hex
+                FROM photos p
+                JOIN similarity_hash_artifacts h ON \(Self.currentPhotoMatch)
+                WHERE p.session_id = ? AND p.status <> 'missing'
+                """).query([.text(profile), .text(sessionId)])
+        } else {
+            rows = try connection.prepare(
+                "SELECT photo_id, hash_hex FROM similarity_hashes WHERE session_id = ?"
+            ).query([.text(sessionId)])
+        }
         var map: [String: String] = [:]
-        let rows = try connection.prepare(
-            "SELECT photo_id, hash_hex FROM similarity_hashes WHERE session_id = ?"
-        ).query([.text(sessionId)])
+        map.reserveCapacity(rows.count)
         for row in rows {
             guard let photoId = row[0].textValue, let hash = row[1].textValue else { continue }
             map[photoId] = hash
@@ -116,9 +150,24 @@ public final class SimilarityHashRepo {
         return map
     }
 
+    /// Used by queries joining current stored artifacts to photos with these aliases.
+    static let currentPhotoMatch = """
+        h.photo_id = p.id AND h.profile = ? AND h.asset_file_id IS p.asset_file_id
+        AND (p.checksum_file_size = 0 OR (
+            h.file_size = p.checksum_file_size AND h.file_mtime_ms = p.checksum_file_mtime_ms
+        ))
+        """
+
     /// 批量 UPSERT（调用方事务内；语句只准备一次）。
     /// 冲突目标与唯一索引一致：ON CONFLICT(session_id, photo_id) DO UPDATE。
     public func upsert(_ rows: [SimilarityHashWrite]) throws {
+        let legacy = rows.filter { $0.profile == nil }
+        let versioned = rows.filter { $0.profile != nil }
+        try upsertLegacy(legacy)
+        try upsertArtifacts(versioned)
+    }
+
+    private func upsertLegacy(_ rows: [SimilarityHashWrite]) throws {
         guard !rows.isEmpty else { return }
         let statement = try connection.prepare("""
             INSERT INTO similarity_hashes
@@ -137,6 +186,35 @@ public final class SimilarityHashRepo {
         }
     }
 
+    private func upsertArtifacts(_ rows: [SimilarityHashWrite]) throws {
+        guard !rows.isEmpty else { return }
+        let statement = try connection.prepare("""
+            INSERT INTO similarity_hash_artifacts
+              (photo_id, profile, asset_file_id, hash_hex, file_size, file_mtime_ms)
+            SELECT p.id, ?, p.asset_file_id, ?, ?, ?
+            FROM photos p
+            WHERE p.id = ? AND p.session_id = ? AND p.asset_file_id IS ?
+              AND (p.checksum_file_size = 0 OR (
+                  p.checksum_file_size = ? AND p.checksum_file_mtime_ms = ?
+              ))
+            ON CONFLICT(photo_id, profile) DO UPDATE SET
+              asset_file_id = excluded.asset_file_id,
+              hash_hex = excluded.hash_hex,
+              file_size = excluded.file_size,
+              file_mtime_ms = excluded.file_mtime_ms
+            """)
+        for row in rows {
+            guard let profile = row.profile else { continue }
+            let size = DBValue.int(Int64(row.fileSize))
+            let mtime = DBValue.real(row.fileMtimeMs)
+            _ = try statement.run([
+                .text(profile), .text(row.hashHex), size, mtime,
+                .text(row.photoId), .text(row.sessionId),
+                row.assetFileId.map(DBValue.text) ?? .null, size, mtime,
+            ])
+        }
+    }
+
     /// 会话内有 asset_file_id 的照片（reuse 的 JOIN 左侧）。
     public func getPhotoAssetFileIds(sessionId: String) throws -> [PhotoAssetFileRef] {
         try connection.prepare(
@@ -148,15 +226,28 @@ public final class SimilarityHashRepo {
     }
 
     /// 按 asset 文件分块批量读 reuse 候选（分块由调用方控制，与旧实现同口径）。
-    public func getReuseCandidates(assetFileIds: [String]) throws -> [SimilarityHashCandidate] {
+    public func getReuseCandidates(
+        assetFileIds: [String], profile: String? = nil
+    ) throws -> [SimilarityHashCandidate] {
         guard !assetFileIds.isEmpty else { return [] }
         let placeholders = assetFileIds.map { _ in "?" }.joined(separator: ", ")
-        let rows = try connection.prepare("""
-            SELECT h.id AS hash_id, h.photo_id, h.hash_hex, h.file_size, h.file_mtime_ms, p.asset_file_id
-            FROM similarity_hashes h
-            JOIN photos p ON h.photo_id = p.id
-            WHERE p.asset_file_id IN (\(placeholders))
-          """).query(assetFileIds.map { .text($0) })
+        let rows: [DBRow]
+        if let profile {
+            rows = try connection.prepare("""
+                SELECT p.rowid, h.photo_id, h.hash_hex, h.file_size, h.file_mtime_ms, p.asset_file_id
+                FROM photos p
+                JOIN similarity_hash_artifacts h
+                  ON h.photo_id = p.id AND h.profile = ? AND h.asset_file_id IS p.asset_file_id
+                WHERE p.asset_file_id IN (\(placeholders))
+                """).query([.text(profile)] + assetFileIds.map(DBValue.text))
+        } else {
+            rows = try connection.prepare("""
+                SELECT h.id, h.photo_id, h.hash_hex, h.file_size, h.file_mtime_ms, p.asset_file_id
+                FROM similarity_hashes h
+                JOIN photos p ON h.photo_id = p.id
+                WHERE p.asset_file_id IN (\(placeholders))
+                """).query(assetFileIds.map(DBValue.text))
+        }
         return rows.compactMap { row in
             guard let assetFileId = row[5].textValue else { return nil }
             return SimilarityHashCandidate(
@@ -172,10 +263,15 @@ public final class SimilarityHashRepo {
 
     /// 按 photo_id 批量删除（IndexerService 的内容变更失效；调用方事务内）。
     public func deleteByPhotoIds(_ photoIds: [String]) throws {
-        guard !photoIds.isEmpty else { return }
-        let placeholders = photoIds.map { _ in "?" }.joined(separator: ", ")
-        _ = try connection.prepare(
-            "DELETE FROM similarity_hashes WHERE photo_id IN (\(placeholders))"
-        ).run(photoIds.map { .text($0) })
+        for chunk in photoIds.chunked(by: 400) {
+            let placeholders = chunk.map { _ in "?" }.joined(separator: ", ")
+            let params = chunk.map(DBValue.text)
+            _ = try connection.prepare(
+                "DELETE FROM similarity_hashes WHERE photo_id IN (\(placeholders))"
+            ).run(params)
+            _ = try connection.prepare(
+                "DELETE FROM similarity_hash_artifacts WHERE photo_id IN (\(placeholders))"
+            ).run(params)
+        }
     }
 }

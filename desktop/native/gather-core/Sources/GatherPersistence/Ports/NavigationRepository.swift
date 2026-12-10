@@ -5,11 +5,14 @@ import Foundation
 public protocol NavigationRepository {
     func listGroups(sessionId: String) throws -> [NavigationGroupRow]
     func captureRows(sessionId: String) throws -> [NavigationCaptureRow]
+    func catalogIndexSeq(sessionId: String) throws -> Int?
     func cachedFingerprint(sessionId: String) throws -> String?
     func replaceGroup(sessionId: String, groupId: String, with groups: [NavigationGroupWrite]) throws
     func mergeGroups(sessionId: String, groupIds: [String], into group: NavigationGroupWrite) throws
-    func manualGroups(sessionId: String) throws -> [(type: String, photoIdsJSON: String)]
-    func replaceAutomaticGroups(sessionId: String, groups: [NavigationGroupWrite]) throws
+    func replaceAutomaticGroups(
+        sessionId: String, indexSeq: Int?, fingerprint: String,
+        build: ([NavigationCaptureRow], [(type: String, photoIdsJSON: String)]) throws -> [NavigationGroupWrite]
+    ) throws
 }
 
 extension NavigationRepo: NavigationRepository {}

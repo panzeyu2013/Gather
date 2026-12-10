@@ -36,4 +36,10 @@ public enum FaceIdentityPolicy {
         guard let parsed = try? JSONValue.parse(analysisSignature) else { return "" }
         return parsed["embeddingSpec"]?.stringValue ?? ""
     }
+
+    public static func needsDetectorCorroboration(analysisSignature: String) -> Bool {
+        guard analysisSignature.contains("\"detectionSource\""),
+              let parsed = try? JSONValue.parse(analysisSignature) else { return false }
+        return parsed["detectionSource"]?.stringValue == "systemOnly"
+    }
 }

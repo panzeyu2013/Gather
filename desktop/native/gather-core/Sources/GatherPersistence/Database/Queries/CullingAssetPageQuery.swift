@@ -87,6 +87,12 @@ public final class CullingAssetPageQuery {
         cursor: CullingPageCursor?,
         limit: Int
     ) throws -> (rows: [PhotoPageRow], cursor: CullingPageCursor?) {
+        if scope == .all, sort == .importOrder {
+            let keys = try VisibleAssetPageKeys.page(
+                connection: connection, sessionId: sessionId, after: cursor?.rowId, limit: limit)
+            let groups = keys.map { (gid: $0.gid, firstRowid: $0.firstRowid, sortKey: DBValue.int($0.firstRowid)) }
+            return try makePage(groups: groups, sessionId: sessionId, sort: sort, limit: limit)
+        }
         let base: (sql: String, params: [DBValue?])
         switch scope {
         case .all:
@@ -131,11 +137,12 @@ public final class CullingAssetPageQuery {
         }
 
         // triage 排序/过滤只认当前门控代；未接入门控的调用方保持历史 JOIN 行为。
-        var triageJoin = ""
+        let isTriageSort = sort == .triageConfidenceAsc
+        var triageGate = ""
         var joinParams: [DBValue?] = []
-        if let fingerprint = filter.triageFingerprint,
+        if isTriageSort, let fingerprint = filter.triageFingerprint,
            let policyVersion = filter.triagePolicyVersion {
-            triageJoin = " AND t.input_fingerprint = ? AND t.policy_version = ?"
+            triageGate = " AND t.input_fingerprint = ? AND t.policy_version = ?"
             joinParams = [.text(fingerprint), .text(policyVersion)]
         }
         var inner = """
@@ -143,14 +150,14 @@ public final class CullingAssetPageQuery {
                    MIN(p.rowid) AS first_rowid,
                    \(sortExpression) AS sort_key
             FROM photos p
-            LEFT JOIN photo_metadata_cache c ON c.photo_id = p.id
-            LEFT JOIN triage_suggestions t
-              ON t.photo_id = p.id AND t.session_id = p.session_id \(triageJoin)
             """
-        if scope == .filtered {
+        inner += "\n" + queryJoins(
+            filter: scope == .filtered ? filter : nil,
+            metadataSort: sort.keyKind == .date || sort == .ratingDesc)
+        if isTriageSort {
             inner += "\n" + """
-                LEFT JOIN culling_decisions d
-                  ON d.session_id = p.session_id AND d.photo_id = p.id
+                LEFT JOIN triage_suggestions t
+                  ON t.photo_id = p.id AND t.session_id = p.session_id \(triageGate)
                 """
         }
         inner += "\nWHERE \(base.sql)\nGROUP BY gid"
@@ -178,6 +185,13 @@ public final class CullingAssetPageQuery {
         let groups = grouped.map {
             (gid: $0[0].textValue ?? "", firstRowid: $0[1].intValue ?? 0, sortKey: $0[2])
         }
+        return try makePage(groups: groups, sessionId: sessionId, sort: sort, limit: limit)
+    }
+
+    private func makePage(
+        groups: [(gid: String, firstRowid: Int64, sortKey: DBValue)], sessionId: String,
+        sort: CullingSort, limit: Int
+    ) throws -> (rows: [PhotoPageRow], cursor: CullingPageCursor?) {
         let rows = try loadAssetRows(
             sessionId: sessionId,
             groups: groups.map { (gid: $0.gid, firstRowid: $0.firstRowid) }
@@ -222,8 +236,7 @@ public final class CullingAssetPageQuery {
         let row = try connection.prepare("""
             SELECT COUNT(DISTINCT COALESCE(NULLIF(p.asset_id, ''), p.id))
             FROM photos p
-            LEFT JOIN culling_decisions d ON d.session_id = p.session_id AND d.photo_id = p.id
-            LEFT JOIN photo_metadata_cache c ON c.photo_id = p.id
+            \(queryJoins(filter: filter))
             WHERE \(whereClause.sql)
           """).get(whereClause.params)
         return Int(row?[0].intValue ?? 0)
@@ -276,9 +289,7 @@ public final class CullingAssetPageQuery {
         let sql = """
             SELECT p.id
             FROM photos p
-            LEFT JOIN photo_metadata_cache c ON c.photo_id = p.id
-            LEFT JOIN culling_decisions d
-              ON d.session_id = p.session_id AND d.photo_id = p.id
+            \(queryJoins(filter: scope == .filtered ? filter : nil))
             WHERE \(base.sql) AND \(preferredRowPredicate())
             ORDER BY p.rowid
             LIMIT ?
@@ -294,6 +305,17 @@ public final class CullingAssetPageQuery {
     }
 
     // MARK: - 谓词（原 CullingDecisionService 内联拼接）
+
+    private func queryJoins(filter: CullingPageFilter?, metadataSort: Bool = false) -> String {
+        var joins: [String] = []
+        if metadataSort || filter?.ratings?.isEmpty == false || filter?.colorLabels?.isEmpty == false {
+            joins.append("LEFT JOIN photo_metadata_cache c ON c.photo_id = p.id")
+        }
+        if filter?.unreviewedOnly == true || filter?.decisions?.isEmpty == false {
+            joins.append("LEFT JOIN culling_decisions d ON d.session_id = p.session_id AND d.photo_id = p.id")
+        }
+        return joins.joined(separator: "\n")
+    }
 
     /// TS: loadAssetRows —— 取给定资产组的全部行（分块，SQLite 参数上限内）。
     private func loadAssetRows(

@@ -60,6 +60,20 @@ struct SettingsServiceTests {
         #expect(harness.service.getAll()["face_decode_concurrency"] == "4")
     }
 
+    @Test(arguments: FaceAnalysisBackend.allCases)
+    func savedFaceAnalysisEngineOverridesNewDefault(_ engine: FaceAnalysisBackend) throws {
+        let harness = try makeHarness()
+        let key = SettingsKey.faceAnalysisBackend
+        #expect(harness.service.string(key) == "vision-coreml")
+        #expect(try harness.repo.get(key: key.rawValue) == nil)
+
+        try harness.service.set(key.rawValue, value: engine.rawValue)
+        let reopened = SettingsService(repo: harness.repo)
+        #expect(reopened.string(key) == engine.rawValue)
+        #expect(reopened.getAll()[key.rawValue] == engine.rawValue)
+        #expect(try harness.repo.get(key: key.rawValue)?.value == engine.rawValue)
+    }
+
     // TS: set 未知 key 抛 "Unknown setting key: <key>"。
     @Test func setUnknownKeyThrows() throws {
         let harness = try makeHarness()
@@ -226,7 +240,8 @@ struct SettingsServiceTests {
         // 默认值取其此前的调用点硬编码值（行为不变，只是从此可写）。
         // Wave3 / task-21：导出后命令钩子两个键（模板 + 超时）→ 75。
         // Wave5 batch3 / task-19：导入预设 + 最近使用两个键 → 77。
-        #expect(defaults.count == 76)
+        #expect(defaults.count == 77)
+        #expect(defaults["face_analysis_backend"] == "vision-coreml")
         #expect(defaults["output.deliveryRoot"] == "")
         #expect(defaults["grid_default_sort"] == "import")
         #expect(defaults["grid_density"] == "m")
@@ -241,7 +256,7 @@ struct SettingsServiceTests {
         #expect(defaults["face_match_margin"] == "0.01")
         // 增量聚类默认开（"1"；界面下拉的推荐项同值）。
         #expect(defaults["face_incremental_clustering"] == "1")
-        // 嵌入模型键默认空 = 内置 Vision 特征（不强制用户准备模型文件）。
+        // 空路径使用随应用分发的 SFace。
         #expect(defaults["face_embedding_model_path"] == "")
         #expect(defaults["face_embedding_model_version"] == "")
         #expect(defaults["lazy_checksum"] == "true")

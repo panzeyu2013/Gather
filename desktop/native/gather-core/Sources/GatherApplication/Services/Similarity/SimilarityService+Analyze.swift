@@ -67,7 +67,9 @@ extension SimilarityService {
 
             if signal.aborted { return }
 
-            let existingHashes = try hashes.getRecords(sessionId: sessionId)
+            let previewMaxDimension = min(2048, max(64, settings.int(.similarityPreviewMaxDimension)))
+            let hashProfile = SimilarityHashProfile.value(maxDimension: previewMaxDimension)
+            let existingHashes = try hashes.getRecords(sessionId: sessionId, profile: hashProfile)
 
             // 文件统计优先取自索引扫描（checksum_file_size / mtime），完整分析
             // 不再逐照片 stat（SSD 1-3s、网络卷数分钟）；只有未索引照片落盘。
@@ -85,17 +87,20 @@ extension SimilarityService {
             for row in existingHashes {
                 guard let stat = sourceStats[row.photoId],
                       stat.size == row.fileSize,
-                      abs(stat.mtimeMs - row.fileMtimeMs) < 1 else { continue }
+                      stat.mtimeMs == row.fileMtimeMs else { continue }
                 existingHashMap[row.photoId] = row.hashHex
             }
-            _ = try Self.reuseSimilarityHashes(
-                hashes: hashes,
-                transactions: transactions,
-                sessionId: sessionId,
-                photos: snapshot.photos,
-                sourceStats: sourceStats,
-                existingHashMap: &existingHashMap
-            )
+            if existingHashMap.count < snapshot.photos.count {
+                _ = try Self.reuseSimilarityHashes(
+                    hashes: hashes,
+                    transactions: transactions,
+                    sessionId: sessionId,
+                    photos: snapshot.photos,
+                    sourceStats: sourceStats,
+                    existingHashMap: &existingHashMap,
+                    profile: hashProfile
+                )
+            }
 
             let uncachedPhotos = snapshot.photos.filter { existingHashMap[$0.id] == nil }
             if !uncachedPhotos.isEmpty {
@@ -103,61 +108,50 @@ extension SimilarityService {
 
                 onProgress?(0, uncachedPhotos.count, "similarity.hash")
 
-                let decodeBatchSize = min(32, max(1, settings.int(.similarityDecodeConcurrency)))
-                let previewMaxDimension = min(2048, max(64, settings.int(.similarityPreviewMaxDimension)))
+                let concurrency = min(32, max(1, settings.int(.similarityDecodeConcurrency)))
+                try await withThrowingTaskGroup(of: SimilarityHashWrite?.self) { group in
+                    var pending = uncachedPhotos.makeIterator()
+                    var completed = 0
+                    var writes: [SimilarityHashWrite] = []
+                    writes.reserveCapacity(concurrency)
 
-                var offset = 0
-                while offset < uncachedPhotos.count {
-                    if signal.aborted { return }
-                    let batch = Array(uncachedPhotos[offset..<min(offset + decodeBatchSize, uncachedPhotos.count)])
-                    offset += decodeBatchSize
-
-                    var insertRows: [SimilarityHashWrite] = []
-                    // 审计 P1-性能：批内并发解码（batch 大小即
-                    // similarity_decode_concurrency 设置，4 默认）。此前
-                    // for-await 顺序解码，10 万张有效并发 = 1。RAWDecoder
-                    // 走 ImageIO 线程安全，sourceStats 只读并发访问安全。
-                    typealias DecodeResult = (photoId: String, pixels: [UInt8]?, stat: (size: Int, mtimeMs: Double)?)
-                    let results = await withTaskGroup(
-                        of: DecodeResult.self,
-                        returning: [DecodeResult].self
-                    ) { group in
-                        for photo in batch {
-                            group.addTask { [thumbnailProvider, sourceStats] in
-                                let pixels = await thumbnailProvider(photo.filepath, previewMaxDimension)
-                                return (photo.id, pixels, sourceStats[photo.id])
-                            }
-                        }
-                        var all: [DecodeResult] = []
-                        all.reserveCapacity(batch.count)
-                        for await result in group {
-                            all.append(result)
-                        }
-                        return all
-                    }
-                    for result in results {
-                        guard let pixels = result.pixels, let stat = result.stat else { continue }
-                        let hash = DHash.compute(pixels9x8: pixels)
-                        existingHashMap[result.photoId] = hash
-                        insertRows.append(SimilarityHashWrite(
-                            sessionId: sessionId, photoId: result.photoId, hashHex: hash,
-                            fileSize: stat.size, fileMtimeMs: stat.mtimeMs
-                        ))
-                    }
-                    if signal.aborted { return }
-                    if !insertRows.isEmpty {
-                        // 每批一个事务（与旧实现同边界），语句由 Repo 准备一次。
-                        try transactions.transaction {
-                            try hashes.upsert(insertRows)
+                    func submit(_ group: inout ThrowingTaskGroup<SimilarityHashWrite?, any Error>) {
+                        guard !signal.aborted, let photo = pending.next() else { return }
+                        let stat = sourceStats[photo.id]
+                        group.addTask { [thumbnailProvider] in
+                            guard !signal.aborted, let stat,
+                                  let pixels = await thumbnailProvider(photo.filepath, previewMaxDimension)
+                            else { return nil }
+                            return SimilarityHashWrite(
+                                sessionId: sessionId, photoId: photo.id,
+                                hashHex: DHash.compute(pixels9x8: pixels),
+                                fileSize: stat.size, fileMtimeMs: stat.mtimeMs,
+                                profile: hashProfile, assetFileId: photo.assetFileId)
                         }
                     }
-                    onProgress?(
-                        min(offset, uncachedPhotos.count),
-                        uncachedPhotos.count,
-                        "similarity.hash"
-                    )
+                    for _ in 0..<min(concurrency, uncachedPhotos.count) { submit(&group) }
+                    while let result = try await group.next() {
+                        if signal.aborted {
+                            group.cancelAll()
+                            return
+                        }
+                        // 每个完成的解码立即让出名额，落库仍按固定数量提交。
+                        submit(&group)
+                        completed += 1
+                        if let result {
+                            existingHashMap[result.photoId] = result.hashHex
+                            writes.append(result)
+                        }
+                        guard completed.isMultiple(of: concurrency) || completed == uncachedPhotos.count
+                        else { continue }
+                        if !writes.isEmpty {
+                            try transactions.transaction { try hashes.upsert(writes) }
+                            writes.removeAll(keepingCapacity: true)
+                        }
+                        onProgress?(completed, uncachedPhotos.count, "similarity.hash")
+                    }
                 }
-
+                if signal.aborted { return }
                 onProgress?(uncachedPhotos.count, uncachedPhotos.count, "similarity.hash-done")
             }
 
@@ -182,7 +176,6 @@ extension SimilarityService {
             )
             if signal.aborted { throw JobCancelledError() }
 
-            onProgress?(entries.count, entries.count, "similarity.cluster-done")
 
             let pathMap = Dictionary(uniqueKeysWithValues: snapshot.photos.map { ($0.id, $0.filepath) })
             let built = buildStoredResult(
@@ -192,7 +185,9 @@ extension SimilarityService {
                 threshold: threshold,
                 minGroupSize: minGroupSize,
                 groupingMode: groupingMode,
-                precomputed: false
+                precomputed: false,
+                hashProfile: hashProfile,
+                indexSeq: snapshot.indexSeq
             )
 
             // 结果 + 簇状态单事务原子写（§4.2 修复）：不再出现「结果已替换、
@@ -202,8 +197,11 @@ extension SimilarityService {
                 threshold: threshold,
                 minGroupSize: minGroupSize,
                 built: built,
-                stateUpdate: decision.stateUpdate
+                stateUpdate: decision.stateUpdate,
+                expectedIndexSeq: snapshot.indexSeq,
+                signal: signal
             )
+            onProgress?(entries.count, entries.count, "similarity.cluster-done")
             runStatus = "ok"
 
             // 邻域阈值档 best-effort：同一批 hash 再聚几次很便宜，失败/取消
@@ -216,6 +214,9 @@ extension SimilarityService {
                     threshold: threshold,
                     minGroupSize: minGroupSize,
                     groupingMode: groupingMode,
+                    hashProfile: hashProfile,
+                    indexSeq: snapshot.indexSeq,
+                    expectedIndexSeq: snapshot.indexSeq,
                     signal: signal,
                     onProgress: onProgress
                 )

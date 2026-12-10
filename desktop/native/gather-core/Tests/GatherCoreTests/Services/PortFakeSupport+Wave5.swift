@@ -218,6 +218,8 @@ final class PortFakeNavigationRepo: NavigationRepository {
         return captures
     }
 
+    func catalogIndexSeq(sessionId: String) throws -> Int? { 0 }
+
     func cachedFingerprint(sessionId: String) throws -> String? {
         cachedFingerprintCalls.append(sessionId)
         return fingerprint
@@ -233,12 +235,12 @@ final class PortFakeNavigationRepo: NavigationRepository {
         throw Wave5FakeUnimplemented.path("NavigationRepository.mergeGroups")
     }
 
-    func manualGroups(sessionId: String) throws -> [(type: String, photoIdsJSON: String)] {
+    func replaceAutomaticGroups(
+        sessionId: String, indexSeq: Int?, fingerprint: String,
+        build: ([NavigationCaptureRow], [(type: String, photoIdsJSON: String)]) throws -> [NavigationGroupWrite]
+    ) throws {
         manualGroupsCalls.append(sessionId)
-        return manualGroupRows
-    }
-
-    func replaceAutomaticGroups(sessionId: String, groups: [NavigationGroupWrite]) throws {
+        let groups = try build(captures, manualGroupRows)
         replaceAutomaticGroupsCalls.append("\(sessionId)/\(groups.count)")
         throw Wave5FakeUnimplemented.path("NavigationRepository.replaceAutomaticGroups")
     }

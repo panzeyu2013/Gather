@@ -99,6 +99,7 @@ public enum FaceReviewFlag: String, Codable, CaseIterable, Equatable, Sendable {
     case smallFace = "small_face"
     case unresolvedObservation = "unresolved_observation"
     case incompatibleModel = "incompatible_model"
+    case systemOnlyDetection = "system_only_detection"
 }
 
 public struct FaceReviewItem: Codable, Equatable, Sendable {

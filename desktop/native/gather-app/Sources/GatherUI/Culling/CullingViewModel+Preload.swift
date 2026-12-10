@@ -241,16 +241,13 @@ extension CullingViewModel {
             path: path,
             memoryHit: { key in PhotoThumbnailCache.image(for: key) != nil },
             diskHit: { path, size, preview in
-                ThumbnailDiskCache.data(path: path, size: size, preview: preview) != nil
+                ThumbnailDiskCache.contains(path: path, size: size, preview: preview)
             })
     }
 
     /// 在**主线程外**计算近邻/远邻/下一张的缓存未命中集合（perf-ui task-17）。
     ///
-    /// 旧实现在 MainActor 上逐条 `isViewerPreviewCached`：磁盘探针会 stat + 读整张
-    /// 预览 JPEG（baseDimension 2560，可达数 MB）并 touch mtime，一次翻片最多 5 条
-    /// ⇒ 主线程同步 I/O。内存 NSCache 与 ThumbnailDiskCache 都自带锁，可安全在
-    /// 后台查询；查询结果只用于"要不要预热"，跳过与否不影响正确性。
+    /// 磁盘探针只查文件属性。实际展示时再读取 JPEG 并更新使用时间。
     nonisolated static func computePreloadMisses(
         near: [CullingPreloadCandidate],
         far: [CullingPreloadCandidate],
@@ -262,7 +259,7 @@ extension CullingViewModel {
                     path: path,
                     memoryHit: { key in PhotoThumbnailCache.image(for: key) != nil },
                     diskHit: { p, s, preview in
-                        ThumbnailDiskCache.data(path: p, size: s, preview: preview) != nil
+                        ThumbnailDiskCache.contains(path: p, size: s, preview: preview)
                     })
             }
             return (

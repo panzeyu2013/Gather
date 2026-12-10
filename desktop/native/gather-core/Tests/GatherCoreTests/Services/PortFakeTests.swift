@@ -368,7 +368,7 @@ struct PortFakeSimilarityServiceTests {
         )
 
         #expect(result.ungrouped.map(\.path) == ["/p1.jpg"])
-        #expect(transactions.transactionCount == 1)
+        #expect(transactions.transactionCount == 2) // input snapshot and atomic publication
         #expect(similarityRepo.replaceCalls == 1)
         #expect(similarityRepo.lastReplaceThreshold == 10)
         #expect(clusterStateRepo.deleteCalls == 1)

@@ -91,69 +91,25 @@ struct AITriageFacePlan: Equatable {
 /// 边界（与任务一致）：
 /// - 复用现有 job 类型 duplicate.scan（JobService）与现有 navigation.analyze（NavigationAPI；
 ///   该命令没有 job 类型，不新增 job 类型）；
-/// - 已有近期成功结果/已有组则跳过，不重算、不重复入队；
-/// - 有界等待（默认 60s：poll 预算的一小段），超时只停止等待、**不取消** job；
-/// - 任一步失败只记录原因并继续（初审不能被分组拖停）；不自动应用分组建议。
+/// - 重复组按目录版本复用，导航服务校验完整输入指纹；
+/// - 有界等待只停止等待，分组失败仍允许生成建议。
 struct AITriageGroupArtifactsCoordinator: Sendable {
-    /// duplicate.scan 的决策（纯判定，测试直接驱动）。
-    enum DuplicatePlan: Equatable, Sendable {
-        /// 近期成功：直接跳过，不重复入队。
-        case recentSuccess
-        /// 会话已有活跃 job：复用它并做有界等待（不重复入队）。
-        case waitActive(String)
-        /// 无结果/无活跃：入队并做有界等待。
-        case enqueue
-    }
-
     struct Dependencies: Sendable {
+        var hasCurrentDuplicates: @Sendable (String) throws -> Bool
         var listJobs: @Sendable () throws -> [AnalysisJobData]
         var enqueueDuplicateScan: @Sendable (String) throws -> AnalysisJobData
-        /// 有界等待：超时抛错但**不取消** job（与 quality 等待同一语义）。
         var waitDuplicateScan: @Sendable (String, Int64) async throws -> Void
-        var hasNavigationGroups: @Sendable (String) throws -> Bool
         var analyzeNavigation: @Sendable (String) async throws -> Void
-        var now: @Sendable () -> Date
         var log: @Sendable (String) -> Void
     }
 
     let deps: Dependencies
-    /// 有界等待预算：任务要求"poll 预算的一小段"，默认 60s；超时只停止等待。
-    let duplicateWaitTimeoutMs: Int64
-    /// 近期成功窗口：默认 15 分钟内的成功结果视为已就绪，避免重复 dHash 扫描。
-    let recentSuccessWindow: TimeInterval
+    var duplicateWaitTimeoutMs: Int64 = 60_000
 
-    init(
-        deps: Dependencies,
-        duplicateWaitTimeoutMs: Int64 = 60_000,
-        recentSuccessWindow: TimeInterval = 15 * 60
-    ) {
-        self.deps = deps
-        self.duplicateWaitTimeoutMs = duplicateWaitTimeoutMs
-        self.recentSuccessWindow = recentSuccessWindow
-    }
-
-    /// 纯判定：活跃 job 优先复用；近期成功跳过；其余入队。
-    ///
-    /// finishedAt 不可解析（旧行/空）时视为"不可判定近期"→ 重跑：宁可多扫一次，
-    /// 也不能把没有组的旧结果当作已就绪（否则 triage 又退化到硬技术信号）。
-    static func duplicatePlan(
-        jobs: [AnalysisJobData],
-        sessionId: String,
-        now: Date,
-        recentWindow: TimeInterval
-    ) -> DuplicatePlan {
-        let scans = jobs
-            .filter { $0.type == .duplicateScan && $0.scopeId == sessionId }
-            .sorted { $0.createdAt < $1.createdAt }
-        if let active = scans.last(where: { Self.isActive($0.status) }) {
-            return .waitActive(active.id)
-        }
-        if let succeeded = scans.last(where: { $0.status == .succeeded }),
-           let finished = Self.parseTimestamp(succeeded.finishedAt),
-           now.timeIntervalSince(finished) <= recentWindow {
-            return .recentSuccess
-        }
-        return .enqueue
+    static func activeDuplicateJob(_ jobs: [AnalysisJobData], sessionId: String) -> AnalysisJobData? {
+        jobs.filter {
+            $0.type == .duplicateScan && $0.scopeId == sessionId && Self.isActive($0.status)
+        }.max { $0.createdAt < $1.createdAt }
     }
 
     static func isActive(_ status: AnalysisJobStatus) -> Bool {
@@ -163,100 +119,42 @@ struct AITriageGroupArtifactsCoordinator: Sendable {
         }
     }
 
-    static func parseTimestamp(_ raw: String) -> Date? {
-        guard !raw.isEmpty else { return nil }
-        // 形式：ISO8601（测试夹具为 "2026-11-11T00:00:00Z"；持久行可能带毫秒）。
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: raw) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: raw)
-    }
-
-    /// 准备分组产物。不抛错：所有失败收敛成 .failed(reason)，交给 pipeline 记日志并继续。
     func run(sessionId: String) async -> AITriageGroupArtifactsOutcome {
         var performed = false
         var failureReason: String?
-
-        // 1) duplicate.scan：与 navigation 互不影响（前者失败不阻止后者）。
+        let scope = "ai.auto-triage session=\(sessionId)"
         do {
-            let jobs = try deps.listJobs()
-            switch Self.duplicatePlan(
-                jobs: jobs,
-                sessionId: sessionId,
-                now: deps.now(),
-                recentWindow: recentSuccessWindow
-            ) {
-            case .recentSuccess:
-                deps.log("ai.auto-triage session=\(sessionId)"
-                    + " groups.duplicate=skip reason=recent-success")
-            case .waitActive(let jobId):
-                performed = true
-                deps.log("ai.auto-triage session=\(sessionId)"
-                    + " groups.duplicate=wait-active job=\(jobId)")
-                do {
-                    try await deps.waitDuplicateScan(jobId, duplicateWaitTimeoutMs)
-                    deps.log("ai.auto-triage session=\(sessionId)"
-                        + " groups.duplicate=ready job=\(jobId)")
-                } catch {
-                    failureReason = "duplicate-wait: \(error)"
-                    deps.log("ai.auto-triage session=\(sessionId)"
-                        + " groups.duplicate=failed job=\(jobId) reason=\(error)")
-                }
-            case .enqueue:
-                performed = true
-                do {
-                    let job = try deps.enqueueDuplicateScan(sessionId)
-                    deps.log("ai.auto-triage session=\(sessionId)"
-                        + " groups.duplicate=enqueued job=\(job.id)")
-                    do {
-                        try await deps.waitDuplicateScan(job.id, duplicateWaitTimeoutMs)
-                        deps.log("ai.auto-triage session=\(sessionId)"
-                            + " groups.duplicate=ready job=\(job.id)")
-                    } catch {
-                        failureReason = "duplicate-wait: \(error)"
-                        deps.log("ai.auto-triage session=\(sessionId)"
-                            + " groups.duplicate=failed job=\(job.id) reason=\(error)")
-                    }
-                } catch {
-                    failureReason = "duplicate-enqueue: \(error)"
-                    deps.log("ai.auto-triage session=\(sessionId)"
-                        + " groups.duplicate=failed reason=enqueue: \(error)")
-                }
-            }
-        } catch {
-            failureReason = "duplicate-list: \(error)"
-            deps.log("ai.auto-triage session=\(sessionId)"
-                + " groups.duplicate=failed reason=list: \(error)")
-        }
-
-        // 2) navigation.analyze：已有组不重算；无 job 类型，直接调用现有 API。
-        do {
-            if try deps.hasNavigationGroups(sessionId) {
-                deps.log("ai.auto-triage session=\(sessionId)"
-                    + " groups.navigation=skip reason=already-exists")
+            if try deps.hasCurrentDuplicates(sessionId) {
+                deps.log("\(scope) groups.duplicate=skip reason=current-catalog")
             } else {
                 performed = true
-                do {
-                    try await deps.analyzeNavigation(sessionId)
-                    deps.log("ai.auto-triage session=\(sessionId)"
-                        + " groups.navigation=analyzed")
-                } catch {
-                    failureReason = failureReason ?? "navigation: \(error)"
-                    deps.log("ai.auto-triage session=\(sessionId)"
-                        + " groups.navigation=failed reason=\(error)")
+                let job: AnalysisJobData
+                if let active = try Self.activeDuplicateJob(deps.listJobs(), sessionId: sessionId) {
+                    job = active
+                    deps.log("\(scope) groups.duplicate=wait-active job=\(job.id)")
+                } else {
+                    job = try deps.enqueueDuplicateScan(sessionId)
+                    deps.log("\(scope) groups.duplicate=enqueued job=\(job.id)")
                 }
+                try await deps.waitDuplicateScan(job.id, duplicateWaitTimeoutMs)
+                guard try deps.hasCurrentDuplicates(sessionId) else { throw GroupAnalysisInputsChanged() }
+                deps.log("\(scope) groups.duplicate=ready job=\(job.id)")
             }
         } catch {
-            failureReason = failureReason ?? "navigation-check: \(error)"
-            deps.log("ai.auto-triage session=\(sessionId)"
-                + " groups.navigation=failed reason=check: \(error)")
+            failureReason = "duplicate: \(error)"
+            deps.log("\(scope) groups.duplicate=failed reason=\(error)")
         }
 
-        guard let failureReason else {
-            return performed ? .enqueued : .alreadyReady
+        do {
+            try await deps.analyzeNavigation(sessionId)
+            deps.log("\(scope) groups.navigation=analyzed")
+        } catch {
+            failureReason = failureReason ?? "navigation: \(error)"
+            deps.log("\(scope) groups.navigation=failed reason=\(error)")
         }
-        return .failed(failureReason)
+
+        if let failureReason { return .failed(failureReason) }
+        return performed ? .enqueued : .alreadyReady
     }
 }
 

@@ -7,18 +7,10 @@ public protocol FaceRepository {
     func getObservations(_ sessionId: String) throws -> [FaceObservationRow]
     func countsByPhoto(sessionId: String, photoIds: [String]) throws -> [String: Int]
     func getAnalysisStates(_ sessionId: String) throws -> [String: FaceAnalysisState]
-    func reuseObservationsForAssetFile(
-        sessionId: String,
+    func reusableObservationsForAssetFile(
         targets: [FaceReuseTarget],
         analysisSignature: String
-    ) throws -> [String: ReuseResult]
-    func reuseObservationsForAssetFile(
-        sessionId: String,
-        photoId: String,
-        sourceFileSize: Int64,
-        sourceFileMtimeMs: Double,
-        analysisSignature: String
-    ) throws -> ReuseResult
+    ) throws -> [String: [FaceObservationInput]]
     func upsertAnalysisState(
         sessionId: String,
         photoId: String,
@@ -39,6 +31,7 @@ public protocol FaceRepository {
     ) throws -> [Int64]
     func saveClusters(sessionId: String, clusters: [FaceClusterInput]) throws -> [Int64]
     func getClusters(_ sessionId: String, includeMembers: Bool) throws -> [FaceClusterRow]
+    func getBoundClusters(_ sessionId: String) throws -> [FaceClusterRow]
     func getClusterMatchRows(sessionId: String, clusterIds: [Int64]) throws -> [FaceRepo.FaceClusterMatchRow]
     func getClusterSessionId(_ clusterId: Int64) throws -> String?
     func getClusterMemberEmbeddings(_ clusterId: Int64) throws -> [ClusterMemberEmbedding]
@@ -104,6 +97,9 @@ public extension FaceRepository {
         try getClusters(sessionId, includeMembers: false)
     }
 
+    func getBoundClusters(_ sessionId: String) throws -> [FaceClusterRow] {
+        try getClusters(sessionId, includeMembers: true).filter { $0.binding != nil }
+    }
 }
 
 extension FaceRepo: FaceRepository {}

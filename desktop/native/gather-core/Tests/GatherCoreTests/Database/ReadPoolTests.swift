@@ -69,6 +69,32 @@ struct ReadPoolTests {
         #expect(after?[0].intValue == 2, "提交后池读可见")
     }
 
+    @Test("一组读取固定在同一个 WAL 快照，写连接仍可提交")
+    func readSnapshotAcrossCommit() throws {
+        let path = try makeTempPath()
+        defer { cleanup(path) }
+        let connection = try DBConnection(path: path, readPoolSize: 1)
+        let writer = try DBConnection(path: path)
+        try writer.exec("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1)")
+        try connection.withReadSnapshot { reader in
+            #expect(try reader.prepare("SELECT COUNT(*) FROM t").get()?[0].intValue == 1)
+            try writer.exec("INSERT INTO t VALUES (2)")
+            try reader.withReadSnapshot { nested in
+                let count = try nested.prepare("SELECT COUNT(*) FROM t").get()?[0].intValue
+                #expect(count == 1)
+            }
+        }
+        #expect(try connection.prepare("SELECT COUNT(*) FROM t").get()?[0].intValue == 2)
+
+        try connection.transaction {
+            try connection.exec("INSERT INTO t VALUES (3)")
+            try connection.withReadSnapshot { reader in
+                let count = try reader.prepare("SELECT COUNT(*) FROM t").get()?[0].intValue
+                #expect(count == 3)
+            }
+        }
+    }
+
     @Test("事务线程内 SELECT 仍读己写（走写连接）")
     func inTransactionReadSeesOwnWrite() throws {
         let conn = try DBConnection(path: ":memory:")

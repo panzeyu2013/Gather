@@ -72,6 +72,12 @@ public final class FaceKeywordingViewModel: SessionPageModel {
     public internal(set) var progressTotal = 0
     public internal(set) var progressPhase = "face.detecting"
     private(set) public var modelsMissing = false
+    private var analysisBackend: FaceAnalysisBackend = .defaultBackend
+    var systemAnalysisSelected: Bool { analysisBackend == .macOS }
+    var systemEngineUnsupported: Bool {
+        if #available(macOS 27.0, *) { return false }
+        return analysisBackend == .macOS || analysisBackend == .fused
+    }
     /// 部分失败可见警示：status == "done" 但 encodingFailures > 0（有脸没编码成功，
     /// 下次分析自动重试）——不得显示成"一切正常"（对抗审查新增高风险）。
     public internal(set) var encodingFailureWarning: LocalizedText?
@@ -327,11 +333,12 @@ public final class FaceKeywordingViewModel: SessionPageModel {
 
     private func refreshModelsStatus() async {
         do {
-            // Swift 使用 Vision 检测和随应用分发的 CoreML 身份模型。
-            // 缺少打包资产或自定义路径失效时显示真实缺失状态。
-            modelsMissing = !(try await face.modelsStatus().modelsPresent)
+            let status = try await face.modelsStatus()
+            modelsMissing = !status.modelsPresent
+            analysisBackend = FaceAnalysisBackend(rawValue: status.provider) ?? .defaultBackend
         } catch {
             modelsMissing = false
+            analysisBackend = .visionCoreML
         }
     }
 

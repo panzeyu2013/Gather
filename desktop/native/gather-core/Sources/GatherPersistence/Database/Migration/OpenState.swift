@@ -1,7 +1,7 @@
 // desktop/native/gather-core/Sources/GatherPersistence/Database/Migration/OpenState.swift
 // Database.open 的库状态判定（当前 schema 唯一）。
 //
-// 三态：empty / current / incompatible。旧版本（含重置前发布过的 user_version 2…5）
+// 已发布的精确 v1 列形可添加派生分析表。旧版本（含重置前发布过的 user_version 2…5）
 // 不再迁移，默认 fail closed；只有显式 resetPolicy 才归档重建，未来版本永远 fail closed。
 import Foundation
 import GatherProtocol
@@ -11,6 +11,8 @@ enum OpenState: Sendable, Equatable {
     case empty
     /// user_version == current 且列形/指纹一致。
     case current
+    /// 发布过的 v1 列形，尚无版本化哈希和分组状态表。
+    case needsAnalysisArtifacts
     /// 其余一律不兼容：非 SQLite / V0 有表 / 旧版本 / 更高版本 / 形态不符 / 版本读不出。
     case incompatible(CorruptReason)
 }
@@ -71,9 +73,13 @@ enum SchemaInspector {
             }
 
             if version == SchemaCurrent.userVersion {
-                let issue = try shapeIssue(
-                    connection, expecting: SchemaCurrent.shape)
-                if let issue {
+                let shape = try SchemaShapeReader.read(connection)
+                if shape.fingerprint == SchemaCurrent.preAnalysisArtifactsFingerprint {
+                    return .needsAnalysisArtifacts
+                }
+                let issues = SchemaCurrent.shape.issues(against: shape)
+                if !issues.isEmpty {
+                    let issue = issues.joined(separator: "；")
                     GatherLogger.log(
                         "schema_shape_mismatch path=\(path) user_version=\(version) issue=\(issue)",
                         level: .warn
@@ -123,13 +129,5 @@ enum SchemaInspector {
             throw DatabaseError.schema("读取 sqlite_master 表数无结果")
         }
         return Int(raw)
-    }
-
-    static func shapeIssue(
-        _ connection: DBConnection,
-        expecting expectation: SchemaShapeExpectation
-    ) throws -> String? {
-        let issues = expectation.issues(against: try SchemaShapeReader.read(connection))
-        return issues.isEmpty ? nil : issues.joined(separator: "；")
     }
 }

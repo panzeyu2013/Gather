@@ -113,7 +113,10 @@ public final class TriageService {
 
     /// 当前输入指纹 + 策略版本（生成/应用/摘要共用，保证三者永远同一口径）。
     public func gate(sessionId: String) throws -> TriageSuggestionGate {
-        let policy = self.policy
+        try gate(sessionId: sessionId, policy: policy)
+    }
+
+    private func gate(sessionId: String, policy: TriagePolicy) throws -> TriageSuggestionGate {
         let fingerprint = try repository.fingerprint(
             sessionId: sessionId,
             policyVersion: policy.version,
@@ -157,7 +160,7 @@ public final class TriageService {
         serialize.lock()
         defer { serialize.unlock() }
         let policy = self.policy
-        let currentGate = try gate(sessionId: sessionId)
+        let currentGate = try gate(sessionId: sessionId, policy: policy)
         // 人工已决策的资产不再保留建议行：即使指纹未变（manual 不进指纹），
         // “generate 不建行”也必须在下次生成时落地，而不是靠 UI 过滤。
         try transactions.transaction {
@@ -167,6 +170,7 @@ public final class TriageService {
         // 全部候选都已被人工决策（或无照片）：清空旧行，避免 `stale` 永远为真。
         if eligible == 0 {
             try transactions.transaction {
+                guard try gate(sessionId: sessionId) == currentGate else { throw TriageServiceError.stale }
                 try repository.replaceSuggestions(sessionId: sessionId, suggestions: [])
             }
             invalidateGateCache()
@@ -216,6 +220,7 @@ public final class TriageService {
         }
 
         try transactions.transaction {
+            guard try gate(sessionId: sessionId) == currentGate else { throw TriageServiceError.stale }
             try repository.replaceSuggestions(sessionId: sessionId, suggestions: suggestions)
         }
         invalidateGateCache()

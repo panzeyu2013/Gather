@@ -29,6 +29,7 @@ public struct FaceEncodeResult: Equatable, Sendable {
     /// 落库到 face_observations.model_id/model_version）。
     public let modelId: String
     public let modelVersion: String
+    public let detectionSource: FaceDetectionSource
 
     public init(
         bbox: [Double],
@@ -40,7 +41,8 @@ public struct FaceEncodeResult: Equatable, Sendable {
         captureQuality: Double? = nil,
         aligned: Bool = false,
         modelId: String = FaceEncoder.modelId,
-        modelVersion: String = FaceEncoder.modelVersion
+        modelVersion: String = FaceEncoder.modelVersion,
+        detectionSource: FaceDetectionSource = .vision
     ) {
         self.bbox = bbox
         self.confidence = confidence
@@ -52,6 +54,7 @@ public struct FaceEncodeResult: Equatable, Sendable {
         self.aligned = aligned
         self.modelId = modelId
         self.modelVersion = modelVersion
+        self.detectionSource = detectionSource
     }
 }
 
@@ -107,7 +110,9 @@ public enum FaceEncoder {
         confidenceThreshold: Double = 0.5,
         maxDetections: Int = 100,
         embeddingDim: Int = 512,
-        embedder: FaceEmbeddingProvider? = nil
+        embedder: FaceEmbeddingProvider? = nil,
+        nmsThreshold: Double = 0.4,
+        systemFaces: [SystemFace] = []
     ) throws -> FaceEncodeBatch {
         guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
             let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
@@ -115,7 +120,7 @@ public enum FaceEncoder {
         }
         return try encodeFacesDetailed(
             in: image, confidenceThreshold: confidenceThreshold, maxDetections: maxDetections,
-            embeddingDim: embeddingDim, embedder: embedder)
+            embeddingDim: embeddingDim, embedder: embedder, nmsThreshold: nmsThreshold, systemFaces: systemFaces)
     }
 
     /// 编码 CGImage 中的人脸（供上层复用已解码像素）。
@@ -140,60 +145,48 @@ public enum FaceEncoder {
         confidenceThreshold: Double = 0.5,
         maxDetections: Int = 100,
         embeddingDim: Int = 512,
-        embedder: FaceEmbeddingProvider? = nil
+        embedder: FaceEmbeddingProvider? = nil,
+        nmsThreshold: Double = 0.4,
+        systemFaces: [SystemFace] = []
     ) throws -> FaceEncodeBatch {
+        let detections = try VisionFaceDetector.detect(
+            image: image, confidence: confidenceThreshold, nmsThreshold: nmsThreshold, limit: maxDetections,
+            systemFaces: systemFaces)
+        guard !detections.isEmpty else { return FaceEncodeBatch(faces: [], encodeFailures: 0) }
         let embedder = try embedder ?? FaceEmbeddingModelFactory.make(modelPath: "", modelVersion: "")
-        let width = CGFloat(image.width)
-        let height = CGFloat(image.height)
-
-        // 1. 检测人脸 + 关键点（VNDetectFaceLandmarksRequest 的 results 同时含 bbox 与 landmarks）。
-        let detectRequest = VNDetectFaceLandmarksRequest()
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        do {
-            try handler.perform([detectRequest])
-        } catch {
-            throw FaceEncoderError.visionRequestFailed(error.localizedDescription)
-        }
-        let observations = detectRequest.results ?? []
-
-        // 1b. 人脸采集质量（可选）：独立请求，失败不影响检测主路径。
-        var captureObservations: [VNFaceObservation] = []
         let captureRequest = VNDetectFaceCaptureQualityRequest()
-        if (try? handler.perform([captureRequest])) != nil {
-            captureObservations = captureRequest.results ?? []
+        captureRequest.inputFaceObservations = detections.map {
+            VNFaceObservation(requestRevision: VNDetectFaceLandmarksRequest.currentRevision, boundingBox: $0.sourceBox)
         }
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        let captureObservations = (try? handler.perform([captureRequest])) != nil
+            ? captureRequest.results ?? [] : []
 
         var results: [FaceEncodeResult] = []
         var encodeFailures = 0
-        for observation in observations {
-            let confidence = Double(observation.confidence)
-            guard confidence >= confidenceThreshold else { continue }
+        for detection in detections {
+            try Task.checkCancellation()
+            let observation = detection.observation
+            let detectionImage = detection.image
+            let systemOnly = detection.source == .systemOnly
+            // The system API publishes neither detection confidence nor a comparable score.
+            let confidence = systemOnly ? 0 : Double(observation.confidence)
 
             let box = observation.boundingBox
+            let width = CGFloat(detectionImage.width)
+            let height = CGFloat(detectionImage.height)
             let pixelX = box.origin.x * width
             let pixelY = (1.0 - box.origin.y - box.size.height) * height
             let pixelW = box.size.width * width
             let pixelH = box.size.height * height
             let cropRect = CGRect(x: pixelX, y: pixelY, width: pixelW, height: pixelH)
                 .intersection(CGRect(x: 0, y: 0, width: width, height: height))
-            guard cropRect.width >= 1, cropRect.height >= 1 else { continue }
-            let bboxCrop = image.cropping(to: cropRect)
-
-            // 2. 5 点对齐 → 112×112（关键点缺失时回退 bbox 裁剪）。
-            guard let alignment = FaceAligner.align(
-                image,
+            guard cropRect.width >= 1, cropRect.height >= 1, let alignment = FaceAligner.align(
+                detectionImage,
                 observation: observation,
                 size: alignedFaceSize,
-                bboxCrop: bboxCrop
-            ) else { continue }
-
-            // 3. 对齐区域嵌入（默认 Vision feature print；可注入 CoreML 专用模型，见 EmbeddingModel）。
-            // 失败必须计数而不是静默丢脸：上层据此判断"这张照片编码全失败"（不写 analysis_state、
-            // 保留旧观测与簇），否则模型故障会被当成"没有脸"。
-            let embedding: [Double]
-            do {
-                embedding = try embedder.embed(alignedFace: alignment.crop)
-            } catch {
+                bboxCrop: detectionImage.cropping(to: cropRect)
+            ) else {
                 encodeFailures += 1
                 continue
             }
@@ -201,33 +194,50 @@ public enum FaceEncoder {
             let faceSizePx = Double(min(cropRect.width, cropRect.height))
             let rollDegrees = alignment.rollDegrees
             let captureQuality = FaceQuality.captureQuality(
-                for: box,
+                for: detection.sourceBox,
                 among: captureObservations
             )
-            let quality = FaceQuality.composite(
+            let baseQuality = FaceQuality.composite(
                 confidence: confidence,
                 faceSizePx: faceSizePx,
                 rollDegrees: rollDegrees,
                 captureQuality: captureQuality
             )
+            let sizeReliability = min(1, faceSizePx / 64)
+            let alignmentReliability = alignment.geometry.usedLandmarks ? 1.0 : 0.45
+            let quality = baseQuality * sizeReliability * alignmentReliability
+            // Seeded landmarks can describe a non-face when given a false box.
+            // Keep a weak candidate visible; only a usable aligned crop gets a vector.
+            let embedding: [Double]
+            if systemOnly && (!alignment.geometry.usedLandmarks || faceSizePx < 24 || (captureQuality ?? 0) < 0.12) {
+                embedding = []
+            } else {
+                do {
+                    embedding = try embedder.embed(alignedFace: alignment.crop)
+                    guard embedding.count == embedder.spec.dimension,
+                          embedding.allSatisfy(\.isFinite),
+                          embedding.contains(where: { $0 != 0 }) else { throw FaceEncoderError.invalidEmbedding }
+                } catch {
+                    encodeFailures += 1
+                    continue
+                }
+            }
+            let sourceBox = detection.sourceBox
 
             results.append(FaceEncodeResult(
-                bbox: [Double(box.origin.x),
-                       Double(1.0 - box.origin.y - box.size.height),
-                       Double(box.size.width),
-                       Double(box.size.height)],
+                bbox: [Double(sourceBox.minX), Double(1.0 - sourceBox.maxY),
+                       Double(sourceBox.width), Double(sourceBox.height)],
                 confidence: confidence,
                 embedding: embedding,
-                quality: quality,
+                quality: systemOnly ? min(0.34, quality) : quality,
                 faceSizePx: faceSizePx,
                 rollDegrees: rollDegrees,
                 captureQuality: captureQuality,
                 aligned: alignment.geometry.usedLandmarks,
                 modelId: embedder.spec.modelId,
-                modelVersion: embedder.spec.modelVersion
+                modelVersion: embedder.spec.modelVersion,
+                detectionSource: detection.source
             ))
-            // 上限按"检测到并尝试编码"的脸计（含失败），否则模型故障时会白跑整张图。
-            if results.count + encodeFailures >= maxDetections { break }
         }
         return FaceEncodeBatch(faces: results, encodeFailures: encodeFailures)
     }

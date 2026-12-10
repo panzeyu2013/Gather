@@ -3,7 +3,7 @@
 // 版本号递增、连续增量计数、收敛间隔到期后的全量重聚类、阈值变化与 sequential
 // 模式的退化路径。
 //
-// 夹具策略：为照片预置 checksum 尺寸/mtime 与 similarity_hashes 行，使 analyze
+// 夹具策略：为照片预置 checksum 尺寸/mtime 与版本化哈希行，使 analyze
 // 走 hash 复用路径（不触碰真实文件与解码），从而精确控制哈希与分量结构。
 
 import Foundation
@@ -50,19 +50,17 @@ private func addPhotoWithHash(_ db: DBConnection, _ id: String, hash: String) th
     _ = try db.prepare("UPDATE photos SET checksum_file_size = 100, checksum_file_mtime_ms = 1000 WHERE id = ?")
         .run([.text(id)])
     _ = try db.prepare("""
-        INSERT INTO similarity_hashes (session_id, photo_id, hash_hex, file_size, file_mtime_ms)
+        INSERT INTO similarity_hash_artifacts (photo_id, profile, hash_hex, file_size, file_mtime_ms)
         VALUES (?, ?, ?, 100, 1000)
-      """).run([.text(sessionId), .text(id), .text(hash)])
+      """).run([.text(id), .text(SimilarityHashProfile.canonical), .text(hash)])
 }
 
 private func updateHash(_ db: DBConnection, _ id: String, hash: String) throws {
-    _ = try db.prepare("UPDATE similarity_hashes SET hash_hex = ? WHERE session_id = ? AND photo_id = ?")
-        .run([.text(hash), .text(sessionId), .text(id)])
+    _ = try db.prepare("UPDATE similarity_hash_artifacts SET hash_hex = ? WHERE photo_id = ? AND profile = ?")
+        .run([.text(hash), .text(id), .text(SimilarityHashProfile.canonical)])
 }
 
 private func removePhoto(_ db: DBConnection, _ id: String) throws {
-    _ = try db.prepare("DELETE FROM similarity_hashes WHERE session_id = ? AND photo_id = ?")
-        .run([.text(sessionId), .text(id)])
     _ = try db.prepare("DELETE FROM photos WHERE id = ?").run([.text(id)])
 }
 

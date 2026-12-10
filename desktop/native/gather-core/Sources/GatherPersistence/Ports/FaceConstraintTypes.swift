@@ -76,12 +76,13 @@ public struct FaceReviewMemberRow: Sendable, Equatable {
     public let faceSizePx: Double
     public let modelId: String
     public let modelVersion: String
+    public let needsDetectorCorroboration: Bool
 
     public init(
         clusterId: Int64, clusterLabel: String, memberId: Int64, photoId: String,
         photoPath: String, bbox: [Double], confidence: Double, observationId: Int64?,
         embedding: [Float], quality: Double, faceSizePx: Double,
-        modelId: String, modelVersion: String
+        modelId: String, modelVersion: String, needsDetectorCorroboration: Bool = false
     ) {
         self.clusterId = clusterId
         self.clusterLabel = clusterLabel
@@ -96,6 +97,7 @@ public struct FaceReviewMemberRow: Sendable, Equatable {
         self.faceSizePx = faceSizePx
         self.modelId = modelId
         self.modelVersion = modelVersion
+        self.needsDetectorCorroboration = needsDetectorCorroboration
     }
 }
 

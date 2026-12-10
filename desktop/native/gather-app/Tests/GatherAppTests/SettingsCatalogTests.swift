@@ -29,6 +29,18 @@ struct SettingsCatalogTests {
         #expect(unknown.isEmpty, "设置界面引用了未知键（写入会被拒）：\(unknown)")
     }
 
+    @Test("Face settings lead with Vision and expose every saved engine choice")
+    func faceAnalysisEngineOptions() throws {
+        let key = SettingsKey.faceAnalysisBackend
+        let field = try #require(SettingsViewModel.settingGroups.flatMap(\.fields).first { $0.key == key.rawValue })
+        guard case let .select(options) = field.type else {
+            Issue.record("Face analysis engine must be selectable")
+            return
+        }
+        #expect(options.first?.value == key.defaultValue)
+        #expect(options.map(\.value) == ["vision-coreml", "macos", "fused", "auto"])
+    }
+
     @Test("滑杆默认值与设置默认表逐项一致")
     func sliderDefaultsMatchSettingsDefaults() {
         let defaults = SettingsService.getDefaults()
@@ -49,11 +61,12 @@ struct SettingsCatalogTests {
     func algorithmParametersAreExposed() {
         let keys = Set(uiKeys)
         for expected in [
-            "face_core_quality", "face_core_retry_min_samples", "face_match_margin",
+            "default_min_samples", "face_core_quality", "face_match_margin",
             "face_embedding_model_path", "face_embedding_model_version",
         ] {
             #expect(keys.contains(expected), "算法参数 \(expected) 未在设置界面暴露")
         }
+        #expect(!keys.contains("face_core_retry_min_samples"))
     }
 
     // MARK: - Cut 4 / 4b-2g：动态设置文案的 en 覆盖

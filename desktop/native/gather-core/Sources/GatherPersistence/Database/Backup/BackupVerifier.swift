@@ -58,7 +58,7 @@ public enum BackupVerifier {
         let tableCount = try readTableCount(connection)
         let shape = try SchemaShapeReader.read(connection)
         let issues = SchemaCurrent.shape.issues(against: shape)
-        guard issues.isEmpty else {
+        guard issues.isEmpty || shape.fingerprint == SchemaCurrent.preAnalysisArtifactsFingerprint else {
             throw MaintenanceError.backupVerifyFailed("形状不符：\(issues.joined(separator: "；"))")
         }
         let sha = try FileHasher.sha256File(path)

@@ -64,6 +64,7 @@ public actor FaceInferenceEngine {
     /// 取消：Task 取消传播，取消点在每张图处理前。
     public func analyzeBatch(
         images: [Data],
+        systemFaces: [[SystemFace]]? = nil,
         onProgress: ((current: Int, total: Int)) -> Void = { _ in }
     ) async throws -> [FaceInferenceBatchItem] {
         // 嵌入实例：优先用服务层注入的（与 analysis_signature 同源）；否则按配置解析
@@ -86,10 +87,14 @@ public actor FaceInferenceEngine {
                     confidenceThreshold: config.confidenceThreshold,
                     maxDetections: config.maxDetections,
                     embeddingDim: config.embeddingDim,
-                    embedder: embedder
+                    embedder: embedder,
+                    nmsThreshold: config.nmsThreshold,
+                    systemFaces: systemFaces?.indices.contains(index) == true ? systemFaces?[index] ?? [] : []
                 )
                 item = FaceInferenceBatchItem(
                     observations: batch.faces, encodingFailures: batch.encodeFailures)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 item = FaceInferenceBatchItem(error: "\(error)")
             }

@@ -5,15 +5,15 @@
   "scan": {
     "port_files": 35,
     "ports": 44,
-    "app_sources": 118
+    "app_sources": 120
   },
   "metrics": {
     "ports": 44,
-    "port_methods": 340,
+    "port_methods": 341,
     "ports_without_fake": 16,
     "ports_without_effective_fake": 16,
-    "persistence_public_row_types": 75,
-    "persistence_row_refs_in_application": 45,
+    "persistence_public_row_types": 74,
+    "persistence_row_refs_in_application": 48,
     "dbrow_refs_outside_persistence": 0
   },
   "ports": [
@@ -125,7 +125,7 @@
     {
       "file": "desktop/native/gather-core/Sources/GatherPersistence/Ports/DuplicateRepository.swift",
       "name": "DuplicateRepository",
-      "methods": 19,
+      "methods": 20,
       "has_fake": false,
       "has_effective_fake": false
     },
@@ -424,7 +424,6 @@
       "StackRow",
       "StackMemberRow",
       "DeliveryBaselineRow",
-      "DuplicateVisualHashRow",
       "DuplicateGroupRow",
       "DuplicateMemberRow",
       "FaceClusterConstraintRow",
@@ -447,8 +446,7 @@
       "desktop/native/gather-core/Sources/GatherApplication/Services/CullingService.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/CurationService.swift": 6,
       "desktop/native/gather-core/Sources/GatherApplication/Services/DuplicateService.swift": 1,
-      "desktop/native/gather-core/Sources/GatherApplication/Services/Face/FaceKwService+Analyze.swift": 1,
-      "desktop/native/gather-core/Sources/GatherApplication/Services/Face/FaceKwService+Clusters.swift": 4,
+      "desktop/native/gather-core/Sources/GatherApplication/Services/Face/FaceKwService+Clusters.swift": 7,
       "desktop/native/gather-core/Sources/GatherApplication/Services/Face/FaceKwService+Constraints.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/Face/FaceKwService+Split.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/Face/FaceReviewEngine.swift": 5,
@@ -458,6 +456,7 @@
       "desktop/native/gather-core/Sources/GatherApplication/Services/Maintenance/ExternalMetadataMigrationService.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/Metadata/MetadataDispositionService.swift": 4,
       "desktop/native/gather-core/Sources/GatherApplication/Services/MetadataService.swift": 1,
+      "desktop/native/gather-core/Sources/GatherApplication/Services/NavigationService.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/Semantic/SemanticIndex.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/SessionService.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/Triage/TriageService.swift": 2,

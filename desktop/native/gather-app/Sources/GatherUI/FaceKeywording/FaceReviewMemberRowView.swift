@@ -17,7 +17,9 @@ struct FaceReviewMemberRowView: View {
     private var l10n: L10n { languageStore?.l10n ?? L10n(language: .zhCN) }
 
     private var cohesionText: String {
-        guard item.cohesion >= 0 else { return l10n("未解析") }
+        guard item.cohesion >= 0 else {
+            return l10n(item.flags.contains(.unresolvedObservation) ? "未解析" : "未计算")
+        }
         return String(format: "%.2f", item.cohesion)
     }
 
@@ -104,6 +106,7 @@ struct FaceReviewMemberRowView: View {
         case .smallFace: return l10n("小脸")
         case .unresolvedObservation: return l10n("未解析")
         case .incompatibleModel: return l10n("模型不兼容")
+        case .systemOnlyDetection: return l10n("仅系统检出")
         }
     }
 }

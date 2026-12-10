@@ -10,7 +10,7 @@
 > 已随迁移失效，语义与不变量不变，**原生对应实现位置见下表**（未列条目以
 > `desktop/native/gather-core` / `gather-app` 代码为准）。
 >
-> 当前 schema：1（唯一版本；`SchemaCurrent`，55 表 / 451 列 / 86 索引 / 81 外键）。
+> 当前 schema：1（唯一版本；`SchemaCurrent`，57 表 / 461 列 / 87 索引 / 84 外键）。
 > V1/V2 迁移链已删除：旧版本库默认 fail closed，只有显式 reset 才归档
 > db/-wal/-shm 后重建。下文历史 ADR 中的 schema 33/34/35 是当时版本，不是当前代码版本。
 
@@ -18,7 +18,7 @@
 
 | ADR | Electron 时代路径（已删除） | 原生实现（迁移后） |
 |---|---|---|
-| 005/006 | `desktop/src/main/db/migrations.ts`、`tests/unit/...` | `gather-core/Sources/GatherPersistence/Database/SchemaCurrent.swift`（唯一 DDL；旧迁移链已删除）；fresh/形态校验 `Tests/GatherCoreTests/Database/SchemaCurrentTests.swift`（55 表 / 451 列） |
+| 005/006 | `desktop/src/main/db/migrations.ts`、`tests/unit/...` | `gather-core/Sources/GatherPersistence/Database/SchemaCurrent.swift`（唯一 DDL；旧迁移链已删除）；fresh/形态校验 `Tests/GatherCoreTests/Database/SchemaCurrentTests.swift`（57 表 / 461 列） |
 | 007 | `services/image/disk-cache.ts` | `gather-core/Sources/GatherPersistence/Database/SHA256.swift`（**ImageCache 类已删除**，见 ADR-028；文件已由 ImageCache.swift 更名为 SHA256.swift，仅保留生产在用的哈希工具） |
 | 012/013 | `services/workspace/workspace-status.service.ts` | `gather-core/Sources/GatherApplication/Services/WorkspaceStatusService.swift` |
 | 014 | `ipc/session.ipc.ts`、`services/session/session.service.ts` | `gather-core/Sources/GatherApplication/Services/SessionService.swift` |
@@ -66,9 +66,9 @@
 - 唯一建库入口是 `Database.open(at:)`：新库在单事务内执行
   `SchemaCurrent.createSQL` 并写 `PRAGMA user_version = 1`；打开后自检版本、`foreign_keys`
   与 `foreign_key_check`。
-- 只有两种状态可继续：空库（建库）与当前版本（打开）。旧版本（V1/V2）、更高版本、
-  版本 0 有表、形态不符、非 SQLite 文件一律不兼容，默认 **fail closed**（只抛错、
-  不改文件）；只有显式 `Options.resetPolicy=.renameToIncompatible` 才把
+- 空库会直接建库。对于已发布的 v1 精确列形，在同一事务补充派生分析表并验证当前形状。
+  更高版本、版本 0 有表、未知形态和非 SQLite 文件默认 **fail closed**。显式
+  `Options.resetPolicy=.renameToIncompatible` 可以把
   db/-wal/-shm 一起改名为 `<db>.incompatible-<ts>`（最多保留 3 套），再建新库。
 - 旧迁移链（SchemaCatalog/Snapshot/Migrator/Backup、V1→V2→V3 迁移、370 列补列）
   已全部删除；不得恢复「DDL 在 A 处、补列在 B 处」的第二份 schema 定义。
@@ -76,13 +76,13 @@
 ## ADR-006 Schema 唯一真相源
 
 - 唯一 DDL 真相源是 `gather-core/Sources/GatherPersistence/Database/SchemaCurrent.swift`
-  （55 表 / 451 列 / 86 索引 / 81 外键，一次成型；含 triage_suggestions、
-  face_cluster_constraints 与 P1 下一波的 11 张表）。索引 SQL 文本参与列形指纹，逐字保留。
+  （57 表 / 461 列 / 87 索引 / 84 外键，一次成型；含 triage_suggestions、
+  face_cluster_constraints、P1 下一波的 11 张表及版本化哈希与分组状态）。索引 SQL 文本参与列形指纹。
 - `Tests/GatherCoreTests/Database/SchemaCurrentTests.swift` 校验 fresh 库（直接 exec
-  `SchemaCurrent.createSQL` 与经 `Database.open` 两种路径）同形：版本 1、55 表、
+  `SchemaCurrent.createSQL` 与经 `Database.open` 两种路径）同形：版本 1、57 表、
   无悬空外键、逐表列数与 CHECK 约束不漂移。Schema 变更只改这一份 DDL 并同步计数/指纹。
 - 旧迁移链时代（schema 35）的 schema 快照只作**历史记录**（文件已随归档清理），
-  不参与门禁；当前 schema 以 `SchemaCurrent`（55 表 / user_version=1）为准。
+  不参与门禁；当前 schema 以 `SchemaCurrent`（57 表 / user_version=1）为准。
 
 ---
 
@@ -726,6 +726,51 @@ embedding 直接按 bbox 裁剪（无关键点对齐）、质量分未计算、�
 
 完整实施依据、对照数据和验证边界见 git 历史（原研究报告已清理）。
 
+### 双轨人脸分析（2026-12-10）
+
+未保存「人脸分析引擎」设置时默认使用 Vision + Core ML。macOS 系统分析和融合检测可手动选择。已有设置在升级后继续生效，包括此前保存的自动选择。设置在下一次分析时生效，仅重新聚类使用已保存的观测。
+
+自动模式在 macOS 27 及以上融合 Media Intelligence 与 Vision 的检测候选。系统不可用或服务故障时回退到 Vision + Core ML。单张照片无法准备系统检测预览时，只对该照片使用 Vision，并在下次分析时重试融合。融合与 Vision 路径使用同一个所选 Core ML 模型。
+
+- macOS 系统路径在工作区独立的本地索引内检测、编码和分组。Gather 保存人脸框和分组 ID，索引可重建。系统接口不提供向量或相似度。来自同一照片的多张脸、与多人确认冲突的系统分组会拆为单条候选。
+- Vision + Core ML 路径对高分辨率的小脸场景尝试重叠区域补检，通过五点对齐编码，对过小和只能用框裁剪的人脸降低质量分。每簇同一照片最多贡献一张自动归组的脸，最小样本数按不同照片的核心数执行。候选筛选使用批量的代表向量比较，相近的竞争身份使样本保留在未归组状态。增量分析保留已确认簇的成员范围，新增脸需另行确认。
+- 融合时先用人脸框的交并比和中心位置去重，对同一张脸保留 Vision 的关键点。对仅由系统检出的人脸补定位关键点，可信裁剪再用同一模型编码。仅系统检出的候选至少要与两个不同照片中的核心样本一致，并通过更高的相似度和候选差距门槛，才会进入未确认簇。证据不足的人脸单独待复核，新增样本时重新比对这些候选。这些候选不用于自动建簇、跨工作区身份建议或初审人脸清晰度打分。融合只为未命中观测缓存的照片读取系统检测结果，身份判断由 Gather 完成。
+- 人物名称、确认、拒绝与拆分约束由 Gather 管理。切换后端时按照片与人脸框双向唯一地重新定位人工确认。漏检或匹配有歧义时，保留原人工绑定和照片归属，后续可重新定位。跨工作区复用和模型迁移在一次事务中发布观测和对应的聚类链接。系统单独分组不生成 Core ML 人物库向量。
+
+Vision + Core ML 先按质量和完全链接形成核心簇，再评估有独立样本支持的碎簇。两边各取至多四张覆盖不同外观的核心脸。每张代表脸都需得到对侧支持，且至少有两组互不复用的跨簇匹配。只有通过全部核心成员的矛盾检查并互为唯一优先候选的未确认簇才合并。同图重叠、人工拆分或相互冲突的人物建议阻止自动合并。低质量和待确认的系统候选随后才尝试入簇。增量只评估新增核心触及的簇，核对候选的其他竞争者，并在事务内复用已有簇 ID。
+
+显式选择融合且本次有新检测时，可从已建立的 macOS 索引查询分组。系统框和本地框需要双向唯一匹配，两个核心簇各需有至少两个同一系统实体的独立样本，才能采用较窄的相似度门槛。证据只在本次分析中使用。重新聚类时继续使用存储的本地向量。
+
+使用 `gather-face-benchmarks compare-identities labels.json report.json candidate.mlpackage` 比较内置 SFace 和额外模型。清单的 `labels` 数组包含 `file`、`identity` 和 `split`，可提供原始照片标识 `photo` 及归一化的左上原点 `bbox`。省略 `bbox` 时用整张图作为标注框，适用于已裁出的人脸测试图。清单可设置 `minimumIoU` 与 `targetFalseMatchRate`。工具在身份互斥的 `calibration` 和 `test` 划分上分别校准和验证，各模型共用同一批检测和对齐裁剪。报告记录编码覆盖率、延迟、匹配和聚类计数。
+
+`gather-face-benchmarks calibrate-identities labels.json report.json candidate.mlpackage` 按模型指纹分别搜索相似度阈值、最小样本数、核心质量和竞争差距。人物和原始照片在两个划分间互斥。每个候选分别检查全量和首批 90% 后追加 10% 的误合并对数及占比，均须处于当前 SFace 默认配置的校准预算内。按两种路径中较小的召回增量优先选型，再比较正确配对总数。锁定每个模型的配置后才解码留出照片。召回分母包含漏检或编码失败的标注脸，未能归属到标注的人脸与配对单独统计。单对验证阈值与聚类阈值各自报告。
+
+#### 逐模型校准复测（2026-12-10）
+
+CFP 每人选取第 1、3、5、7 张正脸和第 1、2、4 张侧脸。按 `SHA256("cfp-calibration-2026:<CFP 人物编号>")` 排序后取前 300 人作校准，其余 200 人留出。按图像字节去重后保留 2,097 张校准照和 1,397 张留出照。以 30 点标注派生目标区域。正脸围绕第 19 至 22 点横坐标的上中位数对称扩展，侧脸使用可见点范围，随后两侧各加 6% 宽度、顶部及底部分别加 28% 和 7% 高度并截到图像边界。按 IoU 0.30 和双向唯一匹配关联检测框。EdgeFace‑XS 使用公开权重的 FP32 Core ML 转换，原模型为 `edgeface_xs_gamma_06`，输入为 112×112 RGB，像素值缩放至 [−1, 1]。 [CFP 数据镜像及标注](https://github.com/kayamin/DR-GAN/tree/a8b81a65c1d8ac8f34a71acb5f4e43ddae91f610/cfp-dataset) [EdgeFace 权重来源](https://github.com/otroshi/edgeface/tree/ce86851cfc37979a9cd2558598d0e9bc592cbba3/checkpoints)
+
+每个模型检查 468 组聚类配置。留出集有 4,182 对真实同人照片，1,389 张检出并匹配标注。以应用服务在隔离 SQLite 中先分析 1,257 张、再追加 140 张，最后用存储向量全量重聚类，落库计数和评测工具一致。表中每格为正确同人归组对数与已知异人误合并对数。
+
+| 配置 | 聚类阈值 | 最小样本 | 核心质量 | 竞争差距 | 单对验证阈值 | 全量正确／误合并 | 增量正确／误合并 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SFace 基线 | 0.650 | 2 | 0.35 | 0.01 | — | 556／0 | 564／0 |
+| SFace 校准 | 0.475 | 3 | 0.50 | 0.01 | 0.333 | 1,446／2 | 1,456／2 |
+| EdgeFace‑XS 校准 | 0.825 | 2 | 0.50 | 0.01 | 0.328 | 71／0 | 72／0 |
+
+SFace 校准配置的两对误合并来自同一个含三张侧脸的簇，异人余弦相似度为 0.535 和 0.545，并另有六对涉及未能归属标注的人脸。EdgeFace‑XS 校准配置满足零观测误合并，留出召回低于基线。按误合并和召回联合判断，SFace 基线是本轮满足误合并约束且召回最高的配置。
+
+在同一组 1,939 张 NEF 上逐个用独立 SQLite 运行实际分析入口。首批 1,745 张全量检测与编码，随后追加 194 张。三个配置均检出首批 2,074 条及追加后 2,470 条观测，检测和编码失败数均为零。以下是分析入口单次实测，模型首次加载单独计时。RAW 用于核对耗时、归组规模及缓存行为，准确率以 CFP 留出集标注计算。
+
+| 配置 | 全量（秒） | 追加（秒） | 缓存复跑（毫秒） | 追加后簇数／入簇脸数 |
+| --- | ---: | ---: | ---: | ---: |
+| SFace 基线 | 121.53 | 16.59 | 6.62 | 87／2,306 |
+| SFace 校准 | 122.55 | 16.54 | 6.29 | 45／2,349 |
+| EdgeFace‑XS 校准 | 116.90 | 15.81 | 6.47 | 229／2,110 |
+
+使用 gather-face-benchmarks 对同一批输入记录系统引擎冷、热索引时间，以及 Vision + Core ML 和融合方案的检测来源、分组和待复核候选。判定准确率需要带人物和人脸框标注的素材。
+
+旧版 DBSCAN 的二遍最小样本数仅为历史设置保留。界面以「最小样本数」控制当前聚类。
+
 ## ADR-031：删除未接线的模板域（Template API / Service / Repo，2026-10-24）
 
 状态：已实施。沿用 ADR-028「未接线资产删除而非保留」的裁决口径。
@@ -824,7 +869,10 @@ Repo 方法（约 30 个、跨读/写/事务/CAS）之后，整体端口化的�
 
 状态：已实现。决策：**放弃兼容**，`SchemaCurrent.userVersion = 1`，单版本一次成型，
 无迁移链；`deliveries.target_kind`（sidecar/embedded）与 `output.run` job 类型直接进基线。
-计数 55 表 / 451 列 / 86 索引 / 81 外键（P1 下一波 11 张表 + 修复波补 2 个外键索引与 2 个字段级应用列），指纹见 `SchemaCurrent.expectedShapeFingerprint`。
+该次收敛时的基线为 55 表 / 451 列 / 86 索引 / 81 外键。后续在已发布 v1 的精确形状上
+增加 `similarity_hash_artifacts` 与 `group_analysis_state`。打开时在事务内补建派生表，备份
+只读校验接受升级前后的已知指纹。原哈希继续供旧快照重聚类，新分析按提取配置与源文件身份
+复用哈希，重新生成来源不明的历史哈希。
 
 - 开库默认拒绝不兼容数据。生产启动只归档明确登记的历史版本 2–5。
   同版本形态异常、未知版本和非 SQLite 文件会保留在原路径并返回错误。

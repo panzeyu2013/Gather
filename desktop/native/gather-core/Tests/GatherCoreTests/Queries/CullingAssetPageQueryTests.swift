@@ -12,6 +12,54 @@ import GatherTestSupport
 
 @Suite("CullingAssetPageQuery SQL 边界")
 struct CullingAssetPageQueryBoundaryTests {
+    @Test("导入顺序跨越稀疏会话时仍按首个可见变体翻页")
+    func importOrderAcrossSparseSession() throws {
+        let db = try makeQueryTestDB()
+        try queryInsertSession(db, id: "s")
+        try queryInsertSession(db, id: "other")
+        try queryInsertAsset(db, id: "paired")
+        try queryInsertAsset(db, id: "")
+        try queryInsertPhoto(db, id: "archived", sessionId: "s", assetId: "paired")
+        _ = try db.prepare("UPDATE photos SET archived_at = '2026-01-01' WHERE id = 'archived'").run([])
+        try queryInsertPhoto(db, id: "jpeg", sessionId: "s", assetId: "paired")
+        try queryInsertPhoto(db, id: "legacy-1", sessionId: "s", assetId: "")
+        try queryInsertPhoto(db, id: "raw", sessionId: "s", filepath: "/shots/paired.NEF", assetId: "paired")
+        try queryInsertPhoto(db, id: "legacy-2", sessionId: "s", assetId: "")
+        for i in 1...12 {
+            try queryInsertPhoto(db, id: "other\(i)", sessionId: "other")
+        }
+        try queryInsertPhoto(db, id: "tail", sessionId: "s")
+
+        let query = CullingAssetPageQuery(connection: db)
+        func page(after cursor: CullingPageCursor? = nil, limit: Int) throws
+            -> (rows: [PhotoPageRow], cursor: CullingPageCursor?) {
+            try query.pageSorted(
+                sessionId: "s", scope: .all, filter: .init(), similarity: nil,
+                sort: .importOrder, cursor: cursor, limit: limit)
+        }
+        let first = try page(limit: 2)
+        #expect(first.rows.map(\.id) == ["jpeg", "raw", "legacy-1"])
+        #expect(first.cursor?.rowId == 3)
+        let next = try page(after: first.cursor, limit: 1)
+        #expect(next.rows.map(\.id) == ["legacy-2"])
+        #expect(next.cursor?.rowId == 5)
+        let sparse = try page(after: next.cursor, limit: 1)
+        #expect(sparse.rows.map(\.id) == ["tail"])
+        #expect(try page(after: sparse.cursor, limit: 1).rows.isEmpty)
+
+        let gallery = try PhotoRepo(connection: db).getAssetPage(sessionId: "s", afterFirstRowid: nil, limit: 2)
+        #expect(gallery.rows.map(\.id) == ["jpeg", "legacy-1", "raw"])
+        #expect(gallery.cursor == first.cursor?.rowId)
+        let filter = PhotoFilterQuery(connection: db)
+        let empty = FilterGroup(logic: .and, conditions: [])
+        let descending = try filter.assetPage(
+            sessionId: "s", criteria: empty, afterFirstRowid: nil, limit: 1, descending: true)
+        #expect(descending.rows.map(\.id) == ["tail"])
+        let descendingNext = try filter.assetPage(
+            sessionId: "s", criteria: empty, afterFirstRowid: descending.cursor, limit: 1, descending: true)
+        #expect(descendingNext.rows.map(\.id) == ["legacy-2"])
+    }
+
     @Test("filtered 页取整组变体，游标严格大于首选行 rowid")
     func filteredPageKeepsWholeAssetAndCursor() throws {
         let db = try makeQueryTestDB()

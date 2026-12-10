@@ -137,22 +137,30 @@ public final class PhotoRepo: Sendable {
     /// RAW 变体判定（按文件名扩展名）的**唯一**定义，别名可换。
     /// 整个 OR 链外包一层括号：嵌入 AND/OR 复合表达式时优先级才正确
     /// （CASE WHEN / ORDER BY 单表达式位置本可省略，收敛为一种安全形态）。
+    private static let rawSuffixes = Dictionary(grouping: rawExtensions, by: \.count)
+        .sorted { $0.key < $1.key }
+        .map { (length: $0.key, literals: $0.value.map { "'\($0)'" }.joined(separator: ", ")) }
+
     public static func rawVariantSQL(alias: String) -> String {
-        let clauses = rawExtensions
-            .map { "\(alias).filename LIKE '%\($0)'" }
+        let clauses = rawSuffixes
+            .map { "substr(\(alias).filename, -\($0.length)) COLLATE NOCASE IN (\($0.literals))" }
             .joined(separator: " OR ")
         return "(\(clauses))"
     }
 
     /// 资产组代表行的**唯一**排序规则：RAW 变体优先，其次最小 rowid
-    /// （rowid = 导入顺序 ⇒ 展示顺序稳定）。调用点都按 asset_key 分区，asset 为空时分区只有一行，故先短路省 22 段 LIKE（facet 95→42ms）。
+    /// （rowid = 导入顺序 ⇒ 展示顺序稳定）。asset 为空时短路文件名检查。
     ///
     /// 必须全仓共用：图库全局查询（FilterEngine.filterGlobally 的
     /// representatives）与挑片分组（CullingDecisionService.preferredRowPredicate）若各写
     /// 一份，同一资产在两页会显示成不同的照片（RAW/JPEG 变体各自的缩略图与
     /// 元数据），且筛选计数与页内容会互相矛盾。
     public static func preferredRowOrderSQL(alias: String) -> String {
-        "CASE WHEN \(alias).asset_id IS NULL OR \(alias).asset_id = '' THEN 0 WHEN \(rawVariantSQL(alias: alias)) THEN 1 ELSE 0 END DESC, \(alias).rowid"
+        "\(rawPreferenceSQL(alias: alias)) DESC, \(alias).rowid"
+    }
+
+    static func rawPreferenceSQL(alias: String) -> String {
+        "CASE WHEN \(alias).asset_id IS NULL OR \(alias).asset_id = '' THEN 0 WHEN \(rawVariantSQL(alias: alias)) THEN 1 ELSE 0 END"
     }
 
     private let connection: DBConnection
@@ -216,33 +224,10 @@ public final class PhotoRepo: Sendable {
     }
 
     /// 按逻辑资产分组的分页（RAW/JPEG 变体同页），返回每页行 + 游标。
-    /// 审计 P1-性能：原 GROUP BY COALESCE(asset_id,id) 无索引可走（SQLite
-    /// 表达式索引禁止引用 rowid）→ 改两分支 UNION：有 asset_id 的照片按
-    /// asset_id 分组（走 idx_photos_asset_group 覆盖索引），无 asset_id 的
-    /// 照片每行自成一组。语义与 COALESCE 分组等价。
     public func getAssetPage(sessionId: String, afterFirstRowid: Int64? = nil, limit: Int = 200) throws -> (rows: [PhotoPageRow], cursor: Int64?) {
-        let groups = try connection.prepare(
-            """
-            SELECT gid, MIN(first_rowid) AS first_rowid FROM (
-              SELECT asset_id AS gid, MIN(rowid) AS first_rowid
-                FROM photos WHERE session_id = ? AND asset_id IS NOT NULL
-                  AND \(PhotoVisibility.visiblePredicate(alias: ""))
-                GROUP BY asset_id
-              UNION ALL
-              SELECT id AS gid, rowid AS first_rowid
-                FROM photos WHERE session_id = ? AND asset_id IS NULL
-                  AND \(PhotoVisibility.visiblePredicate(alias: ""))
-            )
-            GROUP BY gid
-            HAVING MIN(first_rowid) > ?
-            ORDER BY MIN(first_rowid)
-            LIMIT ?
-            """
-        ).query([.text(sessionId), .text(sessionId), .int(afterFirstRowid ?? 0), .int(Int64(limit))])
-        if groups.isEmpty {
-            return ([], nil)
-        }
-        let gids = groups.map { row in (gid: row[0].textValue ?? "", firstRowid: row[1].intValue ?? 0) }
+        let gids = try VisibleAssetPageKeys.page(
+            connection: connection, sessionId: sessionId, after: afterFirstRowid ?? 0, limit: limit)
+        guard let last = gids.last else { return ([], nil) }
         var rows: [PhotoPageRow] = []
         for chunkStart in stride(from: 0, to: gids.count, by: 800) {
             let chunk = gids[chunkStart..<min(chunkStart + 800, gids.count)].map { $0.gid }
@@ -252,7 +237,7 @@ public final class PhotoRepo: Sendable {
             ).query([.text(sessionId)] + chunk.map { .text($0) })
             rows.append(contentsOf: try chunkRows.map { try PhotoPageRow(row: $0) })
         }
-        return (rows, gids[gids.count - 1].firstRowid)
+        return (rows, last.firstRowid)
     }
 
     public func countVisibleBySession(sessionId: String) throws -> Int {

@@ -1,6 +1,4 @@
 // desktop/native/gather-core/Sources/GatherAnalysis/Similarity/ClusterGraph+HashTable.swift
-// 自 ClusterGraph.swift（Cut 5）纯移动：哈希表段逐字未改；private 存储随类型整体
-// 迁入本文件，无跨文件引用，未放宽访问级。
 
 import Foundation
 import GatherProtocol
@@ -65,20 +63,11 @@ public struct HashGraphTable: Sendable {
     /// 朴素写法：width == 8 只做 xor + popcount，逐字节冷路径见下；两条路径都保留
     /// 数组下标自带的边界检查（越界即 trap，不换成 withUnsafeBufferPointer）。
     ///
-    /// 热路径不要在每次比较时重判 width：调用方在**循环外**分派一次后走 `distance8`
-    /// （HashNeighborhoodGraph / MultiThresholdHashGraph 的建图循环）。
+    /// 图的边枚举在循环前选择定宽索引或直接扫描。
     @inline(__always)
     public func distance(_ a: Int, _ b: Int) -> Int {
         if width == 8 { return (words[a] ^ words[b]).nonzeroBitCount }
         return byteWiseDistance(a, b)
-    }
-
-    /// width == 8 的定宽快路径：输出与 `distance` 逐位相同（同一 `words[a] ^ words[b]`），
-    /// 同样带边界检查（`words[a]` 越界仍 trap）。前提 0 <= a, b < count 且 width == 8；
-    /// width 由调用方在循环外判定一次，故本函数体只剩 xor + popcount。
-    @inline(__always)
-    internal func distance8(_ a: Int, _ b: Int) -> Int {
-        (words[a] ^ words[b]).nonzeroBitCount
     }
 
     private func byteWiseDistance(_ a: Int, _ b: Int) -> Int {
@@ -96,88 +85,121 @@ public struct HashGraphTable: Sendable {
         a != b && distance(a, b) <= threshold
     }
 
-    /// 多档位度数预扫：一次 O(n²) 距离遍历同时得到每个档位的节点度。
-    /// streaming 图（n > defaultMaxBitsetEntries）没有邻接位集可复用，必须先拿度数；
-    /// 与旧引擎的多档度数预扫同阶，供 DegreeGatedBFS 的种子/扩张门控使用。
-    /// 返回顺序与 thresholds 一致（允许未排序/重复）。
+    /// Enumerates each matching pair once, after exact distance verification.
+    /// Pair visitation order is private to graph construction.
+    @inline(__always)
+    func forEachEdge(
+        upTo threshold: Int,
+        onProgress: ((Int, Int) -> Void)?,
+        _ body: (Int, Int, Int) -> Void
+    ) {
+        if let index = width == 8 ? HammingBucketIndex(words: words, threshold: threshold) : nil {
+            index.forEachEdge(onProgress: onProgress, body)
+            return
+        }
+
+        let step = max(512, count / 50)
+        if width == 8 {
+            for first in 0..<count {
+                if (first + 1) % step == 0 || first + 1 == count {
+                    onProgress?(first + 1, count)
+                }
+                let word = words[first]
+                for second in (first + 1)..<count {
+                    let distance = (word ^ words[second]).nonzeroBitCount
+                    if distance <= threshold { body(first, second, distance) }
+                }
+            }
+        } else {
+            for first in 0..<count {
+                if (first + 1) % step == 0 || first + 1 == count {
+                    onProgress?(first + 1, count)
+                }
+                for second in (first + 1)..<count {
+                    let distance = self.distance(first, second)
+                    if distance <= threshold { body(first, second, distance) }
+                }
+            }
+        }
+    }
+
+    /// All tiers share exact distance enumeration. The result retains the caller's
+    /// order and permits duplicate thresholds.
     public func degreesByTier(
         thresholds: [Int],
         onProgress: ((Int, Int) -> Void)? = nil
     ) -> [[Int]] {
         var result = thresholds.map { _ in [Int](repeating: 0, count: count) }
-        guard !thresholds.isEmpty, count > 1 else { return result }
-        let step = max(512, Int(Double(count) * 0.02))
-        for a in 0..<count {
-            if (a + 1) % step == 0 || a + 1 == count {
-                onProgress?(a + 1, count)
-            }
-            for b in (a + 1)..<count {
-                let distance = self.distance(a, b)
-                for tierIndex in 0..<thresholds.count where distance <= thresholds[tierIndex] {
-                    result[tierIndex][a] += 1
-                    result[tierIndex][b] += 1
-                }
+        guard let maxTier = thresholds.max(), count > 1 else { return result }
+        forEachEdge(upTo: maxTier, onProgress: onProgress) { first, second, distance in
+            for tier in thresholds.indices where distance <= thresholds[tier] {
+                result[tier][first] += 1
+                result[tier][second] += 1
             }
         }
         return result
     }
 
-    /// streaming 快路径：**一趟** O(n²) 同时算出节点度与连通分量（并查集）。
-    ///
-    /// 与「degreesByTier(thresholds: [t]) 一趟 + DegreeGatedBFS.components 一趟」的
-    /// 结果逐位相同，但只扫一遍距离：streaming（n > defaultMaxBitsetEntries）原本为
-    /// 度数、分量各扫一趟，本函数把两趟合成一趟。
-    ///
-    /// 规范化与 componentsImpl 一致：分量内成员升序、分量按首成员升序。
-    /// - Parameter threshold: 负值 = 空图（各节点自成一分量、度 0）；
-    ///   >= maxDistance = 完全图（单分量、度 = count - 1）。两者都不做距离扫描。
-    func degreesAndComponents(
-        threshold: Int,
+    /// Streaming tiers share a distance scan while keeping each tier's own union-find.
+    /// The component output remains sorted by first member, with members in input order.
+    func streamingSummaries(
+        thresholds: [Int],
         onProgress: ((Int, Int) -> Void)? = nil
-    ) -> (degrees: [Int], components: [[Int]]) {
-        guard count > 0 else { return ([], []) }
-        if threshold < 0 {
-            return ([Int](repeating: 0, count: count), (0..<count).map { [$0] })
-        }
-        if threshold >= maxDistance {
-            return ([Int](repeating: count - 1, count: count), [Array(0..<count)])
-        }
+    ) -> (tiers: [(degrees: [Int], components: [[Int]])], adjacency: SparseHashAdjacency?) {
+        guard count > 0 else { return (thresholds.map { _ in ([], []) }, nil) }
+        let tiers = thresholds.filter { $0 >= 0 && $0 < maxDistance }
+        var states = tiers.map { _ in ComponentBuilder(count: count) }
 
-        var degrees = [Int](repeating: 0, count: count)
-        var parent = Array(0..<count)
-        var sizes = [Int](repeating: 1, count: count)
-        let step = max(512, Int(Double(count) * 0.02))
-        // width 分派在循环外（与 HashNeighborhoodGraph 同口径）：dHash 常态 64 位
-        // 走 xor + popcount，内层不再每次重判宽度。
-        let words = self.words
-        if width == 8 {
-            for a in 0..<count {
-                if (a + 1) % step == 0 || a + 1 == count {
-                    onProgress?(a + 1, count)
+        var adjacency: SparseHashAdjacency?
+        if let maxTier = tiers.indices.max(by: { tiers[$0] < tiers[$1] }) {
+            var builder = SparseHashAdjacency.Builder(table: self)
+            forEachEdge(upTo: tiers[maxTier], onProgress: onProgress) { first, second, distance in
+                for tier in tiers.indices where distance <= tiers[tier] {
+                    states[tier].addEdge(first, second)
                 }
-                let wordA = words[a]
-                for b in (a + 1)..<count where (wordA ^ words[b]).nonzeroBitCount <= threshold {
-                    degrees[a] += 1
-                    degrees[b] += 1
-                    Self.union(a, b, &parent, &sizes)
+                if builder?.append(first, second, distance: distance) == false {
+                    builder = nil
                 }
             }
-        } else {
-            for a in 0..<count {
-                if (a + 1) % step == 0 || a + 1 == count {
-                    onProgress?(a + 1, count)
-                }
-                for b in (a + 1)..<count where distance(a, b) <= threshold {
-                    degrees[a] += 1
-                    degrees[b] += 1
-                    Self.union(a, b, &parent, &sizes)
-                }
-            }
+            adjacency = builder?.build(degrees: states[maxTier].degrees)
         }
 
-        return (degrees, Self.componentsFromUnionFind(&parent, count: count))
+        var index = 0
+        let summaries: [(degrees: [Int], components: [[Int]])] = thresholds.map { threshold in
+            if threshold < 0 {
+                return ([Int](repeating: 0, count: count), (0..<count).map { [$0] })
+            }
+            if threshold >= maxDistance {
+                return ([Int](repeating: count - 1, count: count), [Array(0..<count)])
+            }
+            defer { index += 1 }
+            return states[index].finish()
+        }
+        return (summaries, adjacency)
     }
 
+    private struct ComponentBuilder {
+        var degrees: [Int]
+        var parent: [Int]
+        var sizes: [Int]
+
+        init(count: Int) {
+            degrees = [Int](repeating: 0, count: count)
+            parent = Array(0..<count)
+            sizes = [Int](repeating: 1, count: count)
+        }
+
+        @inline(__always)
+        mutating func addEdge(_ first: Int, _ second: Int) {
+            degrees[first] += 1
+            degrees[second] += 1
+            HashGraphTable.union(first, second, &parent, &sizes)
+        }
+
+        mutating func finish() -> (degrees: [Int], components: [[Int]]) {
+            (degrees, HashGraphTable.componentsFromUnionFind(&parent, count: degrees.count))
+        }
+    }
 
     /// 并查集 -> 规范序分量（成员升序、分量按首成员升序，与 componentsImpl 一致）。
     private static func componentsFromUnionFind(

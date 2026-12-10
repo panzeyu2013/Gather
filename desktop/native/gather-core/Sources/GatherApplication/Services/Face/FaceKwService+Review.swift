@@ -330,18 +330,24 @@ extension FaceKwService {
 
     func captureManualIdentityFeedback(sessionId: String) throws {
         let repo = feedback
-        let recorded = try repo.list(sessionId: sessionId)
-        for cluster in try faceRepo.getClusters(sessionId, includeMembers: true) {
-            guard let binding = cluster.binding else { continue }
-            let personId = try cluster.matchedPersonId ?? personRepo.upsertByName(name: binding.roleName)
-            try faceRepo.setClusterMatch(clusterId: cluster.id, personId: personId, confidence: 1)
-            for member in cluster.members ?? [] {
-                let bbox = parseBbox(member.bbox)
-                guard !recorded.contains(where: {
-                    $0.photoId == member.photoId && FaceIdentityPolicy.overlap($0.bbox, bbox) >= 0.5
-                }) else { continue }
-                try repo.record(sessionId: sessionId, photoId: member.photoId,
-                                bbox: bbox, personId: personId, confirmed: true, keywords: binding.keywords)
+        try transactions.transaction {
+            let bound = try faceRepo.getBoundClusters(sessionId)
+            guard !bound.isEmpty else { return }
+            let recorded = Dictionary(grouping: try repo.list(sessionId: sessionId), by: \.photoId)
+            for cluster in bound {
+                guard let binding = cluster.binding else { continue }
+                let personId = try cluster.matchedPersonId ?? personRepo.upsertByName(name: binding.roleName)
+                if cluster.matchedPersonId == nil {
+                    try faceRepo.setClusterMatch(clusterId: cluster.id, personId: personId, confidence: 1)
+                }
+                for member in cluster.members ?? [] {
+                    let bbox = parseBbox(member.bbox)
+                    guard !(recorded[member.photoId] ?? []).contains(where: {
+                        FaceIdentityPolicy.overlap($0.bbox, bbox) >= 0.5
+                    }) else { continue }
+                    try repo.record(sessionId: sessionId, photoId: member.photoId,
+                                    bbox: bbox, personId: personId, confirmed: true, keywords: binding.keywords)
+                }
             }
         }
     }

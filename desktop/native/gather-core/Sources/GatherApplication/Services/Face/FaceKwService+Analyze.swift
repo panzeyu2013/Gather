@@ -27,29 +27,69 @@ extension FaceKwService {
         onProgress: ProgressHandler? = nil
     ) async throws -> FaceAnalysisResult {
         let epsValue = eps ?? settings.double(.defaultEps)
-        let minPtsValue = minPts ?? settings.double(.defaultMinSamples)
+        let minPtsValue = minPts ?? Self.configuredMinimumSamples(from: settings)
         try validateFaceClusteringParameters(eps: epsValue, minPts: minPtsValue)
-        let clusterOptions = Self.clusterOptions(from: settings)
         let signal = JobAbortSignal()
         try claimController(signal, for: sessionId)
+        defer { removeControllerIfCurrent(signal, for: sessionId) }
+
+        let preference = selectedAnalysisBackend
+        let backend = resolveAnalysisBackend(preference)
+        do {
+            if backend == .macOS {
+                guard let systemFaceDirectory else { throw SystemFaceAnalysisError.unavailable }
+                return try await analyzeWithSystem(
+                    sessionId: sessionId, directory: systemFaceDirectory,
+                    eps: epsValue, minPts: Int(minPtsValue), signal: signal, onProgress: onProgress)
+            }
+            if backend == .fused && systemFaceDirectory == nil { throw SystemFaceAnalysisError.unavailable }
+            return try await analyzeWithVision(
+                sessionId: sessionId, detectorPath: detectorPath, encoderPath: encoderPath,
+                eps: epsValue, minPts: minPtsValue, backend: backend, useSystemIdentityHints: preference == .fused,
+                signal: signal, onProgress: onProgress)
+        } catch is CancellationError {
+            return FaceAnalysisResult(status: "cancelled", detectionFailures: 0, encodingFailures: 0)
+        } catch is JobCancelledError {
+            return FaceAnalysisResult(status: "cancelled", detectionFailures: 0, encodingFailures: 0)
+        } catch let error as SystemFaceExecutionError where preference == .automatic {
+            GatherLogger.log("System face detection failed; retrying with Vision and Core ML: \(error)", level: .warn)
+            onProgress?(0, 0, "face.vision-fallback")
+            return try await analyzeWithVision(
+                sessionId: sessionId, detectorPath: detectorPath, encoderPath: encoderPath,
+                eps: epsValue, minPts: minPtsValue, backend: .visionCoreML,
+                useCachedFusion: true, signal: signal, onProgress: onProgress)
+        }
+    }
+
+    private func analyzeWithVision(
+        sessionId: String,
+        detectorPath: String,
+        encoderPath: String,
+        eps epsValue: Double,
+        minPts minPtsValue: Double,
+        backend: FaceAnalysisBackend,
+        useSystemIdentityHints: Bool = false,
+        useCachedFusion: Bool = false,
+        signal: JobAbortSignal,
+        onProgress: ProgressHandler?
+    ) async throws -> FaceAnalysisResult {
+        let clusterOptions = Self.clusterOptions(from: settings)
 
         var detectionFailures = 0
         var encodingFailures = 0
         /// 检测到脸但一张都没编码成功的照片数（保留旧观测/旧状态，见写入分支）。
         var encodingFailedPhotos = 0
         var totalFaces = 0
-        /// A 阶段是否已提交过任何观测/状态变更（含缺失照片清理）。用于失败/取消时
+        /// A 阶段是否已提交过任何观测/状态变更。用于失败/取消时
         /// 判断是否必须清 cluster_signature（A 与 C 之间的"观测新、簇旧"窗口）。
         var observationsChanged = false
         var runId: Int64 = 0
         var runStatus = "failed"
 
-        // TS finally：成功/失败/取消路径都必须落 run 终态并释放占用。
         defer {
             if runId != 0 {
                 try? finalizeAnalysisRun(runId: runId, status: runStatus)
             }
-            removeControllerIfCurrent(signal, for: sessionId)
         }
 
         do {
@@ -65,13 +105,7 @@ extension FaceKwService {
             let encoderInputSize = settings.int(.encoderInputSize)
             let embeddingDim = settings.int(.embeddingDim)
             // 照片与 index_seq 快照共享一个读事务（design §8）。
-            let snapshot: (photos: [PhotoProjectionRow], indexSeq: Int) = try transactions.transaction {
-                // P2：已移出工作区的照片不参与人脸聚类（与列表/导出/写回同口径）。
-                (PhotoAssets.collapse(
-                    try photoRepo.getBySessionProjection(sessionId: sessionId)
-                        .filter { PhotoVisibility.isVisible(archivedAt: $0.archivedAt) }),
-                 try sessionRepo.getIndexSeq(id: sessionId))
-            }
+            let snapshot = try faceAnalysisSnapshot(sessionId: sessionId)
             if snapshot.photos.isEmpty { throw FaceKwServiceError.noPhotos }
             if signal.aborted { throw JobCancelledError() }
             runId = try startAnalysisRun(
@@ -83,14 +117,17 @@ extension FaceKwService {
                     detectorPath: detectorPath,
                     encoderPath: encoderPath,
                     eps: epsValue,
-                    minPts: Int(minPtsValue)
+                    minPts: Int(minPtsValue),
+                    backend: backend
                 )
             )
 
             let primaryDetectionSize = settings.int(.detectInputSize)
             let secondaryDetectionSize = settings.int(.detectSecondaryInputSize)
             let confidenceThreshold = settings.double(.detectConfidence)
-            let previewMaxDimension = max(640, settings.int(.facePreviewMaxDimension))
+            let previewMaxDimension = min(8192, max(640, settings.int(.facePreviewMaxDimension)))
+            let nmsThreshold = settings.double(.nmsThreshold)
+            let maxDetections = settings.int(.maxDetections)
             // 嵌入模型规格：空路径 = 随应用分发的 SFace；自定义模型必须可加载——
             // 配置错误在这里就失败，而不是把两种向量空间混进同一列（见 EmbeddingModel）。
             // 一次运行只创建**一个**嵌入实例，签名与推理共用（见 FaceInferenceEngine.init）：
@@ -101,7 +138,7 @@ extension FaceKwService {
                 computeUnits: settings.string(.faceComputeUnits)
             )
             let embeddingSpec = embedder.spec
-            let analysisSignature = Self.makeAnalysisSignature(
+            let visionSignature = Self.makeAnalysisSignature(
                 detectorPath: detectorPath,
                 encoderPath: encoderPath,
                 primaryDetectionSize: primaryDetectionSize,
@@ -110,25 +147,26 @@ extension FaceKwService {
                 encoderInputSize: encoderInputSize,
                 embeddingDim: embeddingDim,
                 previewMaxDimension: previewMaxDimension,
-                embeddingSpec: embeddingSpec.signature
+                embeddingSpec: embeddingSpec.signature, nmsThreshold: nmsThreshold, maxDetections: maxDetections
             )
+            let fusedSignature = Self.addSignatureField(
+                visionSignature, key: "systemDetection",
+                value: "v1-\(SystemFaceAnalyzer.engineVersion)")
+            let analysisSignature = backend == .fused ? fusedSignature : visionSignature
+            let weakSignature = Self.addSignatureField(
+                analysisSignature, key: "detectionSource", value: FaceDetectionSource.systemOnly.rawValue)
+            let weakFallbackSignature = backend == .fused
+                ? Self.addSignatureField(visionSignature, key: "detectionSource", value: FaceDetectionSource.systemOnly.rawValue)
+                : weakSignature
 
-            var cachedByPhoto: [String: [FaceObservationRow]] = [:]
-            for observation in try faceRepo.getObservations(sessionId) {
-                var values = cachedByPhoto[observation.photoId] ?? []
-                values.append(observation)
-                cachedByPhoto[observation.photoId] = values
-            }
             var analysisStates = try faceRepo.getAnalysisStates(sessionId)
-            let migratingModel = cachedByPhoto.values.joined().contains {
-                FaceIdentityPolicy.modelSpace(analysisSignature: $0.analysisSignature) != embeddingSpec.signature
+            func isCached(_ photoId: String, size: Int64, mtimeMs: Double) -> Bool {
+                let state = analysisStates[photoId]
+                let expected = useCachedFusion && state?.analysisSignature == fusedSignature
+                    ? fusedSignature : analysisSignature
+                return Self.isCacheValid(
+                    state, sourceSize: size, sourceMtimeMs: mtimeMs, analysisSignature: expected)
             }
-            // A model migration is prepared off-database. Failure/cancellation leaves the old
-            // observations, clusters, manual labels and person vectors intact. B consumes
-            // the prepared rows as an in-memory overlay; C publishes them in its own
-            // short transaction (see commitFullClusters).
-            var prepared: [String: PreparedObservations] = [:]
-
             let totalPhotos = snapshot.photos.count
             // 文件 stat：ENOENT 视为缺失（清观察，防陈旧聚类）；其他失败
             // 留给主循环计检测失败（TS 语义，见 face-kw.service.ts:169-197）。
@@ -145,89 +183,98 @@ extension FaceKwService {
                     break
                 }
             }
-            if !missingPhotoIds.isEmpty {
-                for photoId in missingPhotoIds {
-                    analysisStates.removeValue(forKey: photoId)
-                    cachedByPhoto.removeValue(forKey: photoId)
-                }
-                // A 阶段即清理（旧实现在 C 的分析事务里）：B 必须看不到已消失照片的
-                // 陈旧观测，否则会把它们重新聚进簇；照片级删除是幂等的。
-                try transactions.transaction {
-                    for photoId in missingPhotoIds {
-                        try faceRepo.deleteObservationsByPhoto(
-                            sessionId: sessionId, photoId: photoId)
-                        try faceRepo.deleteAnalysisStateByPhoto(
-                            sessionId: sessionId, photoId: photoId)
-                    }
-                }
-                observationsChanged = true
-                GatherLogger.log(
-                    "Face analysis: cleaned up \(missingPhotoIds.count) photo(s) whose files no longer exist",
-                    level: .warn
-                )
-            }
 
-            // 跨会话复用查找：一次批量 IN 查询代替逐照片 SELECT（TS 同款）。
-            var reuseTargets: [FaceReuseTarget] = []
-            for photo in snapshot.photos {
-                guard case .ok(let size, let mtimeMs)? = sourceStats[photo.id] else { continue }
-                if Self.isCacheValid(
-                    analysisStates[photo.id], sourceSize: size, sourceMtimeMs: mtimeMs,
-                    analysisSignature: analysisSignature
-                ) { continue }
-                reuseTargets.append(FaceReuseTarget(
-                    photoId: photo.id,
-                    assetFileId: photo.assetFileId,
-                    sourceFileSize: size,
-                    sourceFileMtimeMs: mtimeMs
-                ))
-            }
-            let reuseResults = try faceRepo.reuseObservationsForAssetFile(
-                sessionId: sessionId,
-                targets: migratingModel ? [] : reuseTargets,
-                analysisSignature: analysisSignature
-            )
-            var reusedAcrossSessions = false
-            for target in reuseTargets {
-                guard let reused = reuseResults[target.photoId], reused.reused else { continue }
-                reusedAcrossSessions = true
-                analysisStates[target.photoId] = FaceAnalysisState(
-                    sourceFileSize: target.sourceFileSize,
-                    sourceFileMtimeMs: target.sourceFileMtimeMs,
-                    analysisSignature: analysisSignature
-                )
-            }
-            if reusedAcrossSessions {
-                cachedByPhoto.removeAll()
-                for observation in try faceRepo.getObservations(sessionId) {
-                    var values = cachedByPhoto[observation.photoId] ?? []
-                    values.append(observation)
-                    cachedByPhoto[observation.photoId] = values
-                }
-            }
-
-            let photosNeedingAnalysis = snapshot.photos.filter { photo in
-                guard case .ok(let size, let mtimeMs)? = sourceStats[photo.id] else { return false }
-                return !Self.isCacheValid(
-                    analysisStates[photo.id], sourceSize: size, sourceMtimeMs: mtimeMs,
-                    analysisSignature: analysisSignature
-                )
-            }
             let clusterSignature = Self.clusterSignature(
                 eps: epsValue, minPts: Int(minPtsValue), options: clusterOptions)
-            let signatureMatches = (try? faceRepo.getClusterSignature(sessionId)) == clusterSignature
-            let hasClusters = try !faceRepo.getClusters(sessionId).isEmpty
-            if missingPhotoIds.isEmpty && photosNeedingAnalysis.isEmpty && signatureMatches && hasClusters {
+            if signal.aborted || Task.isCancelled { throw JobCancelledError() }
+            let publishedSignature = try? faceRepo.getClusterSignature(sessionId)
+            if publishedSignature == clusterSignature, sourceStats.count == totalPhotos,
+               sourceStats.allSatisfy({ photoId, stat in
+                   guard case let .ok(size, mtimeMs) = stat else { return false }
+                   return isCached(photoId, size: size, mtimeMs: mtimeMs)
+               }) {
+                // A completed grouping with zero clusters is also reusable. Skip
+                // loading face vectors and cluster rows for a fully cached run.
                 onProgress?(totalPhotos, totalPhotos, "face.cached-clusters")
                 runStatus = "ok"
                 return FaceAnalysisResult(status: "done", detectionFailures: detectionFailures, encodingFailures: encodingFailures)
             }
 
+            let visibleIds = Set(snapshot.photos.map(\.id)).subtracting(missingPhotoIds)
+            var cachedCounts: [String: Int] = [:]
+            var previousSignatures = Set<String>()
+            for row in try faceRepo.getObservations(sessionId) where visibleIds.contains(row.photoId) {
+                cachedCounts[row.photoId, default: 0] += 1
+                previousSignatures.insert(row.analysisSignature)
+            }
+            let migratingModel = previousSignatures.contains {
+                FaceIdentityPolicy.modelSpace(analysisSignature: $0) != embeddingSpec.signature
+            }
+            // B consumes model migrations and reused observations as an overlay.
+            // C publishes them atomically with the derived cluster links.
+            var prepared: [String: PreparedObservations] = [:]
+
+            // Read reusable rows as an overlay. Replacing them here would detach
+            // published cluster members before clustering or cancellation completes.
+            var reuseTargets: [FaceReuseTarget] = []
+            for photo in snapshot.photos {
+                guard let assetFileId = photo.assetFileId,
+                      case .ok(let size, let mtimeMs)? = sourceStats[photo.id] else { continue }
+                if isCached(photo.id, size: size, mtimeMs: mtimeMs) { continue }
+                reuseTargets.append(FaceReuseTarget(
+                    photoId: photo.id,
+                    assetFileId: assetFileId,
+                    sourceFileSize: size,
+                    sourceFileMtimeMs: mtimeMs
+                ))
+            }
+            if !migratingModel && !reuseTargets.isEmpty {
+                let reused = try transactions.transaction {
+                    try faceRepo.reusableObservationsForAssetFile(
+                        targets: reuseTargets, analysisSignature: analysisSignature)
+                }
+                for target in reuseTargets {
+                    guard let observations = reused[target.photoId] else { continue }
+                    prepared[target.photoId] = PreparedObservations(
+                        observations: observations, sourceFileSize: target.sourceFileSize,
+                        sourceFileMtimeMs: target.sourceFileMtimeMs,
+                        analysisSignature: analysisSignature, complete: true)
+                    analysisStates[target.photoId] = FaceAnalysisState(
+                        sourceFileSize: target.sourceFileSize, sourceFileMtimeMs: target.sourceFileMtimeMs,
+                        analysisSignature: analysisSignature)
+                }
+            }
+
+            let photosNeedingAnalysis = snapshot.photos.filter { photo in
+                guard case .ok(let size, let mtimeMs)? = sourceStats[photo.id] else { return false }
+                return !isCached(photo.id, size: size, mtimeMs: mtimeMs)
+            }
+            let signatureMatches = prepared.isEmpty && publishedSignature == clusterSignature
+            let hasClusters = signatureMatches ? try !faceRepo.getClusters(sessionId).isEmpty : false
+
+            var systemFaces: [String: [SystemFace]] = [:]
+            var nativeAssets: [SystemFaceAsset] = []
+            if backend == .fused, let systemFaceDirectory, !photosNeedingAnalysis.isEmpty {
+                nativeAssets = snapshot.photos.compactMap { photo -> SystemFaceAsset? in
+                    guard case let .ok(size, mtimeMs)? = sourceStats[photo.id] else { return nil }
+                    return SystemFaceAsset(photoId: photo.id, path: photo.filepath, size: size, modifiedAt: mtimeMs)
+                }
+                let requested = Set(photosNeedingAnalysis.map(\.id))
+                systemFaces = try await readSystemDetections(
+                    sessionId: sessionId, assets: nativeAssets, directory: systemFaceDirectory,
+                    maxDimension: previewMaxDimension, mode: .detection, requestedPhotoIds: requested,
+                    signal: signal, onProgress: onProgress)
+                let missed = requested.count - systemFaces.count
+                if missed > 0 {
+                    GatherLogger.log("System detector could not prepare \(missed) photo(s); using Vision for those photos.", level: .warn)
+                }
+            }
+
             let requestedWorkers = max(1, min(2, settings.int(.faceInferenceParallelWorkers)))
             let inferenceConfig = FaceInferenceConfig(
                 confidenceThreshold: confidenceThreshold,
-                nmsThreshold: settings.double(.nmsThreshold),
-                maxDetections: settings.int(.maxDetections),
+                nmsThreshold: nmsThreshold,
+                maxDetections: maxDetections,
                 embeddingDim: embeddingDim,
                 primaryInputSize: primaryDetectionSize,
                 secondaryInputSize: secondaryDetectionSize,
@@ -241,10 +288,13 @@ extension FaceKwService {
             if !photosNeedingAnalysis.isEmpty && inferenceProvider == nil && !Self.visionAvailable {
                 throw FaceKwServiceError.workersInitFailed
             }
-            let provider: FaceInferenceProvider = try inferenceProvider ?? {
+            let provider: LocalFaceInferenceProvider
+            if let inferenceProvider {
+                provider = { images, config, signal, _ in try await inferenceProvider(images, config, signal) }
+            } else {
                 guard Self.visionAvailable else { throw FaceKwServiceError.workersInitFailed }
-                return Self.makeDefaultProvider(config: inferenceConfig, embedder: embedder)
-            }()
+                provider = Self.makeDefaultProvider(config: inferenceConfig, embedder: embedder)
+            }
             let decode: DecodeProvider = decodeProvider ?? { path, maxDimension in
                 await Self.defaultDecode(path: path, maxDimension: maxDimension)
             }
@@ -278,11 +328,23 @@ extension FaceKwService {
             ) {
                 let photo = snapshot.photos[index]
                 guard case .ok(let size, let mtimeMs)? = sourceStats[photo.id] else { return }
+                if backend == .fused {
+                    guard case let .ok(currentSize, currentMtime) = Self.sourceStat(photo.filepath),
+                          currentSize == size, currentMtime == mtimeMs else {
+                        detectionFailures += 1
+                        return
+                    }
+                }
                 if let error = item.error {
                     detectionFailures += 1
                     GatherLogger.log("Face detection failed for \(photo.filepath) \(error)", level: .warn)
                     return
                 }
+                // A missing native result is different from a successful detection
+                // with no faces. The former remains eligible for fusion on retry.
+                let fallingBack = backend == .fused && systemFaces[photo.id] == nil
+                let photoSignature = fallingBack ? visionSignature : analysisSignature
+                let tentativeSignature = fallingBack ? weakFallbackSignature : weakSignature
                 let observations = item.observations.map { face in
                     FaceObservationInput(
                         photoId: photo.id,
@@ -294,7 +356,7 @@ extension FaceKwService {
                         confidence: face.confidence,
                         sourceFileSize: size,
                         sourceFileMtimeMs: mtimeMs,
-                        analysisSignature: analysisSignature,
+                        analysisSignature: face.detectionSource == .systemOnly ? tentativeSignature : photoSignature,
                         quality: face.quality,
                         faceSizePx: face.faceSizePx,
                         rollDegrees: face.rollDegrees,
@@ -329,7 +391,7 @@ extension FaceKwService {
                             observations: observations,
                             sourceFileSize: size,
                             sourceFileMtimeMs: mtimeMs,
-                            analysisSignature: analysisSignature,
+                            analysisSignature: photoSignature,
                             complete: !hasEncodingFailures)
                     } else {
                         // A 的照片级写入意图：观测替换 + 分析状态同一批提交
@@ -339,6 +401,7 @@ extension FaceKwService {
                             sourceFileSize: size,
                             sourceFileMtimeMs: mtimeMs,
                             observations: observations,
+                            analysisSignature: photoSignature,
                             writesAnalysisState: !hasEncodingFailures))
                     }
                 }
@@ -368,6 +431,10 @@ extension FaceKwService {
             // 现在批失败只降级为逐张重试（见下），只把真正失败的那几张计入。
             func commitObservations(_ writes: [FaceObservationWrite]) throws {
                 try transactions.transaction {
+                    // On interruption, cached observations may be ahead of
+                    // published clusters. Invalidate the old signature in the
+                    // same transaction as the first checkpoint.
+                    if !observationsChanged { try faceRepo.clearClusterSignature(sessionId: sessionId) }
                     for write in writes {
                         _ = try faceRepo.replaceObservationsByPhoto(
                             sessionId: sessionId, photoId: write.photoId,
@@ -378,7 +445,7 @@ extension FaceKwService {
                                 photoId: write.photoId,
                                 sourceFileSize: write.sourceFileSize,
                                 sourceFileMtimeMs: write.sourceFileMtimeMs,
-                                analysisSignature: analysisSignature)
+                                analysisSignature: write.analysisSignature)
                         }
                     }
                 }
@@ -406,11 +473,14 @@ extension FaceKwService {
 
             func flushBatch(_ w: Int) async throws {
                 guard !batchIndices[w].isEmpty else { return }
+                if signal.aborted || Task.isCancelled { throw JobCancelledError() }
                 let images = batchImages[w]
                 let indices = batchIndices[w]
                 batchImages[w] = []
                 batchIndices[w] = []
-                let results = try await provider(images, inferenceConfig, signal)
+                let hints = indices.map { systemFaces[snapshot.photos[$0].id] ?? [] }
+                let results = try await provider(images, inferenceConfig, signal, hints)
+                if signal.aborted || Task.isCancelled { throw JobCancelledError() }
                 guard results.count == indices.count else {
                     throw FaceKwServiceError.workersInitFailed
                 }
@@ -448,10 +518,7 @@ extension FaceKwService {
                     plan.append(missingPhotoIds.contains(photo.id) ? .missing(index) : .unreadable(index))
                     continue
                 }
-                if Self.isCacheValid(
-                    analysisStates[photo.id], sourceSize: size, sourceMtimeMs: mtimeMs,
-                    analysisSignature: analysisSignature
-                ) {
+                if isCached(photo.id, size: size, mtimeMs: mtimeMs) {
                     plan.append(.cached(index))
                 } else {
                     plan.append(.analyze(index))
@@ -494,7 +561,7 @@ extension FaceKwService {
                     if signal.aborted { throw JobCancelledError() }
                     switch step {
                     case .missing(let index):
-                        // ENOENT 照片的观察已提前清理；不计算为检测失败。
+                        // ENOENT 照片在 C 阶段清理；不计算为检测失败。
                         onProgress?(index + 1, totalPhotos, "face.detect")
                     case .unreadable(let index):
                         detectionFailures += 1
@@ -503,7 +570,8 @@ extension FaceKwService {
                             level: .warn)
                         onProgress?(index + 1, totalPhotos, "face.detect")
                     case .cached(let index):
-                        totalFaces += cachedByPhoto[snapshot.photos[index].id]?.count ?? 0
+                        let photoId = snapshot.photos[index].id
+                        totalFaces += prepared[photoId]?.observations.count ?? cachedCounts[photoId] ?? 0
                         onProgress?(index + 1, totalPhotos, "face.cached-faces")
                     case .analyze(let index):
                         let photo = snapshot.photos[index]
@@ -544,7 +612,8 @@ extension FaceKwService {
             }
 
             // 重聚类前先判定失败：全失败 run 不得清掉先前绑定的集群与角色名。
-            let allDetectionsFailed = detectionFailures == totalPhotos && totalPhotos > 0
+            let attemptedPhotos = totalPhotos - missingPhotoIds.count
+            let allDetectionsFailed = detectionFailures == attemptedPhotos && attemptedPhotos > 0
             let allEncodingsFailed = encodingFailures == totalFaces && totalFaces > 0
             let analysisFailed = allDetectionsFailed || allEncodingsFailed
 
@@ -556,6 +625,21 @@ extension FaceKwService {
                 && signatureMatches && hasClusters && !analysisFailed
             if migratingModel && (detectionFailures > 0 || encodingFailures > 0) {
                 return FaceAnalysisResult(status: "failed", detectionFailures: detectionFailures, encodingFailures: encodingFailures)
+            }
+            var systemIdentityFaces: [String: [SystemFace]] = [:]
+            if useSystemIdentityHints, let systemFaceDirectory, nativeAssets.count >= 4,
+               !systemFaces.isEmpty, !analysisFailed {
+                do {
+                    systemIdentityFaces = try await readSystemDetections(
+                        sessionId: sessionId, assets: nativeAssets, directory: systemFaceDirectory,
+                        maxDimension: previewMaxDimension, mode: .cachedGroupingHints,
+                        signal: signal, onProgress: nil)
+                } catch is JobCancelledError {
+                    throw JobCancelledError()
+                } catch {
+                    GatherLogger.log("System identity hints unavailable: \(error); continuing with local embeddings.",
+                                     level: .warn)
+                }
             }
             if signal.aborted { throw JobCancelledError() }
             // C 之前只采集一次人工反馈（B 的 feedback 快照因此包含刚采集的确认记录；
@@ -569,6 +653,8 @@ extension FaceKwService {
                 clearOnEmpty: !analysisFailed,
                 incremental: incrementalEligible && !migratingModel,
                 prepared: prepared,
+                removedPhotoIds: missingPhotoIds,
+                systemIdentityFaces: systemIdentityFaces,
                 onProgress: { current, total in onProgress?(current, total, "face.cluster") })
 
             if analysisFailed {
@@ -580,10 +666,10 @@ extension FaceKwService {
         } catch {
             // A 已提交观测（或本 run 被取消）而 C 未完成：签名必须失效，否则下一次
             // analyze 的快路径会拿旧簇当"最新结果"永远跳过重聚类。
-            if observationsChanged || error is JobCancelledError {
+            if observationsChanged || error is JobCancelledError || error is CancellationError {
                 try? faceRepo.clearClusterSignature(sessionId: sessionId)
             }
-            if error is JobCancelledError {
+            if error is JobCancelledError || error is CancellationError {
                 return FaceAnalysisResult(status: "cancelled", detectionFailures: detectionFailures, encodingFailures: encodingFailures)
             }
             throw error
@@ -603,13 +689,7 @@ extension FaceKwService {
         try claimController(signal, for: sessionId)
         defer { removeControllerIfCurrent(signal, for: sessionId) }
         // 照片 + index_seq 一个读事务（旧实现只读照片；C 的守卫需要 run 起点的序号）。
-        let snapshot: (photos: [PhotoProjectionRow], indexSeq: Int) = try transactions.transaction {
-            // P2：重聚类同样只看工作区可见照片。
-            (PhotoAssets.collapse(
-                try photoRepo.getBySessionProjection(sessionId: sessionId)
-                    .filter { PhotoVisibility.isVisible(archivedAt: $0.archivedAt) }),
-             try sessionRepo.getIndexSeq(id: sessionId))
-        }
+        let snapshot = try faceAnalysisSnapshot(sessionId: sessionId)
         let clusterOptions = Self.clusterOptions(from: settings)
         if signal.aborted { throw JobCancelledError() }
         // C 之前只采集一次人工反馈（同 analyze）。
@@ -617,7 +697,7 @@ extension FaceKwService {
         try clusterStoredObservations(
             sessionId: sessionId, photos: snapshot.photos, indexSeq: snapshot.indexSeq,
             eps: eps, minPts: Int(minPts), options: clusterOptions,
-            signature: Self.clusterSignature(eps: eps, minPts: Int(minPts), options: clusterOptions),
+            signature: nil,
             signal: signal, clearOnEmpty: true, onProgress: nil)
     }
 
@@ -627,7 +707,7 @@ extension FaceKwService {
     }
 
     /// TS: startAnalysisRun。
-    private func startAnalysisRun(
+    func startAnalysisRun(
         sessionId: String,
         kind: String,
         photoCount: Int,
@@ -648,12 +728,12 @@ extension FaceKwService {
     // 取消的 run 在此以 'failed' 终态：run 记录按设计只区分 ok/failed，取消态由
     // analysis_jobs（JobService 的 status 机）表达（TS 注释 603-606；过期检测
     // 1.4.2 一律忽略非 ok run；sessions.analysis_status 已不再写入）。
-    private func finalizeAnalysisRun(runId: Int64, status: String) throws {
+    func finalizeAnalysisRun(runId: Int64, status: String) throws {
         try analysisRuns.finish(runId: runId, status: status)
     }
 
     /// TS: analysisSignature 构造（face-kw.service.ts:139-158）。键序与 TS
-    /// JSON.stringify 的插入序逐字一致；preprocessingVersion 恒为 2。
+    /// 包含实际检测参数，升级预处理时旧观测按照片失效。
 
     static func makeAnalysisSignature(
         detectorPath: String,
@@ -664,7 +744,9 @@ extension FaceKwService {
         encoderInputSize: Int,
         embeddingDim: Int,
         previewMaxDimension: Int,
-        embeddingSpec: String
+        embeddingSpec: String,
+        nmsThreshold: Double = 0.4,
+        maxDetections: Int = 100
     ) -> String {
         let fields = [
             jsonField("detector", Self.modelFingerprint(detectorPath)),
@@ -675,10 +757,12 @@ extension FaceKwService {
             "\(jsonKey("primaryDetectionSize")):\(primaryDetectionSize)",
             "\(jsonKey("secondaryDetectionSize")):\(secondaryDetectionSize)",
             "\(jsonKey("confidenceThreshold")):\(confidenceThreshold)",
+            "\(jsonKey("nmsThreshold")):\(nmsThreshold)",
+            "\(jsonKey("maxDetections")):\(maxDetections)",
             "\(jsonKey("encoderInputSize")):\(encoderInputSize)",
             "\(jsonKey("embeddingDim")):\(embeddingDim)",
             "\(jsonKey("previewMaxDimension")):\(previewMaxDimension)",
-            "\(jsonKey("preprocessingVersion")):2",
+            "\(jsonKey("preprocessingVersion")):3",
         ]
         return "{\(fields.joined(separator: ","))}"
     }
@@ -693,6 +777,11 @@ extension FaceKwService {
 
     private static func jsonField(_ key: String, _ value: String) -> String {
         "\"\(key)\":\"\(jsonEscape(value))\""
+    }
+
+    /// Extends the well-formed JSON generated by makeAnalysisSignature.
+    private static func addSignatureField(_ signature: String, key: String, value: String) -> String {
+        "\(signature.dropLast()),\(jsonField(key, value))}"
     }
 
     /// TS: JSON.stringify 的最小等价转义（签名只含路径/整数，控制字符按
@@ -720,7 +809,7 @@ extension FaceKwService {
     }
 
     /// TS: isCacheValid（观察/状态与文件状态、签名一致）。
-    private static func isCacheValid(
+    static func isCacheValid(
         _ state: FaceAnalysisState?,
         sourceSize: Int64,
         sourceMtimeMs: Double,
@@ -740,7 +829,7 @@ extension FaceKwService {
     }
 
     /// TS: batchAsync(fs.promises.stat, 32) —— ENOENT 与其他 stat 失败区分。
-    private static func statPhotos(_ photos: [PhotoProjectionRow]) async -> [String: SourceStat] {
+    static func statPhotos(_ photos: [PhotoProjectionRow]) async -> [String: SourceStat] {
         var result: [String: SourceStat] = [:]
         for chunkStart in stride(from: 0, to: photos.count, by: 32) {
             let chunk = Array(photos[chunkStart..<min(chunkStart + 32, photos.count)])
@@ -823,14 +912,14 @@ extension FaceKwService {
     private static func makeDefaultProvider(
         config: FaceInferenceConfig,
         embedder: FaceEmbeddingProvider
-    ) -> FaceInferenceProvider {
+    ) -> LocalFaceInferenceProvider {
         let engine = FaceInferenceEngine(config: config, embedder: embedder)
-        return { images, _, signal in
+        return { images, _, signal, systemFaces in
             var results: [FaceInferenceItem] = []
             results.reserveCapacity(images.count)
-            for image in images {
+            for (index, image) in images.enumerated() {
                 if signal?.aborted ?? false { throw JobCancelledError() }
-                let items = try await engine.analyzeBatch(images: [image])
+                let items = try await engine.analyzeBatch(images: [image], systemFaces: [systemFaces[index]])
                 results.append(Self.convert(items[0]))
             }
             return results
@@ -849,7 +938,8 @@ extension FaceKwService {
                     faceSizePx: $0.faceSizePx,
                     rollDegrees: $0.rollDegrees,
                     modelId: $0.modelId,
-                    modelVersion: $0.modelVersion
+                    modelVersion: $0.modelVersion,
+                    detectionSource: $0.detectionSource
                 )
             },
             encodingFailures: item.encodingFailures
@@ -877,12 +967,17 @@ extension FaceKwService {
 
 // MARK: - 私有载荷类型
 
+private typealias LocalFaceInferenceProvider = (
+    [Data], FaceInferenceConfig, JobAbortSignal?, [[SystemFace]]
+) async throws -> [FaceInferenceItem]
+
 /// TS: analysis_runs.params（face run）。
-private struct FaceRunParams: Codable {
+struct FaceRunParams: Codable {
     let detectorPath: String
     let encoderPath: String
     let eps: Double
     let minPts: Int
+    let backend: FaceAnalysisBackend
 }
 
 /// P0-1：一条照片级人脸观察写入（批内按索引序提交，一批一事务）。
@@ -891,13 +986,14 @@ private struct FaceObservationWrite {
     let sourceFileSize: Int64
     let sourceFileMtimeMs: Double
     let observations: [FaceObservationInput]
+    let analysisSignature: String
     /// false = 该照片有脸编码失败：不写 analysis_state（下次运行重试）。
     let writesAnalysisState: Bool
 }
 
 /// P0-1：analyze 的逐照片执行计划元素（纯判定结果，无副作用）。
 private enum FacePlannedStep {
-    /// 文件已消失（ENOENT）：观察已提前清理，不计检测失败。
+    /// 文件已消失（ENOENT）：观察待清理，不计检测失败。
     case missing(Int)
     /// stat 失败：计 1 次检测失败。
     case unreadable(Int)

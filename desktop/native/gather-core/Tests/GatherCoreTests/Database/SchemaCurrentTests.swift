@@ -3,7 +3,7 @@
 //
 // 为什么需要这组测试：V1 一次成型、没有迁移链兜底，任何「少一列 / 少一索引 /
 // 少一外键」都只会在运行期以静默错列（SELECT * 按位置取值）的形式暴露（draft §8 R1）。
-// 因此这里把 55 / 451 / 86 / 81 / user_version=1 五个数字、55 张表的逐表列数、
+// 因此这里把 57 / 461 / 87 / 84 / user_version=1 五个数字、57 张表的逐表列数、
 // CHECK 与 FK 的拒绝路径、CASCADE / SET NULL / RESTRICT 的删除语义全部钉成回归。
 //
 // 用户数据 FK（D-025）：role_bindings.cluster_id、person_photos.photo_id / session_id 是
@@ -33,7 +33,7 @@ struct SchemaCurrentCheckCase: Sendable, CustomTestStringConvertible {
     var testDescription: String { name }
 }
 
-/// 55 张表的逐表列数（v1 基线 386 + P1 下一波 11 张表 63 列 = 449，再加 P1-5 字段级
+/// 57 张表的逐表列数（v1 基线 386 + P1 下一波 11 张表 63 列 = 449，再加 P1-5 字段级
 /// 应用的 2 列 = 451；
 /// Cut 5 / 5b-2b 给 similarity_cluster_meta +3：algorithm_version / input_signature / state_digest；
 /// W3 给 deliveries +1：target_kind）。
@@ -77,6 +77,8 @@ private let schemaCurrentColumnCounts: [SchemaCurrentTableSpec] = [
     SchemaCurrentTableSpec(table: "similarity_cluster_meta", columns: 11),
     SchemaCurrentTableSpec(table: "similarity_cluster_state", columns: 5),
     SchemaCurrentTableSpec(table: "similarity_hashes", columns: 6),
+    SchemaCurrentTableSpec(table: "similarity_hash_artifacts", columns: 6),
+    SchemaCurrentTableSpec(table: "group_analysis_state", columns: 4),
     SchemaCurrentTableSpec(table: "similarity_result_members", columns: 4),
     SchemaCurrentTableSpec(table: "similarity_results", columns: 7),
     SchemaCurrentTableSpec(table: "smart_albums", columns: 10),
@@ -469,24 +471,24 @@ struct SchemaCurrentTests {
 
     // MARK: 建库与总量
 
-    @Test("exec(SchemaCurrent.createSQL) 成功：55 张表 / 451 列")
+    @Test("exec(SchemaCurrent.createSQL) 成功：57 张表 / 461 列")
     func appliesSchema() throws {
         let db = try makeSchemaCurrentDatabase()
         defer { db.close() }
 
         let expectedTables = Set(schemaCurrentColumnCounts.map(\.table))
         let tables = try userTables(db)
-        #expect(tables.count == 55, "表数漂移：期望 55，实际 \(tables.count)")
+        #expect(tables.count == 57, "表数漂移：期望 57，实际 \(tables.count)")
         #expect(Set(tables) == expectedTables, "表清单与当前 DDL 不一致")
 
         var columns = 0
         for table in tables {
             columns += try db.prepare("PRAGMA table_info(\(table))").query([]).count
         }
-        #expect(columns == 451, "列数漂移：期望 451，实际 \(columns)")
+        #expect(columns == 461, "列数漂移：期望 461，实际 \(columns)")
     }
 
-    @Test("索引 86 个（含 8 个 UNIQUE）")
+    @Test("索引 87 个（含 8 个 UNIQUE）")
     func indexCount() throws {
         let db = try makeSchemaCurrentDatabase()
         defer { db.close() }
@@ -495,7 +497,7 @@ struct SchemaCurrentTests {
             SELECT COUNT(*) FROM sqlite_master
              WHERE type = 'index' AND name NOT LIKE 'sqlite_%'
             """)
-        #expect(indexes == 86, "索引数漂移：期望 86，实际 \(indexes)")
+        #expect(indexes == 87, "索引数漂移：期望 87，实际 \(indexes)")
 
         // 「含 unique」：8 个显式 UNIQUE 索引（其余 63 个普通索引；A5 新增的两个
         // 外键子键索引 idx_photo_stacks_cover / idx_client_proof_photo 是普通 INDEX，
@@ -516,7 +518,7 @@ struct SchemaCurrentTests {
         #expect(photoPathUnique == 1, "idx_photos_session_filepath 必须是 UNIQUE")
     }
 
-    @Test("外键 81 个，PRAGMA foreign_key_check 干净")
+    @Test("外键 84 个，PRAGMA foreign_key_check 干净")
     func foreignKeyCount() throws {
         let db = try makeSchemaCurrentDatabase()
         defer { db.close() }
@@ -525,7 +527,7 @@ struct SchemaCurrentTests {
         for table in try userTables(db) {
             foreignKeys += try db.prepare("PRAGMA foreign_key_list(\(table))").query([]).count
         }
-        #expect(foreignKeys == 81, "外键数漂移：期望 81，实际 \(foreignKeys)")
+        #expect(foreignKeys == 84, "外键数漂移：期望 84，实际 \(foreignKeys)")
 
         let dirty = try scalarInt(db, "SELECT COUNT(*) FROM pragma_foreign_key_check")
         #expect(dirty == 0, "空库的 foreign_key_check 必须干净（否则 FK 的父键不是 PK/UNIQUE）")
@@ -548,7 +550,7 @@ struct SchemaCurrentTests {
 
     // MARK: 逐表列数（删列漂移门禁）
 
-    @Test("逐表列数（55 张表）", arguments: schemaCurrentColumnCounts)
+    @Test("逐表列数（57 张表）", arguments: schemaCurrentColumnCounts)
     func columnCounts(_ spec: SchemaCurrentTableSpec) throws {
         let db = try makeSchemaCurrentDatabase()
         defer { db.close() }

@@ -96,7 +96,7 @@ public func computeVisualHashes(
     thumbnailProvider: @escaping @Sendable (String, Int) async -> [UInt8]?
 ) async -> [String: String] {
     let computed = (try? await batchAsync(photos, concurrency: 8) { photo -> (String, String)? in
-        guard let pixels = await thumbnailProvider(photo.filepath, 256) else { return nil }
+        guard let pixels = await thumbnailProvider(photo.filepath, SimilarityHashProfile.canonicalDimension) else { return nil }
         return (photo.id, DHash.compute(pixels9x8: pixels))
     }) ?? []
     var hashes: [String: String] = [:]
@@ -270,7 +270,11 @@ public final class DuplicateService: @unchecked Sendable {
         let threshold = visualThreshold ?? 4
         let now = nowISOString()
 
-        let allPhotos = try duplicateRepo.getScanPhotos(sessionId: sessionId)
+        let (indexSeq, allPhotos) = try transactions.transaction {
+            let revision = try duplicateRepo.scanIndexSeq(sessionId: sessionId)
+            let photos = try duplicateRepo.getScanPhotos(sessionId: sessionId)
+            return (revision, photos)
+        }
         let photoById = Dictionary(uniqueKeysWithValues: allPhotos.map { ($0.id, $0) })
 
         // TS:114-130 —— stat 阶段，不可读文件跳过。
@@ -324,19 +328,18 @@ public final class DuplicateService: @unchecked Sendable {
         }
         onProgress?(allPhotos.count + candidatePhotos.count, allPhotos.count * 3, "duplicate.hash")
 
-        // TS:170-190 —— 视觉 hash 复用：similarity_hashes 行在 size/mtime 一致
-        // 时直接采用，否则重新计算。hash 表由 Similarity/Duplicate/Indexer 共用，
-        // 读写统一走 SimilarityHashRepository。
-        let existingVisualRows = try hashes.getRecords(sessionId: sessionId)
+        // 仅复用统一的 256 px 提取配置，旧行或其他配置的哈希需要重新计算。
+        let hashProfile = SimilarityHashProfile.canonical
+        let existingVisualRows = try hashes.getRecords(sessionId: sessionId, profile: hashProfile)
 
         var resolvedVisualHashes: [String: String] = [:]
         for row in existingVisualRows {
             guard let meta = photoMeta[row.photoId],
                   meta.size == Int64(row.fileSize),
-                  abs(meta.mtimeMs - row.fileMtimeMs) < 1 else { continue }
+                  meta.mtimeMs == row.fileMtimeMs else { continue }
             resolvedVisualHashes[row.photoId] = row.hashHex
         }
-        let visualMisses = allPhotos.filter { resolvedVisualHashes[$0.id] == nil }
+        let visualMisses = allPhotos.filter { photoMeta[$0.id] != nil && resolvedVisualHashes[$0.id] == nil }
         // TS:191 —— 计算前复查。
         if signal?.aborted ?? false { throw JobCancelledError() }
         let computedVisualHashes = await computeVisualHashes(
@@ -353,6 +356,9 @@ public final class DuplicateService: @unchecked Sendable {
 
         // TS:202-231 —— 分析数据落库（checksum 回写 + similarity_hashes UPSERT）。
         try transactions.transaction {
+            guard try duplicateRepo.scanIndexSeq(sessionId: sessionId) == indexSeq else {
+                throw GroupAnalysisInputsChanged()
+            }
             try duplicateRepo.updateChecksums(allPhotos.map { photo in
                 let meta = photoMeta[photo.id]
                 return DuplicateChecksumWrite(
@@ -362,16 +368,17 @@ public final class DuplicateService: @unchecked Sendable {
                     fileMtimeMs: meta?.mtimeMs ?? 0
                 )
             })
-            // 与 SimilarityService 相同的 UPSERT 写路径：唯一索引
-            // idx_similarity_hashes_session_photo 是冲突目标。
-            try hashes.upsert(resolvedVisualHashes.map { photoId, hash in
+            // 热缓存不重复写入，聚类使用本次扫描所确认的全部哈希。
+            try hashes.upsert(computedVisualHashes.map { photoId, hash in
                 let meta = photoMeta[photoId]
                 return SimilarityHashWrite(
                     sessionId: sessionId,
                     photoId: photoId,
                     hashHex: hash,
                     fileSize: Int(meta?.size ?? 0),
-                    fileMtimeMs: meta?.mtimeMs ?? 0
+                    fileMtimeMs: meta?.mtimeMs ?? 0,
+                    profile: hashProfile,
+                    assetFileId: photoById[photoId]?.assetFileId
                 )
             })
         }
@@ -389,8 +396,8 @@ public final class DuplicateService: @unchecked Sendable {
 
         // TS:260-274 —— 视觉聚类输入：排除精确重复照片。
         let hashRows = excludeExactDuplicateHashes(
-            rows: try duplicateRepo.getOrderedVisualHashes(sessionId: sessionId).map { row in
-                (photoId: row.photoId, hashHex: row.hashHex)
+            rows: resolvedVisualHashes.sorted { $0.key < $1.key }.map {
+                (photoId: $0.key, hashHex: $0.value)
             },
             exactPhotoIds: exactPhotoIds
         )
@@ -424,6 +431,14 @@ public final class DuplicateService: @unchecked Sendable {
         // 读-改-写单事务保证并发扫描不会互相清空：后写者读到的是先写者已提交
         // 的决策并原样继承。
         let groupIds = try transactions.transaction { () -> (exact: [Int], visual: [Int]) in
+            if signal?.aborted ?? false { throw JobCancelledError() }
+            if let indexSeq {
+                try duplicateRepo.publishScan(
+                    sessionId: sessionId, indexSeq: indexSeq,
+                    fingerprint: "duplicate.v2|hamming=\(threshold)|dimension=256")
+            } else if try duplicateRepo.scanIndexSeq(sessionId: sessionId) != nil {
+                throw GroupAnalysisInputsChanged()
+            }
             let carriedDecisions = try duplicateRepo.getMemberDecisions(sessionId: sessionId)
             let previousMemberIds = Set(carriedDecisions.keys)
 

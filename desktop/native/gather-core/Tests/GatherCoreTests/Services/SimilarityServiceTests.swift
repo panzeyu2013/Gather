@@ -191,6 +191,37 @@ struct ReuseSimilarityHashesTests {
         ).run([.text(sessionId), .text(photoId), .text(hashHex), .int(Int64(fileSize)), .real(fileMtimeMs)])
     }
 
+    @Test("current scan reuses only same-profile artifacts for the same source file")
+    func reusesOnlyCurrentProfile() throws {
+        let db = try makeTestDB()
+        try addPhoto(db, "target", "session", "asset-a")
+        try addPhoto(db, "known", "other-session", "asset-a")
+        try addPhoto(db, "legacy", "other-session", "asset-a")
+        try addHash(db, "other-session", "legacy", "cccccccccccccccc", 100, 1000)
+        let hashes = SimilarityHashRepo(connection: db)
+        let otherProfile = SimilarityHashProfile.value(maxDimension: 64)
+        try hashes.upsert([
+            .init(sessionId: "other-session", photoId: "known", hashHex: "aaaaaaaaaaaaaaaa",
+                  fileSize: 100, fileMtimeMs: 1000,
+                  profile: SimilarityHashProfile.canonical, assetFileId: "asset-a"),
+            .init(sessionId: "other-session", photoId: "known", hashHex: "bbbbbbbbbbbbbbbb",
+                  fileSize: 100, fileMtimeMs: 1000,
+                  profile: otherProfile, assetFileId: "asset-a"),
+        ])
+        let photos = try PhotoRepo(connection: db).getBySessionProjection(sessionId: "session")
+        var target: [String: String] = [:]
+        let reused = try SimilarityService.reuseSimilarityHashes(
+            hashes: hashes, transactions: db, sessionId: "session", photos: photos,
+            sourceStats: ["target": (100, 1000)], existingHashMap: &target,
+            profile: SimilarityHashProfile.canonical
+        )
+        #expect(reused == 1)
+        #expect(target == ["target": "aaaaaaaaaaaaaaaa"])
+        #expect(try hashes.getHashMap(sessionId: "session", profile: SimilarityHashProfile.canonical) == target)
+        #expect(try hashes.getHashMap(sessionId: "session", profile: otherProfile).isEmpty)
+        #expect(try hashes.getHashMap(sessionId: "other-session") == ["legacy": "cccccccccccccccc"])
+    }
+
     @Test("reuses hashes from sibling asset files in a single batch, including cross-session sources")
     func reuseAcrossSessions() throws {
         let db = try makeTestDB()
@@ -619,6 +650,37 @@ struct SimilarityGetResultTests {
 
 @Suite("SimilarityService cancellation")
 struct SimilarityCancellationTests {
+    @Test("a finished decode hands its slot to the next photo while an earlier decode waits")
+    func reusesDecodeSlotsWithoutWaitingForTheBatch() async throws {
+        struct State { var thirdStarted = false }
+        let state = LockedBox(State())
+        let slow = AsyncStream<Void>.makeStream()
+        let harness = try makeHarness(thumbnail: { path, _ in
+            if path.hasSuffix("/photo.jpg") {
+                for await _ in slow.stream { break }
+            } else if path.hasSuffix("/third.jpg") {
+                state.lock.withLock { state.thirdStarted = true }
+            }
+            return uniformPixels
+        }, settings: [SettingsKey.similarityDecodeConcurrency.rawValue: 2])
+        let folder = (harness.photoPath as NSString).deletingLastPathComponent
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        for id in ["second", "third"] {
+            let path = try writeTempFile(in: folder, name: "\(id).jpg")
+            try insertPhoto(harness.db, id: id, sessionId: harness.sessionId, filepath: path)
+        }
+
+        let task = Task { try await harness.service.analyze(sessionId: harness.sessionId) }
+        let advanced = try await waitUntilCondition {
+            state.lock.withLock { state.thirdStarted }
+        }
+        slow.continuation.finish()
+        try await task.value
+        #expect(advanced)
+        let hashes = SimilarityHashRepo(connection: harness.db)
+        #expect(try hashes.getHashMap(sessionId: harness.sessionId, profile: SimilarityHashProfile.canonical).count == 3)
+    }
+
     @Test("keeps the session occupied until the cancelled analysis actually exits")
     func keepsOccupiedUntilExit() async throws {
         let gate = AsyncGate()
@@ -813,13 +875,53 @@ struct SimilarityReclusterJobTests {
             "UPDATE photos SET checksum_file_size = 100, checksum_file_mtime_ms = 1000 WHERE id = ?"
         ).run([.text("p2")])
         _ = try harness.db.prepare("""
-            INSERT INTO similarity_hashes (session_id, photo_id, hash_hex, file_size, file_mtime_ms)
-            VALUES (?, 'p2', '0000000000000000', 100, 1000)
-            """).run([.text(harness.sessionId)])
+            INSERT INTO similarity_hash_artifacts (photo_id, profile, hash_hex, file_size, file_mtime_ms)
+            VALUES ('p2', ?, '0000000000000000', 100, 1000)
+            """).run([.text(SimilarityHashProfile.canonical)])
         if analyze {
             try await harness.service.analyze(sessionId: harness.sessionId, threshold: 10, minGroupSize: 2)
         }
         return harness
+    }
+
+    @Test("a settings change recomputes the new profile and recluster keeps the last successful profile")
+    func profileChangeDoesNotMixHashes() async throws {
+        struct ProfileState {
+            var dimension = 64
+            var decoded: [Int] = []
+        }
+        let state = LockedBox(ProfileState())
+        let harness = try makeHarness()
+        defer { try? FileManager.default.removeItem(atPath: (harness.photoPath as NSString).deletingLastPathComponent) }
+        let stat = try #require(tsStat(harness.photoPath))
+        let hashes = SimilarityHashRepo(connection: harness.db)
+        try hashes.upsert([.init(
+            sessionId: harness.sessionId, photoId: "photo-1", hashHex: "cccccccccccccccc",
+            fileSize: Int(stat.size), fileMtimeMs: stat.mtimeMs)])
+        let service = SimilarityService(
+            photoRepo: PhotoRepo(connection: harness.db), sessionRepo: harness.sessionRepo,
+            similarityResultRepo: SimilarityResultRepo(connection: harness.db),
+            clusterStateRepo: SimilarityClusterStateRepo(connection: harness.db),
+            connection: harness.db,
+            settings: ClosureSettingsReader { key in
+                guard key == .similarityPreviewMaxDimension else { return nil }
+                return state.lock.withLock { String(state.dimension) }
+            },
+            thumbnailProvider: { _, dimension in
+                state.lock.withLock { state.decoded.append(dimension) }
+                return uniformPixels
+            }
+        )
+
+        try await service.analyze(sessionId: harness.sessionId)
+        state.lock.withLock { state.dimension = 256 }
+        let reclustered = try await service.recluster(sessionId: harness.sessionId, threshold: 4, minGroupSize: 2)
+        #expect(reclustered.stats.totalUngrouped == 1)
+        #expect(state.lock.withLock { state.decoded } == [64])
+        try await service.analyze(sessionId: harness.sessionId)
+        try await service.analyze(sessionId: harness.sessionId)
+        #expect(state.lock.withLock { state.decoded } == [64, 256])
+        #expect(try hashes.getHashMap(sessionId: harness.sessionId) == ["photo-1": "cccccccccccccccc"])
     }
 
     @Test("recluster 回传 cluster/thresholds 相位，结果与簇状态同版本切换")

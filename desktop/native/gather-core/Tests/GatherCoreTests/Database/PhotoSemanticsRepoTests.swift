@@ -61,6 +61,43 @@ struct PhotoSemanticsRepoTests {
         #expect(decoded.skipped == 1, "旧版本行计入 skipped")
     }
 
+    @Test("SQL applies the model version before the ordered limit")
+    func limitsCurrentRowsAfterVersionFilter() throws {
+        let (db, repo) = try makeRepo()
+        defer { db.close() }
+        try insertPhotos(db, ids: ["p0", "p1", "p2"])
+        try repo.upsert([
+            semanticsRow("p0", modelVersion: Self.legacy),
+            semanticsRow("p1", modelVersion: Self.current),
+            semanticsRow("p2", modelVersion: Self.current),
+        ])
+        #expect(try repo.loadRows(sessionId: "s1", limit: 2, modelVersion: Self.current)
+            .map(\.photoId) == ["p1", "p2"])
+    }
+
+    @Test("a reindex invalidates old semantics and rejects an in-flight stale insert")
+    func reindexInvalidatesStaleInFlightSemanticArtifact() throws {
+        let (db, repo) = try makeRepo()
+        defer { db.close() }
+        try insertPhotos(db, ids: ["p1"])
+        let old = try #require(try PhotoRepo(connection: db).getBySessionProjection(sessionId: "s1").first)
+        let row = semanticsRow("p1", modelVersion: Self.current)
+        let computedBeforeChange = PhotoSemanticsInsert(
+            photoId: row.photoId, sessionId: row.sessionId, labelsJson: row.labelsJson,
+            feature: row.feature, featureDim: row.featureDim,
+            modelVersion: row.modelVersion, computedAt: row.computedAt, source: .init(photo: old)
+        )
+        try repo.upsert([computedBeforeChange])
+        #expect(try repo.count(sessionId: "s1") == 1)
+
+        try db.transaction {
+            try db.exec("UPDATE photos SET checksum_file_size = 100, checksum_file_mtime_ms = 1 WHERE id = 'p1'")
+            try IndexerRepo(connection: db).deletePhotoInputs(photoIds: ["p1"])
+        }
+        try repo.upsert([computedBeforeChange])
+        #expect(try repo.count(sessionId: "s1") == 0)
+    }
+
     @Test("clearStaleRows 清掉旧版本：indexedPhotoIds 不再含它们，当前版本行保留")
     func clearStaleRowsDropsLegacyRows() throws {
         let (db, repo) = try makeRepo()

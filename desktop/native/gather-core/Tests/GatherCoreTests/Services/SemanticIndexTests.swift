@@ -25,9 +25,11 @@ private final class FakeSemanticsStore: PhotoSemanticsStore {
 
     func load(photoId: String) throws -> PhotoSemanticsRow? { rows[photoId] }
 
-    func loadRows(sessionId: String, limit: Int) throws -> [PhotoSemanticsRow] {
+    func loadRows(
+        sessionId: String, limit: Int, modelVersion: String?
+    ) throws -> [PhotoSemanticsRow] {
         let filtered = rows.values
-            .filter { $0.sessionId == sessionId }
+            .filter { $0.sessionId == sessionId && (modelVersion == nil || $0.modelVersion == modelVersion) }
             .sorted { $0.photoId < $1.photoId }
         guard limit > 0 else { return filtered }
         return Array(filtered.prefix(limit))
@@ -296,11 +298,14 @@ struct SemanticIndexSearchTests {
             labelsJson: SemanticIndex.encodeLabels(labels),
             feature: SemanticFeatureCodec.encode([1, 0, 0]), featureDim: 3,
             modelVersion: "vision.fp0", computedAt: "2026-10-30T00:00:00.000Z")
+        store.rows["0older"] = row(photoId: "0older", vector: [1, 0, 0], modelVersion: "vision.fp1")
         let index = SemanticIndex(store: store)
+        #expect(try index.vectors(sessionId: "s1", limit: 2).vectors.map(\.photoId) == ["a", "b"])
+        #expect(try index.sceneGroups(sessionId: "s1", maxRows: 2).map(\.photoIds) == [["a", "b"]])
 
         let decoded = try index.vectors(sessionId: "s1")
         #expect(decoded.vectors.map(\.photoId) == ["a", "b"])
-        #expect(decoded.skipped == 1, "旧版本行计入 skipped，而不是参与比较")
+        #expect(decoded.skipped == 2, "旧版本行计入 skipped，而不是参与比较")
         #expect(try index.sceneGroups(sessionId: "s1").map(\.photoIds) == [["a", "b"]])
         // scanVectors 走 indexedPhotoIds(2 参)：旧版本照片不能进候选（fake 的显式实现生效）。
         let outcome = try index.similar(to: "a", sessionId: "s1", limit: 10, minSimilarity: 0.5)

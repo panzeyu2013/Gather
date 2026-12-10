@@ -62,10 +62,11 @@ private func makeLiveAPIs() throws -> (api: LiveSimilarityAPI, jobs: LiveJobAPI,
 
 /// 预置相似度 hash（file_size/mtime 与索引统计一致 → analyze 直接复用）。
 private func insertHash(_ db: DBConnection, sessionId: String, photoId: String, hashHex: String) throws {
-    _ = try db.prepare("""
-        INSERT INTO similarity_hashes (session_id, photo_id, hash_hex, file_size, file_mtime_ms)
-        VALUES (?, ?, ?, 100, 1000)
-    """).run([.text(sessionId), .text(photoId), .text(hashHex)])
+    try SimilarityHashRepo(connection: db).upsert([
+        SimilarityHashWrite(
+            sessionId: sessionId, photoId: photoId, hashHex: hashHex,
+            fileSize: 100, fileMtimeMs: 1_000, profile: SimilarityHashProfile.canonical)
+    ])
 }
 
 // MARK: - 用例

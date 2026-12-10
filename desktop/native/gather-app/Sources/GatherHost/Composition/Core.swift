@@ -7,6 +7,7 @@
 // 运行时见 Composition/Runtime.swift，API 适配见 FeatureAPIs.swift / Root.swift。
 import Foundation
 import AppKit
+import CryptoKit
 import os
 import GatherProtocol
 import GatherPersistence
@@ -18,6 +19,18 @@ import GatherUI
 
 /// 组合根服务图：构造后只读共享；AppComposition 逐字段转发（同一指针）。
 struct CompositionCore {
+    private static func systemFaceCache(for db: DBConnection) -> URL? {
+        guard SystemFaceAnalyzer.isAvailable, let path = db.storagePath,
+              let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let databasePath = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        let library = SHA256.hash(data: Data(databasePath.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return caches.appendingPathComponent("Gather/SystemFaces", isDirectory: true)
+            .appendingPathComponent(library, isDirectory: true)
+    }
+
     private static func otherInstanceRunning() -> Bool {
         // 只在 .app 包内判定；xctest / 裸二进制没有单实例语义。
         guard Bundle.main.bundleURL.pathExtension == "app",
@@ -239,6 +252,7 @@ struct CompositionCore {
             analysisRuns: AnalysisRunRepo(connection: db),
             deliveryItems: deliveryRepo, transactions: db,
             settings: settingsService,
+            systemFaceDirectory: systemFaceCache(for: db),
             writebackProvider: FaceKwWritebackBridge(writebackService: writebackService),
             delivery: deliveryCoordinator.adapter(for: .faceKeyword))
         let triageService = TriageService(
@@ -293,7 +307,8 @@ struct CompositionCore {
             dimensionsProvider: { path in
                 let dims = try RAWDecoder.getDimensions(path: path)
                 return (dims.width, dims.height)
-            })
+            },
+            onDeleted: { resolvedFaceKwService.discardSystemFaceCache(sessionId: $0) })
         let workspaceStatusService = WorkspaceStatusService(
             sessionRepo: sessionRepo, photoRepo: photoRepo,
             jobRepo: AnalysisJobRepo(connection: db),
@@ -325,7 +340,8 @@ struct CompositionCore {
             photoRepo: photoRepo,
             modelReviewRepo: ModelReviewRepo(connection: db),
             faceBoxes: { sessionId, photoIds in
-                try faceRepo.faceBoxes(sessionId: sessionId, photoIds: photoIds).map {
+                try faceRepo.faceBoxes(
+                    sessionId: sessionId, photoIds: photoIds, includeReviewCandidates: false).map {
                     ModelReviewFaceBox(
                         photoId: $0.photoId, x: $0.x, y: $0.y,
                         width: $0.width, height: $0.height, quality: $0.quality)

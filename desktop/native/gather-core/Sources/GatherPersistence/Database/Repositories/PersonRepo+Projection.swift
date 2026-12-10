@@ -50,7 +50,7 @@ extension PersonRepo {
                     FROM face_cluster_members fcm JOIN face_clusters fc ON fc.id = fcm.cluster_id
                     JOIN role_bindings rb ON rb.cluster_id = fc.id
                     JOIN face_observations fo ON fo.id = fcm.observation_id
-                    WHERE fc.session_id = ? AND fc.matched_person_id IS NOT NULL
+                    WHERE fc.session_id = ? AND fc.matched_person_id IS NOT NULL AND length(fo.embedding) > 0
                     """).run([.text(nowISOString()), .text(sessionId)])
             }
 
@@ -132,6 +132,7 @@ extension PersonRepo {
         )
         try connection.transaction {
             for emb in embeddings {
+                guard !emb.embedding.isEmpty else { continue }
                 _ = try stmt.run([
                     .text(emb.personId),
                     .blob(float32Data(emb.embedding)),
@@ -155,7 +156,11 @@ extension PersonRepo {
                 WHERE pe.photo_id = fo.photo_id AND pe.session_id = fo.session_id
                 AND (fo.quality = 0 OR fo.quality >= 0.35)
                 """).query()
-            return rows.filter { FaceIdentityPolicy.modelSpace(analysisSignature: $0[3].textValue ?? "") == modelSpace }
+            return rows.filter {
+                let signature = $0[3].textValue ?? ""
+                return FaceIdentityPolicy.modelSpace(analysisSignature: signature) == modelSpace
+                    && !FaceIdentityPolicy.needsDetectorCorroboration(analysisSignature: signature)
+            }
                 .map { PersonEmbeddingRef(personId: $0[0].textValue ?? "",
                                          embedding: $0[1].blobValue ?? Data(), faceObservationId: $0[2].intValue) }
         }

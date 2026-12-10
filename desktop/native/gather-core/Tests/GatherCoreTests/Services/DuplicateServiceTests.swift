@@ -220,6 +220,28 @@ struct DuplicatePureFunctionTests {
 
 @Suite("DuplicateService scan")
 struct DuplicateScanTests {
+    @Test("空分组也有有效版本，分析中目录变化不发布旧结果")
+    func scanRequiresTheSameCatalogRevision() async throws {
+        let harness = try makeDuplicateHarness()
+        let id = harness.sessionId
+        let db = harness.db
+        let state = GroupAnalysisRepo(connection: db)
+        let result = try await harness.service.scanDuplicates(sessionId: id)
+        #expect(result.totalDuplicates == 0)
+        #expect(try state.hasCurrentDuplicates(sessionId: id))
+        _ = try SessionRepo(connection: db).bumpIndexSeq(id: id)
+        #expect(try !state.hasCurrentDuplicates(sessionId: id))
+
+        await #expect(throws: GroupAnalysisInputsChanged.self) {
+            try await harness.service.scanDuplicates(sessionId: id) { _, _, event in
+                if event == "duplicate.done" {
+                    _ = try? SessionRepo(connection: db).bumpIndexSeq(id: id)
+                }
+            }
+        }
+        #expect(try !state.hasCurrentDuplicates(sessionId: id))
+    }
+
     @Test("同内容文件形成精确组（含 checksum 回写与 similarity_hashes 落库）")
     func exactDuplicatesFormExactGroup() async throws {
         let harness = try makeDuplicateHarness()
@@ -243,13 +265,13 @@ struct DuplicateScanTests {
         // 精确重复不进视觉组：uniform 像素的 hash 已写库但被排除。
         let hashCount = try rowCount(
             harness.db,
-            "SELECT COUNT(*) FROM similarity_hashes WHERE session_id = ?",
-            [.text(harness.sessionId)]
+            "SELECT COUNT(*) FROM similarity_hash_artifacts WHERE profile = ?",
+            [.text(SimilarityHashProfile.canonical)]
         )
         #expect(hashCount == 2)
         let hashRows = try harness.db.prepare(
-            "SELECT hash_hex, file_size FROM similarity_hashes WHERE session_id = ? ORDER BY photo_id"
-        ).query([.text(harness.sessionId)])
+            "SELECT hash_hex, file_size FROM similarity_hash_artifacts WHERE profile = ? ORDER BY photo_id"
+        ).query([.text(SimilarityHashProfile.canonical)])
         #expect(hashRows.allSatisfy { $0[0].textValue == "0000000000000000" })
         #expect(hashRows.allSatisfy { $0[1].intValue == Int64(jpegFixtureBytes.count) })
 
@@ -359,15 +381,17 @@ struct DuplicateScanTests {
             return uniformPixels
         })
         let pathA = try addPhoto(harness, id: "a", name: "a.jpg", content: jpegFixtureBytes)
-        try addPhoto(harness, id: "b", name: "b.png", content: pngFixtureBytes)
-        let statA = tsStat(pathA)!
-        _ = try harness.db.prepare("""
-            INSERT INTO similarity_hashes (session_id, photo_id, hash_hex, file_size, file_mtime_ms)
-            VALUES (?, ?, ?, ?, ?)
-            """).run([
-                .text(harness.sessionId), .text("a"), .text("0000000000000000"),
-                .int(statA.size), .real(statA.mtimeMs),
-            ])
+        let pathB = try addPhoto(harness, id: "b", name: "b.png", content: pngFixtureBytes)
+        let statA = try #require(tsStat(pathA))
+        let statB = try #require(tsStat(pathB))
+        try SimilarityHashRepo(connection: harness.db).upsert([
+            .init(sessionId: harness.sessionId, photoId: "a", hashHex: "0000000000000000",
+                  fileSize: Int(statA.size), fileMtimeMs: statA.mtimeMs,
+                  profile: SimilarityHashProfile.canonical),
+            .init(sessionId: harness.sessionId, photoId: "b", hashHex: "ffffffffffffffff",
+                  fileSize: Int(statB.size), fileMtimeMs: statB.mtimeMs,
+                  profile: SimilarityHashProfile.value(maxDimension: 64)),
+        ])
 
         let result = try await harness.service.scanDuplicates(sessionId: harness.sessionId)
 
@@ -542,8 +566,8 @@ struct DuplicateScanTests {
         // 事务必须从未执行——checksum 未回写、无 hash 行、无分组行。
         #expect(try photoChecksum(harness.db, "p1") == "")
         #expect(try rowCount(
-            harness.db, "SELECT COUNT(*) FROM similarity_hashes WHERE session_id = ?",
-            [.text(harness.sessionId)]
+            harness.db, "SELECT COUNT(*) FROM similarity_hash_artifacts WHERE profile = ?",
+            [.text(SimilarityHashProfile.canonical)]
         ) == 0)
         #expect(try rowCount(
             harness.db, "SELECT COUNT(*) FROM duplicate_groups WHERE session_id = ?",

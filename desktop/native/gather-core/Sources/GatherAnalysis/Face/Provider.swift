@@ -47,7 +47,7 @@ public enum FaceProviderError: Error, Equatable {
 public struct FaceInferenceConfig: Equatable, Sendable {
     /// 检测置信度阈值（TS settings detect_confidence，默认 0.5）。
     public var confidenceThreshold: Double
-    /// NMS 阈值（TS nms_threshold，默认 0.4；Vision 自带 NMS，保留字段对齐语义）。
+    /// 重叠区域补检时去除重复人脸的 IoU 阈值。
     public var nmsThreshold: Double
     /// 每图最大检测数（TS max_detections，默认 100）。
     public var maxDetections: Int
@@ -62,7 +62,7 @@ public struct FaceInferenceConfig: Equatable, Sendable {
     public var encodeInputSize: Int
     /// 质量不达标回退 ONNX 开关（0.3c 对账门未过时置 true，上层决定路由）。
     public var fallbackToOnnxEnabled: Bool
-    /// 专用人脸嵌入模型路径（settings face_embedding_model_path；空 = 内置 Vision 特征）。
+    /// 专用人脸嵌入模型路径（settings face_embedding_model_path；空 = 内置 SFace）。
     /// 非空但不可加载时推理直接报错——禁止静默回退（会混用两套向量空间，见 EmbeddingModel）。
     public var faceEmbeddingModelPath: String
     /// 模型版本标签（settings face_embedding_model_version），写进 observation 供追溯。

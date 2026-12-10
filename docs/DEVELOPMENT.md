@@ -260,7 +260,7 @@ GatherHost（AppComposition 组合根、AppRuntime、Live*API）
   ↓
 GatherApplication（服务编排；交付在 GatherDelivery）
   ├── GatherPersistence：SQLite WAL + SchemaCurrent
-  │     （55 表 / 451 列 / 86 索引 / 81 外键，user_version=1）
+  │     （57 表 / 461 列 / 87 索引 / 84 外键，user_version=1）
   ├── GatherAnalysis：图像读取、Vision 人脸、RAW/ImageIO 解码
   ├── GatherMetadataIO：XMP/JPEG/IPTC 写盘（#1 从 Host 抽出，只被宿主装配）
   ├── WorkflowRegistry：8 条 job workflow（#3 从 Host 回迁）
@@ -352,7 +352,7 @@ GatherApplication（服务编排；交付在 GatherDelivery）
   `NSRegularExpression` 缓存；不要新造裸构造点。
 - **SQLite 基准（开发工具，非门禁、不进 CI）**：`python3 scripts/perf-sqlite-bench.py
   [--rows 20000] [--compare] [--repeats 31]` 从 `SchemaCurrent` 的真实 DDL 建内存库
-  （校验 55 表 / 86 索引 / 81 外键），固定 seed 合成数据后跑热点查询（warm + median）与
+  （校验 57 表 / 87 索引 / 84 外键），固定 seed 合成数据后跑热点查询（warm + median）与
   `EXPLAIN QUERY PLAN`；`--compare` 输出旧/新 SQL 的 A/B 与加速比。只依赖 python3 标准库，
   Linux / macOS 均可跑；数字受机器与 IO 影响，只用于相对比较。
 - **SQLite 默认 PRAGMA（round-4）**：文件库连接（读写连接、只读池、备份校验连接）默认

@@ -2,8 +2,8 @@
 // P0 / F0：全量聚类提交事务内应用人工约束（separate/together），
 // 保证拆分在 recluster 后保持、合并后可逆。
 //
-// 冲突策略：绑定簇一律跳过（绝不拆用户身份投影）；separate 优先于 together；
-// 最多 3 轮收敛；异常只记日志，不阻断本次分析提交。
+// 绑定簇一律跳过；separate 优先于 together。
+// 某个后端没检测到锚点时，保留约束，后续分析可继续应用。
 import Foundation
 import GatherAnalysis
 import GatherPersistence
@@ -14,8 +14,6 @@ struct ClusterConstraintReport: Sendable, Equatable {
     var togetherApplied = 0
     var skippedBound = 0
     var skippedUnresolved = 0
-    var deletedConstraints = 0
-    var prunedConstraints = 0
 }
 
 extension FaceKwService {
@@ -26,7 +24,6 @@ extension FaceKwService {
         var report = ClusterConstraintReport()
         let constraints = try faceRepo.getConstraints(sessionId: sessionId)
         guard !constraints.isEmpty else { return report }
-        var deleted = Set<Int64>()
 
         // 每轮只应用一条（应用后簇结构已变，必须重读）；轮数必须覆盖全部约束，
         // 不能固定 64 上限（多出的约束会静默不生效）。
@@ -40,23 +37,10 @@ extension FaceKwService {
 
             // separate 优先：每个约束只处理一个共享簇。
             for constraint in constraints where constraint.kind == .separate {
-                guard !deleted.contains(constraint.id) else { continue }
                 let memberRows = resolve(constraint.memberKeys, among: allMembers)
                 let peerRows = resolve(constraint.peerKeys, among: allMembers)
-                let memberKeys = keys(for: memberRows)
-                let peerKeys = keys(for: peerRows)
-                if memberKeys.isEmpty || peerKeys.isEmpty {
-                    // 一侧语义为空（成员已全部不存在）：整条删除。
-                    try faceRepo.deleteConstraint(id: constraint.id)
-                    deleted.insert(constraint.id)
-                    report.deletedConstraints += 1
-                    continue
-                }
-                if memberKeys != constraint.memberKeys || peerKeys != constraint.peerKeys {
-                    // 剪除失效键：写回解析成功的键，下一轮按新键继续。
-                    try faceRepo.updateConstraintKeys(
-                        id: constraint.id, memberKeys: memberKeys, peerKeys: peerKeys)
-                    report.prunedConstraints += 1
+                if memberRows.isEmpty || peerRows.isEmpty {
+                    report.skippedUnresolved += 1
                     continue
                 }
                 // 约束两侧可能各自跨多个簇：必须取“同时包含两侧成员”的公共簇，
@@ -112,20 +96,9 @@ extension FaceKwService {
 
             if !didChange {
                 for constraint in constraints where constraint.kind == .together {
-                    guard !deleted.contains(constraint.id) else { continue }
                     let rows = resolve(constraint.memberKeys, among: allMembers)
-                    let pruned = keys(for: rows)
-                    if pruned.count < 2 {
-                        // 语义不足两人：约束不再有意义。
-                        try faceRepo.deleteConstraint(id: constraint.id)
-                        deleted.insert(constraint.id)
-                        report.deletedConstraints += 1
-                        continue
-                    }
-                    if pruned != constraint.memberKeys {
-                        try faceRepo.updateConstraintKeys(
-                            id: constraint.id, memberKeys: pruned, peerKeys: constraint.peerKeys)
-                        report.prunedConstraints += 1
+                    if rows.count < 2 {
+                        report.skippedUnresolved += 1
                         continue
                     }
                     let clusterIds = Set(rows.map(\.clusterId))
@@ -136,7 +109,8 @@ extension FaceKwService {
                     }
                     guard let target = clusterIds.min() else { continue }
                     let movingMembers = rows.filter { $0.clusterId != target }
-                    let mergedIds = Set(rows.map(\.id))
+                    let mergedIds = Set(rows.map(\.id)).union(
+                        allMembers.lazy.filter { $0.clusterId == target }.map(\.id))
                     if violatesSeparate(mergedIds: mergedIds, constraints: constraints, allMembers: allMembers) {
                         continue
                     }
@@ -174,19 +148,6 @@ extension FaceKwService {
         return report
     }
 
-    /// 已解析成员 → 约束键（用于剪除失效键）；无 observation 的成员不能生成键。
-    private func keys(for rows: [FaceClusterMemberRow]) -> [FaceClusterConstraintKey] {
-        rows.compactMap { row in
-            guard let observationId = row.observationId else { return nil }
-            return FaceClusterConstraintKey(
-                observationId: observationId,
-                photoId: row.photoId,
-                bbox: parseBbox(row.bbox)
-            )
-        }
-    }
-
-
     // MARK: - 解析
 
     private func resolve(
@@ -195,7 +156,9 @@ extension FaceKwService {
     ) -> [FaceClusterMemberRow] {
         var resolved: [FaceClusterMemberRow] = []
         for key in keys {
-            if let exact = members.first(where: { $0.observationId == key.observationId }) {
+            if let exact = members.first(where: {
+                $0.observationId == key.observationId && $0.photoId == key.photoId
+            }) {
                 resolved.append(exact)
                 continue
             }

@@ -176,7 +176,7 @@ struct QualityAnalyzeTests {
         #expect(result.confidence == 0.55)
         #expect(result.warnings == ["motion_blur"])
         #expect(result.modelId == "technical-quality")
-        #expect(result.modelVersion == "2")
+        #expect(result.modelVersion == QualityService.modelVersion)
         #expect(result.inputFingerprint == "\(stat.size):\(stat.mtimeMs.rounded())")
         #expect(result.relativeRank == nil)
 

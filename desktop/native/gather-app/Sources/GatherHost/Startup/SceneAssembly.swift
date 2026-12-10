@@ -301,6 +301,9 @@ extension AppBootstrap {
         let triageNavigationAPI = appServices.navigation
         let triageGroupArtifacts = AITriageGroupArtifactsCoordinator(
             deps: AITriageGroupArtifactsCoordinator.Dependencies(
+                hasCurrentDuplicates: { sessionId in
+                    try GroupAnalysisRepo(connection: triageDatabase).hasCurrentDuplicates(sessionId: sessionId)
+                },
                 listJobs: { try triageJobService.list(status: nil, includeCheckpoint: false) },
                 enqueueDuplicateScan: { sessionId in
                     // dedupeKey 带批次 nonce：终态同 key 默认 inheritCheckpoint，
@@ -318,17 +321,10 @@ extension AppBootstrap {
                     let _: DuplicateScanResult? = try await triageJobService
                         .waitForResult(jobId: jobId, timeoutMs: timeoutMs)
                 },
-                hasNavigationGroups: { sessionId in
-                    // 已有组不重算（任务边界：只补缺失的组，不动已有结果）。
-                    let groups = try NavigationRepo(connection: triageDatabase)
-                        .listGroups(sessionId: sessionId)
-                    return !groups.isEmpty
-                },
                 analyzeNavigation: { sessionId in
                     _ = try await triageNavigationAPI.analyze(
                         NavigationAnalyzeParams(sessionId: sessionId))
                 },
-                now: { Date() },
                 log: { message in
                     GatherLogger.log(message, level: .info)
                 }))

@@ -100,6 +100,33 @@ struct FacetQueryTests {
         #expect(total == 3)
     }
 
+    @Test("先筛选可见变体，再选每个资产的首张 RAW 或最早照片")
+    func selectsRepresentativeAfterFiltering() throws {
+        let (db, sessionId) = try makeDB()
+        try queryInsertAsset(db, id: "pair")
+        _ = try db.prepare("""
+            UPDATE photos SET asset_id = 'pair', filename = 'p1.JPG', filepath = '/tmp/p1.JPG' WHERE id = 'p1'
+            """).run([])
+        try queryInsertPhoto(db, id: "p1-raw", sessionId: sessionId, filepath: "/tmp/p1.NEF", assetId: "pair")
+        try MetadataCacheRepo(connection: db).upsert(
+            photoId: "p1-raw", sessionId: sessionId, data: MetadataCacheInput(cameraModel: "RAW"))
+
+        let query = FacetQuery(connection: db)
+        let empty = FilterGroup(logic: .and, conditions: [])
+        let results = try query.buckets(sessionId: sessionId, criteria: empty, dimensions: [.camera, .iso])
+        #expect(results[.camera]?.map(\.value) == ["A", "B", "RAW"])
+        #expect(results[.iso] == [FacetBucket(value: "400", count: 2)])
+
+        let jpeg = FilterGroup(logic: .and, conditions: [
+            .rule(FilterRule(field: "filename", operator: .eq, value: .string("p1.JPG"))),
+        ])
+        #expect(try query.buckets(sessionId: sessionId, criteria: jpeg, dimension: .camera)
+                == [FacetBucket(value: "A", count: 1)])
+        _ = try db.prepare("UPDATE photos SET archived_at = '2026-12-01' WHERE id = 'p1-raw'").run([])
+        #expect(try query.buckets(sessionId: sessionId, criteria: empty, dimension: .camera)
+                == [FacetBucket(value: "A", count: 2), FacetBucket(value: "B", count: 1)])
+    }
+
     @Test("limit 生效，且结果按计数降序")
     func limitAndOrder() throws {
         let (db, sessionId) = try makeDB()
@@ -108,6 +135,29 @@ struct FacetQueryTests {
         let top = try query.buckets(sessionId: sessionId, criteria: empty, dimension: .camera, limit: 1)
         #expect(top.count == 1)
         #expect(top[0].count == 2)
+    }
+
+    @Test("批量 facet 与逐维结果一致，各维只移除自己的筛选条件")
+    func batchedFacetsKeepIndependentFiltersAndLimits() throws {
+        let (db, sessionId) = try makeDB()
+        let query = FacetQuery(connection: db)
+        let criteria = FilterGroup(logic: .and, conditions: [
+            .rule(FilterRule(field: "camera_model", operator: .eq, value: .string("A"))),
+            .group(FilterGroup(logic: .or, conditions: [
+                .rule(FilterRule(field: "iso", operator: .eq, value: .number(400))),
+                .rule(FilterRule(field: "lens_model", operator: .eq, value: .string("XF23"))),
+            ])),
+        ])
+        let dimensions = FacetDimension.allCases
+        for limit in [1, 10] {
+            let batch = try query.buckets(
+                sessionId: sessionId, criteria: criteria, dimensions: dimensions + [.camera], limit: limit)
+            for dimension in dimensions {
+                let single = try query.buckets(
+                    sessionId: sessionId, criteria: criteria, dimension: dimension, limit: limit)
+                #expect(batch[dimension] == single)
+            }
+        }
     }
 
     @Test("输入契约：Protocol 白名单与 FacetDimension 一一对应；未知维/越界 limit 显式失败")

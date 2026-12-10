@@ -395,23 +395,12 @@ extension IndexerService {
                     }
                     requestedRoots.insert(canonical)
                 }
-                let orderedRoots = requestedRoots.sorted {
-                    let leftDepth = $0.split(separator: "/").count
-                    let rightDepth = $1.split(separator: "/").count
-                    if leftDepth != rightDepth { return leftDepth < rightDepth }
-                    return $0 < $1
-                }
-                var scanRoots: [String] = []
-                var redundantRoots = 0
-                for root in orderedRoots {
-                    if scanRoots.contains(where: {
-                        $0 != root && ScanPath.isWithin(candidate: root, root: $0)
-                    }) {
-                        redundantRoots += 1
-                        continue
-                    }
-                    scanRoots.append(root)
-                }
+                let scanRoots = requestedRoots
+                    .filter { !Self.hasRequestedAncestor($0, in: requestedRoots) }
+                    .map { (depth: $0.split(separator: "/").count, path: $0) }
+                    .sorted { ($0.depth, $0.path) < ($1.depth, $1.path) }
+                    .map(\.path)
+                let redundantRoots = requestedRoots.count - scanRoots.count
                 if redundantRoots > 0 {
                     GatherLogger.log(
                         "metadata.scan: \(redundantRoots) requested path(s) already covered by an ancestor entry",
@@ -497,31 +486,31 @@ extension IndexerService {
             // 扫描期间可能有并发写者改 photos.filepath（淘汰移出）。existing 快照
             // 是旧路径，若直接 markMissing 会把已移走的行判成 missing 且此后不再
             // 对账（新路径在 _rejects 被排除）。按 id 重读当前路径再判。
-            var currentPaths: [String: String] = [:]
-            do {
-                for row in try self.photoRepo.getBySessionProjection(sessionId: sessionId) {
-                    currentPaths[row.id] = row.filepath
-                }
-            } catch {
-                // 重读失败时退回旧快照语义（宁可漏标 missing，也不误标）。
-            }
+            var missingCandidates: [(photo: PhotoProjectionRow, normalized: String)] = []
             for photo in existing {
-                if let current = currentPaths[photo.id],
-                   ScanPath.canonical(current) != ScanPath.canonical(photo.filepath) {
-                    continue
-                }
                 let normalized = ScanPath.canonical(photo.filepath)
                 // 全树扫描覆盖每条存量路径；显式集合只覆盖展开后的并集——
                 // 集合外的照片不属于本次扫描范围，不得误标 missing。
-                let inRequested = requestedPaths == nil || requestedCoverage.contains(normalized)
+                guard requestedPaths == nil || requestedCoverage.contains(normalized),
+                      !discoveredSet.contains(normalized), !relinkedPhotoIds.contains(photo.id) else { continue }
                 // 淘汰件被移到 _rejects（已在库中改过 filepath）：全树扫描不遍历该目录，
                 // 绝不能因此把它们判成 missing/offline。
                 let inRejects = rejectsRoot.map {
                     ScanPath.isWithin(candidate: normalized, root: $0)
                 } ?? false
-                if inRequested, !inRejects,
-                    !discoveredSet.contains(normalized),
-                    !relinkedPhotoIds.contains(photo.id) {
+                if !inRejects { missingCandidates.append((photo, normalized)) }
+            }
+            if !missingCandidates.isEmpty {
+                var currentPaths: [String: String] = [:]
+                if let rows = try? self.photoRepo.getBySessionProjection(sessionId: sessionId) {
+                    for row in rows { currentPaths[row.id] = row.filepath }
+                }
+                for candidate in missingCandidates {
+                    let photo = candidate.photo
+                    if let current = currentPaths[photo.id], current != photo.filepath,
+                       ScanPath.canonical(current) != candidate.normalized {
+                        continue
+                    }
                     missing.append(photo)
                 }
             }
@@ -579,6 +568,17 @@ extension IndexerService {
     }
 
     // ─────────────────────────── 遍历 ───────────────────────────
+
+    /// Roots have already been canonicalized. Walk slash boundaries so a sibling
+    /// such as "shoot-2" is independent of "shoot".
+    private static func hasRequestedAncestor(_ path: String, in roots: Set<String>) -> Bool {
+        var prefix = path[...]
+        while let slash = prefix.lastIndex(of: "/"), slash > prefix.startIndex {
+            prefix = prefix[..<slash]
+            if roots.contains(String(prefix)) { return true }
+        }
+        return false
+    }
 
     /// TS: walk —— 顺序递归遍历（lstat 判目录，符号链接不进递归），
     /// 事件经有界通道流出；不可读非根目录产出 unreadableDirectory 事件，

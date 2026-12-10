@@ -290,14 +290,13 @@ public final class SemanticIndex {
 
     // MARK: 读
 
-    /// 会话内**当前模型版本**的全部向量（可限制行数；limit <= 0 = 不限；旧版本行计入 skipped）。
-    ///
-    /// **顺序：先 `LIMIT` 后版本过滤**（第二轮评审 P2）：`loadRows(sessionId:limit:)` 在 SQL 里
-    /// 按 `computed_at, photo_id` 取前 `limit` 行，本方法随后才剔除旧 `model_version` 的行。
-    /// 因此会话里混有旧版本行时它们会占掉配额，返回的当前版本向量可能少于 `limit`
-    /// （极端时为空）。把版本过滤下推成 `WHERE model_version = ?` 要改协议签名，列为后续项。
+    /// 会话内当前模型版本的向量。限量查询优先筛选模型版本，再取前 limit 行。
+    /// 不限量时也统计因为版本不匹配而跳过的历史行。
     public func vectors(sessionId: String, limit: Int = 0) throws -> (vectors: [SemanticVector], skipped: Int) {
-        try decode(store.loadRows(sessionId: sessionId, limit: limit))
+        try decode(store.loadRows(
+            sessionId: sessionId, limit: limit,
+            modelVersion: limit > 0 ? ImageSemanticsExtractor.modelVersion : nil
+        ))
     }
 
     /// 指定照片的向量（图搜图的查询侧）。
@@ -536,10 +535,6 @@ public final class SemanticIndex {
 
     /// 会话内场景分组（标签 Jaccard ≥ threshold 或余弦 ≥ cosine）。
     /// 只返回 ≥ 2 张的组；组内按相似度并入 leader，最多 maxClusterRows 行参与。
-    ///
-    /// **顺序：先 `LIMIT` 后版本过滤**（同 `vectors(limit:)`）：`loadRows(sessionId:limit:)`
-    /// 先按 `computed_at, photo_id` 取前 `maxRows` 行，再由 `decode` 剔除旧版本行；
-    /// 旧行会占配额，实际参与分组的行数可能少于 `maxRows`。下推 SQL 是后续项。
     public func sceneGroups(
         sessionId: String,
         labelJaccard: Double = SemanticIndex.defaultLabelJaccard,
@@ -547,7 +542,7 @@ public final class SemanticIndex {
         maxRows: Int = SemanticIndex.maxClusterRows
     ) throws -> [SemanticSceneGroup] {
         let limit = maxRows > 0 ? maxRows : Self.maxClusterRows
-        let decoded = try decode(store.loadRows(sessionId: sessionId, limit: limit))
+        let decoded = try vectors(sessionId: sessionId, limit: limit)
         return Self.cluster(
             decoded.vectors, labelJaccard: labelJaccard, cosineThreshold: cosine)
     }
@@ -700,6 +695,10 @@ public final class SemanticIndex {
             offset = end
             // loadRows(sessionId:photoIds:) 内部再按 800 分块做 IN 查询。
             for row in try store.loadRows(sessionId: sessionId, photoIds: chunk) {
+                guard row.modelVersion == ImageSemanticsExtractor.modelVersion else {
+                    skipped += 1
+                    continue
+                }
                 let vector = SemanticFeatureCodec.decode(row.feature, dimension: row.featureDim)
                 guard !vector.isEmpty else { skipped += 1; continue }
                 // 同一会话内只比较同维向量：系统升级后 2048 vs 1024 混排会让余弦恒 -1。
@@ -780,8 +779,8 @@ public final class SemanticIndex {
 /// feature print + 分类标签的采集器。失败一律 .failure(.unsupported/.requestFailed)，
 /// 调用方跳过并记 semantic_unavailable，绝不阻断 model.review。
 public enum ImageSemanticsExtractor {
-    /// 写入 photo_semantics.model_version 的值：feature print/标签语义变化时升这里。
-    public static let modelVersion = "vision.fp1"
+    /// 包含采集图像、Vision 请求和向量存储格式的版本。旧行无法确认这些参数，需重新生成。
+    public static let modelVersion = "vision.fp2-classify2.cg1280.f16-v1"
     /// 标签上限（plan §3.11.5 top-8）。
     public static let maxLabels = 8
     /// 低于该置信度的标签丢弃（Vision 会给一长串 ~0.01 的噪声标签）。
@@ -803,6 +802,8 @@ public enum ImageSemanticsExtractor {
         let handler = VNImageRequestHandler(cgImage: image)
         let featureRequest = VNGenerateImageFeaturePrintRequest()
         let classifyRequest = VNClassifyImageRequest()
+        featureRequest.revision = VNGenerateImageFeaturePrintRequestRevision2
+        classifyRequest.revision = VNClassifyImageRequestRevision2
         do {
             try handler.perform([featureRequest, classifyRequest])
         } catch {

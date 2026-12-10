@@ -23,11 +23,13 @@ extension FaceKeywordingView {
                         // TS range slider（渐变轨道）+ 数字输入（SliderInput）。
                         SliderInputView(title: l10n("人脸相似度"), value: bindable.eps, range: 0.3...0.95, step: 0.01)
                             .disabled(viewModel.analysisPhase == .running)
-                        Text(l10n("人脸相似度下限 0.30–0.95：只有相似度不低于该值才归为同一人，数值越大分组越严格。"))
+                        Text(l10n(viewModel.systemAnalysisSelected
+                                  ? "人脸相似度仅用于 Vision + Core ML。macOS 系统引擎自行判定相似度。"
+                                  : "提高相似度下限会使 Vision + Core ML 的分组更严格。"))
                             .font(GatherFont.secondary).foregroundStyle(.secondary)
                         SliderInputIntView(title: l10n("最少出现次数"), value: bindable.minSamples, range: 2...20)
                             .disabled(viewModel.analysisPhase == .running)
-                        Text(l10n("每个簇最少包含的人脸数量（2–20）。"))
+                        Text(l10n("自动分组所需的不同照片数。"))
                             .font(GatherFont.secondary).foregroundStyle(.secondary)
                     }
                     .padding(.top, GatherMetrics.Space.xs)
@@ -54,6 +56,10 @@ extension FaceKeywordingView {
                         .gatherButton(.secondary)
                         .help(l10n("停止正在运行的人脸分析"))
                     } else if viewModel.analysisPhase == .done {
+                        Button(l10n("重新分析"), systemImage: "play.fill") {
+                            Task { await viewModel.analyze() }
+                        }
+                        .gatherButton(.primary)
                         Button(l10n("仅重新聚类"), systemImage: "arrow.triangle.2.circlepath") {
                             // 先弹确认（影响面真实计数），确认分支才发 fkw.recluster。
                             let impact = viewModel.reclusterImpact()
@@ -62,7 +68,7 @@ extension FaceKeywordingView {
                                 boundClusterCount: impact.boundClusterCount
                             )
                         }
-                        .gatherButton(.primary)
+                        .gatherButton(.secondary)
                         .help(l10n("按当前参数重建全部人脸簇（会还原人工绑定）"))
                     } else {
                         Button(l10n("开始分析"), systemImage: "play.fill") {
@@ -88,7 +94,9 @@ extension FaceKeywordingView {
         if viewModel.modelsMissing {
             HStack(spacing: GatherMetrics.Space.s) {
                 NativeBanner(
-                    text: l10n("人脸模型不可用，请前往设置恢复内置模型或重新选择。"),
+                    text: l10n(viewModel.systemEngineUnsupported
+                               ? "macOS 系统人脸分析需要 macOS 27 或更新版本。请在设置中选择另一个引擎。"
+                               : "人脸模型不可用，请前往设置恢复内置模型或重新选择。"),
                     systemImage: "exclamationmark.triangle.fill",
                     color: GatherTheme.warning
                 )

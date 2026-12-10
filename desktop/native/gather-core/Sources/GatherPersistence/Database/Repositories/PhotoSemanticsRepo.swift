@@ -9,6 +9,21 @@
 import Foundation
 import GatherProtocol
 
+/// 索引已读取的源文件快照。采集期间如遇重新索引，旧解码不得回填新内容的行。
+public struct PhotoSemanticsSource: Equatable, Sendable {
+    let assetFileId: String?
+    let filepath: String
+    let fileSize: Int
+    let fileMtimeMs: Double
+
+    public init(photo: PhotoProjectionRow) {
+        assetFileId = photo.assetFileId
+        filepath = photo.filepath
+        fileSize = photo.checksumFileSize
+        fileMtimeMs = photo.checksumFileMtimeMs
+    }
+}
+
 /// 语义行写入载荷（feature 已由调用方编码）。
 public struct PhotoSemanticsInsert: Equatable, Sendable {
     public let photoId: String
@@ -20,6 +35,7 @@ public struct PhotoSemanticsInsert: Equatable, Sendable {
     public let featureDim: Int
     public let modelVersion: String
     public let computedAt: String
+    public let source: PhotoSemanticsSource?
 
     public init(
         photoId: String,
@@ -28,7 +44,8 @@ public struct PhotoSemanticsInsert: Equatable, Sendable {
         feature: Data?,
         featureDim: Int,
         modelVersion: String,
-        computedAt: String
+        computedAt: String,
+        source: PhotoSemanticsSource? = nil
     ) {
         self.photoId = photoId
         self.sessionId = sessionId
@@ -37,6 +54,7 @@ public struct PhotoSemanticsInsert: Equatable, Sendable {
         self.featureDim = featureDim
         self.modelVersion = modelVersion
         self.computedAt = computedAt
+        self.source = source
     }
 }
 
@@ -75,8 +93,8 @@ public protocol PhotoSemanticsStore {
     /// 同一 photo 覆盖写（photo_semantics 以 photo_id 为主键）。
     func upsert(_ inserts: [PhotoSemanticsInsert]) throws
     func load(photoId: String) throws -> PhotoSemanticsRow?
-    /// 会话内全部行（按 computed_at 升序，稳定顺序便于测试与分页）。
-    func loadRows(sessionId: String, limit: Int) throws -> [PhotoSemanticsRow]
+    /// 会话内行（按 computed_at, photo_id 升序）。指定版本时先过滤，再应用行数限制。
+    func loadRows(sessionId: String, limit: Int, modelVersion: String?) throws -> [PhotoSemanticsRow]
     /// 指定照片集合的行（分块 IN；图搜图的候选裁剪用）。
     func loadRows(sessionId: String, photoIds: [String]) throws -> [PhotoSemanticsRow]
     /// 已建语义行的 photo_id 集合（不回读 BLOB）：语义回填的增量判断用。
@@ -100,8 +118,8 @@ public protocol PhotoSemanticsStore {
 }
 
 public extension PhotoSemanticsStore {
-    func loadRows(sessionId: String) throws -> [PhotoSemanticsRow] {
-        try loadRows(sessionId: sessionId, limit: 0)
+    func loadRows(sessionId: String, limit: Int = 0) throws -> [PhotoSemanticsRow] {
+        try loadRows(sessionId: sessionId, limit: limit, modelVersion: nil)
     }
 }
 
@@ -124,18 +142,31 @@ public final class PhotoSemanticsRepo: PhotoSemanticsStore {
                 INSERT OR REPLACE INTO photo_semantics (
                   photo_id, session_id, labels_json, feature, feature_dim,
                   model_version, computed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                )
+                SELECT p.id, p.session_id, ?, ?, ?, ?, ?
+                FROM photos p
+                WHERE p.id = ? AND p.session_id = ?
+                  AND (? IS NULL OR (
+                    p.filepath = ? AND p.asset_file_id IS ?
+                    AND p.checksum_file_size = ? AND p.checksum_file_mtime_ms = ?
+                  ))
                 """)
             for insert in inserts {
                 let labels = insert.labelsJson.isEmpty ? "[]" : insert.labelsJson
+                let source = insert.source
                 _ = try statement.run([
-                    .text(insert.photoId),
-                    .text(insert.sessionId),
                     .text(labels),
                     insert.feature.map(DBValue.blob) ?? .null,
                     .int(Int64(max(0, insert.featureDim))),
                     .text(insert.modelVersion),
                     .text(insert.computedAt),
+                    .text(insert.photoId),
+                    .text(insert.sessionId),
+                    source == nil ? .null : .int(1),
+                    source.map { .text($0.filepath) } ?? .null,
+                    source?.assetFileId.map(DBValue.text) ?? .null,
+                    source.map { .int(Int64($0.fileSize)) } ?? .null,
+                    source.map { .real($0.fileMtimeMs) } ?? .null,
                 ])
             }
         }
@@ -151,19 +182,21 @@ public final class PhotoSemanticsRepo: PhotoSemanticsStore {
         return row.map(Self.decode)
     }
 
-    /// 会话内全部行（按 computed_at, photo_id 升序）。
-    ///
-    /// **LIMIT 在 SQL 里先生效、不按 model_version 过滤**：调用方（SemanticIndex）解码时
-    /// 才剔除旧版本行，旧行会占配额（版本过滤下推 SQL 是后续项）。
-    public func loadRows(sessionId: String, limit: Int) throws -> [PhotoSemanticsRow] {
+    public func loadRows(
+        sessionId: String, limit: Int, modelVersion: String?
+    ) throws -> [PhotoSemanticsRow] {
         var params: [DBValue?] = [.text(sessionId)]
         var sql = """
             SELECT photo_id, session_id, labels_json, feature, feature_dim,
                    model_version, computed_at
             FROM photo_semantics
             WHERE session_id = ?
-            ORDER BY computed_at ASC, photo_id ASC
             """
+        if let modelVersion {
+            sql += "\nAND model_version = ?"
+            params.append(.text(modelVersion))
+        }
+        sql += "\nORDER BY computed_at ASC, photo_id ASC"
         if limit > 0 {
             sql += "\nLIMIT ?"
             params.append(.int(Int64(limit)))

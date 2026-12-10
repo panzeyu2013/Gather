@@ -42,20 +42,20 @@ public struct ModelReviewFaceBox: Equatable, Sendable {
 
 public final class ModelReviewService: @unchecked Sendable {
     public static let modelId = "model-review"
-    public static let modelVersion = "1"
+    public static let modelVersion = "2"
     /// 预览最长边：人脸在 1280 上通常还有 100+ px，足够做关键点与合焦。
     public static let previewMaxDimension = 1280
     public static let analyzeConcurrency = 4
     /// 小于该边长的脸不做合焦判断（信息量不足）。
     public static let minimumFocusFacePx: Double = 96
 
-    /// 解码预览（JPEG 字节）。默认实现走 RAWDecoder.getPreview。
+    /// 可注入的编码预览。生产默认直接使用定向后的源像素。
     public typealias PreviewProvider = @Sendable (_ path: String, _ maxDimension: Int) async throws -> Data
 
     private let photoRepo: any PhotoRepository
     private let modelReviewRepo: ModelReviewRepo
     private let faceBoxes: (_ sessionId: String, _ photoIds: [String]) throws -> [ModelReviewFaceBox]
-    private let previewProvider: PreviewProvider
+    private let previewImage: @Sendable (String, Int) async throws -> CGImage
     private let statProvider: (_ path: String) throws -> (size: Int64, mtimeMs: Double)
     /// 语义索引存储（nil = 未接线：完全不采集，行为与旧版一致）。
     private let semantics: (any PhotoSemanticsStore)?
@@ -70,7 +70,7 @@ public final class ModelReviewService: @unchecked Sendable {
         photoRepo: any PhotoRepository,
         modelReviewRepo: ModelReviewRepo,
         faceBoxes: @escaping (String, [String]) throws -> [ModelReviewFaceBox],
-        previewProvider: @escaping PreviewProvider = ModelReviewService.defaultPreviewProvider,
+        previewProvider: PreviewProvider? = nil,
         statProvider: @escaping (String) throws -> (size: Int64, mtimeMs: Double)
             = ModelReviewService.defaultStat,
         semantics: (any PhotoSemanticsStore)? = nil,
@@ -79,7 +79,17 @@ public final class ModelReviewService: @unchecked Sendable {
         self.photoRepo = photoRepo
         self.modelReviewRepo = modelReviewRepo
         self.faceBoxes = faceBoxes
-        self.previewProvider = previewProvider
+        if let previewProvider {
+            self.previewImage = { path, maxDimension in
+                let data = try await previewProvider(path, maxDimension)
+                guard let image = Self.decode(data) else { throw RAWDecoderError.noImage(path) }
+                return image
+            }
+        } else {
+            self.previewImage = { path, maxDimension in
+                try RAWDecoder.getAnalysisImage(path: path, maxDimension: maxDimension)
+            }
+        }
         self.statProvider = statProvider
         self.semantics = semantics
         self.semanticsEnabled = semanticsEnabled
@@ -135,23 +145,8 @@ public final class ModelReviewService: @unchecked Sendable {
         let semanticsStore = collectSemantics ? semantics : nil
         var indexedPhotoIds: Set<String> = []
         if let semanticsStore {
-            // P0-3：语义模型换版本后旧向量必须失效——同维不同模型是两种向量空间，
-            // 混用正是 EmbeddingModel.swift:12-14 明令禁止的失效模式。每次分析
-            //（且语义索引开启）先把非当前版本的行分批清掉，再按 model_version 取
-            // 增量集合：即使清理失败，旧行也不算"已建索引"，本批会重采覆盖。
+            // Only successfully evaluated replacements supersede older semantics.
             let semanticsVersion = ImageSemanticsExtractor.modelVersion
-            do {
-                let dropped = try semanticsStore.clearStaleRows(
-                    sessionId: sessionId, keepingModelVersion: semanticsVersion)
-                if dropped > 0 {
-                    GatherLogger.log(
-                        "model.review semantics dropped \(dropped) stale rows"
-                            + " (model_version != \(semanticsVersion))", level: .info)
-                }
-            } catch {
-                // 清理失败不阻断初审：下面的版本过滤仍把旧行算作"未建索引"。
-                GatherLogger.log("model.review semantics purge failed: \(error)", level: .warn)
-            }
             do {
                 indexedPhotoIds = try semanticsStore.indexedPhotoIds(
                     sessionId: sessionId, modelVersion: semanticsVersion)
@@ -276,10 +271,7 @@ public final class ModelReviewService: @unchecked Sendable {
     ) async -> (result: ModelReviewResult, semantics: SemanticObservation?) {
         let now = nowISOString()
         do {
-            let data = try await previewProvider(photo.filepath, Self.previewMaxDimension)
-            guard let image = Self.decode(data) else {
-                throw NSError(domain: "ModelReview", code: 1)
-            }
+            let image = try await previewImage(photo.filepath, Self.previewMaxDimension)
             // 同一个 1280 解码上顺手采集语义（唯一额外成本是两次 Vision 请求）。
             let semantics = needSemantics ? Self.observeSemantics(image) : nil
             var warnings: [String] = []
@@ -373,12 +365,16 @@ public final class ModelReviewService: @unchecked Sendable {
         let width = Int(rect.width)
         let height = Int(rect.height)
         var pixels = [UInt8](repeating: 0, count: width * height)
-        guard let context = CGContext(
-            data: &pixels, width: width, height: height, bitsPerComponent: 8,
-            bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
-            bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
-        context.draw(image, in: CGRect(x: -rect.minX, y: -(CGFloat(image.height) - rect.maxY),
-                                       width: CGFloat(image.width), height: CGFloat(image.height)))
+        let rendered = pixels.withUnsafeMutableBytes { buffer in
+            guard let context = CGContext(
+                data: buffer.baseAddress, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            context.draw(image, in: CGRect(x: -rect.minX, y: -(CGFloat(image.height) - rect.maxY),
+                                           width: CGFloat(image.width), height: CGFloat(image.height)))
+            return true
+        }
+        guard rendered else { return nil }
         guard let variance = laplacianVariance(pixels: pixels, width: width, height: height) else {
             return nil
         }
@@ -474,7 +470,8 @@ public final class ModelReviewService: @unchecked Sendable {
                 ? nil : SemanticFeatureCodec.encode(observation.feature),
             featureDim: observation.feature.count,
             modelVersion: ImageSemanticsExtractor.modelVersion,
-            computedAt: computedAt)
+            computedAt: computedAt,
+            source: .init(photo: photo))
     }
 
     /// 语义行落库；失败只记日志（初审结果已提交，不能被语义连带改判失败）。
@@ -499,9 +496,8 @@ public final class ModelReviewService: @unchecked Sendable {
         for item in items {
             if isCancelled() { throw CancellationError() }
             do {
-                let data = try await previewProvider(item.photo.filepath, Self.previewMaxDimension)
-                guard let image = Self.decode(data),
-                      let observation = Self.observeSemantics(image),
+                let image = try await previewImage(item.photo.filepath, Self.previewMaxDimension)
+                guard let observation = Self.observeSemantics(image),
                       let insert = Self.makeSemanticsInsert(
                           observation: observation, photo: item.photo,
                           computedAt: nowISOString()) else { continue }

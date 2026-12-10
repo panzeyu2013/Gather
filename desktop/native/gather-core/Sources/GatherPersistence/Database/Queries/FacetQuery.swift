@@ -121,36 +121,88 @@ public final class FacetQuery {
             return try personBuckets(
                 sessionId: sessionId, criteria: criteria, limit: limit)
         case .camera, .lens, .iso, .year, .label:
-            break
+            return try metadataBuckets(
+                sessionId: sessionId, criteria: criteria.removing(field: dimension.field),
+                dimensions: [dimension], limit: limit)[dimension] ?? []
         }
-        let scoped = criteria.removing(field: dimension.field)
-        let clause = try filterQuery.whereClause(scoped)
+    }
+
+    /// Dimensions with the same pruned filter can share the expensive choice of
+    /// the representative photo. Each bucket still has its own count and limit.
+    private func metadataBuckets(
+        sessionId: String,
+        criteria: FilterGroup,
+        dimensions: [FacetDimension],
+        limit: Int
+    ) throws -> [FacetDimension: [FacetBucket]] {
+        let clause = try filterQuery.whereClause(criteria)
         let sessionFilter = sessionId == "__global__" ? "1=1" : "p.session_id = ?"
-        let expr = dimension.expression
+        let projection = dimensions.enumerated()
+            .map { "\($0.element.expression) AS v\($0.offset)" }.joined(separator: ", ")
+        let values = dimensions.indices.map { "v\($0)" }.joined(separator: ", ")
+        let visible = "\(sessionFilter) AND \(PhotoVisibility.visiblePredicate())"
+        let joinMetadata = "LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id"
+        let representatives: String
+        if clause.sql.isEmpty {
+            // Pick one rowid per asset before looking up its metadata. An early RAW
+            // wins over any JPEG, and MIN(rowid) resolves ties in either class.
+            representatives = """
+                SELECT \(projection)
+                FROM (
+                  SELECT COALESCE(
+                    MIN(CASE WHEN \(PhotoRepo.rawPreferenceSQL(alias: "p")) = 1 THEN p.rowid END),
+                    MIN(p.rowid)) AS photo_rowid
+                  FROM photos p
+                  WHERE \(visible)
+                  GROUP BY COALESCE(NULLIF(p.asset_id, ''), p.id)
+                ) picked CROSS JOIN photos p ON p.rowid = picked.photo_rowid
+                \(joinMetadata)
+                """
+        } else {
+            // Criteria apply to variants before the preferred row is selected.
+            representatives = """
+                SELECT \(values) FROM (
+                  SELECT \(projection),
+                         ROW_NUMBER() OVER (
+                           PARTITION BY COALESCE(NULLIF(p.asset_id, ''), p.id)
+                           ORDER BY \(PhotoRepo.preferredRowOrderSQL(alias: "p"))
+                         ) AS rn
+                  FROM photos p
+                  \(joinMetadata)
+                  WHERE \(visible) AND (\(clause.sql))
+                ) ranked WHERE rn = 1
+                """
+        }
+        let queries = dimensions.indices.map { index in
+            let column = "v\(index)"
+            return """
+                SELECT dimension_index, v, n FROM (
+                  SELECT \(index) AS dimension_index, \(column) AS v, COUNT(*) AS n
+                  FROM representatives
+                  WHERE \(column) IS NOT NULL AND \(column) <> ''
+                  GROUP BY \(column)
+                  ORDER BY n DESC, v ASC
+                  LIMIT ?
+                )
+                """
+        }
+        let materialized = dimensions.count > 1 ? " MATERIALIZED" : ""
         let sql = """
-            WITH ranked AS (
-              SELECT \(expr) AS v,
-                     ROW_NUMBER() OVER (
-                       PARTITION BY COALESCE(NULLIF(p.asset_id, ''), p.id)
-                       ORDER BY \(PhotoRepo.preferredRowOrderSQL(alias: "p"))
-                     ) AS rn
-              FROM photos p
-              LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id
-              WHERE \(sessionFilter) AND (\(clause.sql.isEmpty ? "1=1" : clause.sql))
-                AND \(PhotoVisibility.visiblePredicate())
+            WITH representatives AS\(materialized) (
+              \(representatives)
             )
-            SELECT v, COUNT(*) AS n
-            FROM ranked
-            WHERE rn = 1 AND v IS NOT NULL AND v <> ''
-            GROUP BY v
-            ORDER BY n DESC, v ASC
-            LIMIT ?
+            \(queries.joined(separator: "\nUNION ALL\n"))
+            ORDER BY dimension_index, n DESC, v ASC
             """
         var params: [DBValue] = sessionId == "__global__" ? clause.params : [.text(sessionId)] + clause.params
-        params.append(.int(Int64(max(1, limit))))
-        return try connection.prepare(sql).query(params).map { row in
-            FacetBucket(value: row[0].textValue ?? "", count: Int(row[1].intValue ?? 0))
+        params += Array(repeating: .int(Int64(max(1, limit))), count: dimensions.count)
+        var result = Dictionary(uniqueKeysWithValues: dimensions.map { ($0, [FacetBucket]()) })
+        for row in try connection.prepare(sql).query(params) {
+            guard let index = row[0].intValue, dimensions.indices.contains(Int(index)) else { continue }
+            result[dimensions[Int(index)], default: []].append(
+                FacetBucket(value: row[1].textValue ?? "", count: Int(row[2].intValue ?? 0)))
         }
+        return result
     }
 
     /// keyword 维：顶级桶（首段）或下钻桶（prefix 之后的下一段）。
@@ -199,6 +251,7 @@ public final class FacetQuery {
         let scoped = Self.pruningKeywordPathRules(criteria, mode: pruning)
         let clause = try filterQuery.whereClause(scoped)
         let sessionFilter = sessionId == "__global__" ? "1=1" : "p.session_id = ?"
+        let metadataJoin = clause.sql.isEmpty ? "" : "LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id"
         // 下钻桶的表达式：rest = substr(path, length(prefix) + 2)，取 rest 的首段。
         // 用 length(?) 让 SQLite 算字符数（与 substr 同口径），不让 Swift 传长度。
         let bucketExpr = """
@@ -222,7 +275,7 @@ public final class FacetQuery {
                      COALESCE(NULLIF(p.asset_id, ''), p.id) AS asset_key
               FROM photo_keywords pk
               JOIN photos p ON p.id = pk.photo_id
-              LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id
+              \(metadataJoin)
               WHERE \(sessionFilter) AND (\(clause.sql.isEmpty ? "1=1" : clause.sql))
                 AND \(PhotoVisibility.visiblePredicate(alias: "p"))\(prefixFilter)
             )
@@ -302,13 +355,14 @@ public final class FacetQuery {
         let scoped = criteria.removing(field: FacetDimension.person.field)
         let clause = try filterQuery.whereClause(scoped)
         let sessionFilter = sessionId == "__global__" ? "1=1" : "p.session_id = ?"
+        let metadataJoin = clause.sql.isEmpty ? "" : "LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id"
         let sql = """
             SELECT per.name AS v,
                    COUNT(DISTINCT COALESCE(NULLIF(p.asset_id, ''), p.id)) AS n
             FROM person_photos pp
             JOIN persons per ON per.id = pp.person_id
             JOIN photos p ON p.id = pp.photo_id
-            LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id
+            \(metadataJoin)
             WHERE \(sessionFilter) AND (\(clause.sql.isEmpty ? "1=1" : clause.sql))
               AND \(PhotoVisibility.visiblePredicate(alias: "p"))
               AND per.name IS NOT NULL AND per.name <> ''
@@ -323,7 +377,7 @@ public final class FacetQuery {
         }
     }
 
-    /// 一次取多个维度（面板首屏）：每维一条 GROUP BY，参数与会话过滤一致。
+    /// 多个元数据维度共享相同 WHERE 下的代表行，其余维度保留各自的关联关系。
     public func buckets(
         sessionId: String,
         criteria: FilterGroup,
@@ -331,12 +385,47 @@ public final class FacetQuery {
         limit: Int = 60,
         keywordPrefix: String? = nil
     ) throws -> [FacetDimension: [FacetBucket]] {
-        var result: [FacetDimension: [FacetBucket]] = [:]
-        for dimension in dimensions {
-            result[dimension] = try buckets(
+        guard !dimensions.isEmpty else { return [:] }
+        if dimensions.count == 1, let dimension = dimensions.first {
+            return [dimension: try buckets(
                 sessionId: sessionId, criteria: criteria, dimension: dimension,
-                limit: limit, keywordPrefix: keywordPrefix
-            )
+                limit: limit, keywordPrefix: keywordPrefix)]
+        }
+        return try connection.withReadSnapshot { reader in
+            try FacetQuery(connection: reader).groupedBuckets(
+                sessionId: sessionId, criteria: criteria, dimensions: dimensions,
+                limit: limit, keywordPrefix: keywordPrefix)
+        }
+    }
+
+    private func groupedBuckets(
+        sessionId: String, criteria: FilterGroup, dimensions: [FacetDimension],
+        limit: Int, keywordPrefix: String?
+    ) throws -> [FacetDimension: [FacetBucket]] {
+        var result: [FacetDimension: [FacetBucket]] = [:]
+        var metadata: [(criteria: FilterGroup, dimensions: [FacetDimension])] = []
+        var seen = Set<FacetDimension>()
+        for dimension in dimensions where seen.insert(dimension).inserted {
+            switch dimension {
+            case .keyword, .scene, .person:
+                result[dimension] = try buckets(
+                    sessionId: sessionId, criteria: criteria, dimension: dimension,
+                    limit: limit, keywordPrefix: keywordPrefix)
+            case .camera, .lens, .iso, .year, .label:
+                let scoped = criteria.removing(field: dimension.field)
+                if let index = metadata.firstIndex(where: { $0.criteria == scoped }) {
+                    metadata[index].dimensions.append(dimension)
+                } else {
+                    metadata.append((scoped, [dimension]))
+                }
+            }
+        }
+        for group in metadata {
+            for (dimension, buckets) in try metadataBuckets(
+                sessionId: sessionId, criteria: group.criteria, dimensions: group.dimensions, limit: limit
+            ) {
+                result[dimension] = buckets
+            }
         }
         return result
     }

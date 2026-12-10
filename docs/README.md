@@ -12,8 +12,8 @@ SwiftUI（GatherUI）→ AppServices（16 个域 API / 195 个类型化方法）
 WorkflowRegistry 的 8 条 workflow）；交付在 GatherDelivery，持久层是 GatherPersistence，
 图像/人脸在 GatherAnalysis，XMP/JPEG/IPTC 写盘在 GatherMetadataIO。
 
-- SQLite（WAL）单一当前 schema：`SchemaCurrent` 55 表 / 451 列 / 86 索引 / 81 外键，
-  `user_version=1`。旧版本/未知形态默认 fail closed，只有显式重置才归档重建。
+- SQLite（WAL）单一当前 schema：`SchemaCurrent` 57 表 / 461 列 / 87 索引 / 84 外键，
+  `user_version=1`。已发行 v1 目录按精确列形就地补充派生分析表。未知形态默认拒绝打开。
 - 无 Node.js、Electron、浏览器渲染层或本地 HTTP 服务。
 
 ## 核心工作流
@@ -57,7 +57,7 @@ WorkflowRegistry 的 8 条 workflow）；交付在 GatherDelivery，持久层是
   `check-public-surface-app.sh`（app public 面 + API protocol requirement 行 ratchet）；Wave 5 新增 G6
   `check-port-row-surface.sh`（端口准入台账 + 行类型表面 ratchet；无**有效** fake 端口数、行类型数、Application 行引用数只降不升），基线统一在 docs/baselines/（见 [DEVELOPMENT.md](DEVELOPMENT.md)「门禁基线布局」）；清单见
   [DEVELOPMENT.md](DEVELOPMENT.md)）；
-  en 2,708 键 / zh-Hans 9 占位键。
+  en 2,718 键 / zh-Hans 9 占位键。
 
 ## 文档
 

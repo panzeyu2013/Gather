@@ -262,6 +262,17 @@ struct RAWDecoderTests {
         #expect(thumb.height == 80)
     }
 
+    @Test func hashGridSurvivesTheDecodeScope() throws {
+        let url = try makeJPEG(width: 160, height: 96, orientation: 6)
+        defer { cleanup([url]) }
+        let first = try #require(RAWDecoder.pixels9x8(path: url.path, maxPixel: 64))
+        #expect(first.count == 72)
+        #expect(first.allSatisfy { $0 > 0 && $0 < 255 })
+        for _ in 0..<4 {
+            #expect(RAWDecoder.pixels9x8(path: url.path, maxPixel: 64) == first)
+        }
+    }
+
     @Test func thumbnailAppliesOrientationTransform() throws {
         // 旋转 90°（orientation 6）：缩略图应是 640x480 内容 → 输出尺寸含旋转。
         let url = try makeJPEG(width: 480, height: 640, orientation: 6)

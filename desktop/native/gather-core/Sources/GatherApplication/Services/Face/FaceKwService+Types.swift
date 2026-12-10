@@ -141,6 +141,7 @@ public struct FaceInferenceObservation: Equatable, Sendable {
     /// 产出该 embedding 的模型标识/版本（FaceEmbeddingSpec；假推理 provider 可用默认值）。
     public let modelId: String
     public let modelVersion: String
+    public let detectionSource: FaceDetectionSource
 
     public init(
         bbox: [Double],
@@ -150,7 +151,8 @@ public struct FaceInferenceObservation: Equatable, Sendable {
         faceSizePx: Double = 0,
         rollDegrees: Double = 0,
         modelId: String = FaceEncoder.modelId,
-        modelVersion: String = FaceEncoder.modelVersion
+        modelVersion: String = FaceEncoder.modelVersion,
+        detectionSource: FaceDetectionSource = .vision
     ) {
         self.bbox = bbox
         self.confidence = confidence
@@ -160,6 +162,7 @@ public struct FaceInferenceObservation: Equatable, Sendable {
         self.rollDegrees = rollDegrees
         self.modelId = modelId
         self.modelVersion = modelVersion
+        self.detectionSource = detectionSource
     }
 }
 

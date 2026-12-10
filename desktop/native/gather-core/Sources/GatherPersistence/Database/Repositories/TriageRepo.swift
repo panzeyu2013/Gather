@@ -8,6 +8,12 @@ import GatherProtocol
 
 public final class TriageRepo: TriageRepository {
     private static let precomputedMarker = "%\"precomputed\":true%"
+    private static let currentSimilarity = """
+        CASE WHEN json_valid(stats_json) THEN
+            COALESCE(json_extract(stats_json, '$.indexSeq') =
+                (SELECT s.index_seq FROM sessions s WHERE s.id = ?1), 1)
+        ELSE 0 END
+        """
     private static let chunkSize = 800
 
     private let connection: DBConnection
@@ -25,6 +31,15 @@ public final class TriageRepo: TriageRepository {
     /// - Parameter includeModelReview: 关掉模型信号时不读 model_review（v1 与设置关闭都走这条），
     ///   避免 20k 会话每次 generate 解 2 万条无关 JSON。
     public func loadCandidates(
+        sessionId: String, includeModelReview: Bool
+    ) throws -> TriageCandidateLoad {
+        try connection.withReadSnapshot { reader in
+            try TriageRepo(connection: reader).readCandidates(
+                sessionId: sessionId, includeModelReview: includeModelReview)
+        }
+    }
+
+    private func readCandidates(
         sessionId: String, includeModelReview: Bool
     ) throws -> TriageCandidateLoad {
         let photos = try loadPhotos(sessionId: sessionId)
@@ -101,6 +116,16 @@ public final class TriageRepo: TriageRepository {
         policyVersion: String,
         thresholdsDigest: String,
         includeModelReview: Bool
+    ) throws -> String {
+        try connection.withReadSnapshot { reader in
+            try TriageRepo(connection: reader).readFingerprint(
+                sessionId: sessionId, policyVersion: policyVersion, thresholdsDigest: thresholdsDigest,
+                includeModelReview: includeModelReview)
+        }
+    }
+
+    private func readFingerprint(
+        sessionId: String, policyVersion: String, thresholdsDigest: String, includeModelReview: Bool
     ) throws -> String {
         let quality = try qualityFingerprint(sessionId: sessionId)
         let photos = try photoFingerprint(sessionId: sessionId)
@@ -640,7 +665,8 @@ public final class TriageRepo: TriageRepository {
         // similarity：最新非预计算结果
         let latest = try connection.prepare("""
             SELECT id FROM similarity_results
-            WHERE session_id = ? AND stats_json NOT LIKE ?
+            WHERE session_id = ?1 AND stats_json NOT LIKE ?2
+              AND \(Self.currentSimilarity)
             ORDER BY id DESC LIMIT 1
             """).get([.text(sessionId), .text(Self.precomputedMarker)])
         if let latest, let resultId = latest[0].intValue {
@@ -668,10 +694,12 @@ public final class TriageRepo: TriageRepository {
 
         // duplicate：exact / visual（成员一次读完，避免每组一次查询）
         let duplicateRows = try connection.prepare("""
-            SELECT id, group_type FROM duplicate_groups WHERE session_id = ?
+            SELECT id, group_type FROM duplicate_groups WHERE session_id = ?1
+              AND \(GroupAnalysisRepo.readableGroups(.duplicates, session: "?1"))
             """).query([.text(sessionId)])
         let duplicateMemberRows = try connection.prepare("""
-            SELECT group_id, photo_id FROM duplicate_group_members WHERE session_id = ?
+            SELECT group_id, photo_id FROM duplicate_group_members WHERE session_id = ?1
+              AND \(GroupAnalysisRepo.readableGroups(.duplicates, session: "?1"))
             """).query([.text(sessionId)])
         var duplicateMembers: [Int: Set<String>] = [:]
         for row in duplicateMemberRows {
@@ -696,7 +724,8 @@ public final class TriageRepo: TriageRepository {
         // navigation：burst / scene
         let navigationRows = try connection.prepare("""
             SELECT id, group_type, photo_ids_json, lead_photo_id
-            FROM navigation_groups WHERE session_id = ?
+            FROM navigation_groups WHERE session_id = ?1
+              AND (source = 'manual' OR \(GroupAnalysisRepo.readableGroups(.navigation, session: "?1")))
             """).query([.text(sessionId)])
         let decoder = RepoJSONCoding.decoder
         for row in navigationRows {
@@ -756,7 +785,8 @@ public final class TriageRepo: TriageRepository {
     private func latestSimilarityId(sessionId: String) throws -> Int64 {
         let row = try connection.prepare("""
             SELECT COALESCE(MAX(id), 0) FROM similarity_results
-            WHERE session_id = ? AND stats_json NOT LIKE ?
+            WHERE session_id = ?1 AND stats_json NOT LIKE ?2
+              AND \(Self.currentSimilarity)
             """).get([.text(sessionId), .text(Self.precomputedMarker)])
         return row?[0].intValue ?? 0
     }
@@ -764,7 +794,8 @@ public final class TriageRepo: TriageRepository {
     private func duplicateFingerprint(sessionId: String) throws -> (count: Int, maxCreatedAt: String) {
         let row = try connection.prepare("""
             SELECT COUNT(*), COALESCE(MAX(created_at), '')
-            FROM duplicate_groups WHERE session_id = ?
+            FROM duplicate_groups WHERE session_id = ?1
+              AND \(GroupAnalysisRepo.readableGroups(.duplicates, session: "?1"))
             """).get([.text(sessionId)])
         return (Int(row?[0].intValue ?? 0), row?[1].textValue ?? "")
     }
@@ -772,7 +803,8 @@ public final class TriageRepo: TriageRepository {
     private func navigationFingerprint(sessionId: String) throws -> (count: Int, maxUpdatedAt: String) {
         let row = try connection.prepare("""
             SELECT COUNT(*), COALESCE(MAX(updated_at), '')
-            FROM navigation_groups WHERE session_id = ?
+            FROM navigation_groups WHERE session_id = ?1
+              AND (source = 'manual' OR \(GroupAnalysisRepo.readableGroups(.navigation, session: "?1")))
             """).get([.text(sessionId)])
         return (Int(row?[0].intValue ?? 0), row?[1].textValue ?? "")
     }

@@ -170,22 +170,31 @@ extension FaceRepo {
     /// 20k 会话直接复用 getObservations 会把 512 维向量全部搬进内存，故单列此查询。
     public func faceBoxes(
         sessionId: String,
-        photoIds: [String]
+        photoIds: [String],
+        includeReviewCandidates: Bool = true
     ) throws -> [(photoId: String, x: Double, y: Double, width: Double, height: Double, quality: Double)] {
         guard !photoIds.isEmpty else { return [] }
+        let signature = includeReviewCandidates ? "" : ", analysis_signature"
+        var excludedSignatures: [String: Bool] = [:]
         var result: [(photoId: String, x: Double, y: Double, width: Double, height: Double, quality: Double)] = []
         for chunk in stride(from: 0, to: photoIds.count, by: 400).map({
             Array(photoIds[$0..<min($0 + 400, photoIds.count)])
         }) {
             let placeholders = chunk.map { _ in "?" }.joined(separator: ", ")
             let rows = try connection.prepare("""
-                SELECT photo_id, bbox_x, bbox_y, bbox_w, bbox_h, quality
+                SELECT photo_id, bbox_x, bbox_y, bbox_w, bbox_h, quality\(signature)
                 FROM face_observations
                 WHERE session_id = ? AND photo_id IN (\(placeholders))
                 ORDER BY bbox_w * bbox_h DESC
             """).query([.text(sessionId)] + chunk.map(DBValue.text))
             for row in rows {
                 guard let photoId = row[0].textValue else { continue }
+                if !includeReviewCandidates, let signature = row[6].textValue {
+                    let exclude = excludedSignatures[signature]
+                        ?? FaceIdentityPolicy.needsDetectorCorroboration(analysisSignature: signature)
+                    excludedSignatures[signature] = exclude
+                    if exclude { continue }
+                }
                 result.append((
                     photoId: photoId,
                     x: row[1].doubleValue ?? 0,
@@ -232,20 +241,10 @@ extension FaceRepo {
         return result
     }
 
-    /// 复用同 asset file、文件状态（size/mtime）与签名完全一致的观察（批量形式）。
-    public func reuseObservationsForAssetFile(
-        sessionId: String,
-        targets: [FaceReuseTarget],
-        analysisSignature: String
-    ) throws -> [String: ReuseResult] {
-        var results: [String: ReuseResult] = [:]
-        var seen = Set<String>()
-        let assetFileIds = targets.compactMap { target -> String? in
-            guard let id = target.assetFileId, !seen.contains(id) else { return nil }
-            seen.insert(id)
-            return id
-        }
-        if assetFileIds.isEmpty { return results }
+    private func reuseSources(
+        targets: [FaceReuseTarget], analysisSignature: String
+    ) throws -> [String: String] {
+        let assetFileIds = Set(targets.compactMap(\.assetFileId)).sorted()
         // ORDER BY s.updated_at DESC ranks every candidate; per target the first
         // row that matches its file state is the source the per-photo query
         // (ORDER BY updated_at DESC LIMIT 1) would have picked.
@@ -253,25 +252,74 @@ extension FaceRepo {
         for chunk in assetFileIds.chunked(by: 800) {
             let placeholders = chunk.map { _ in "?" }.joined(separator: ", ")
             let rows = try connection.prepare("""
-                SELECT p.asset_file_id, s.photo_id, s.source_file_size,
-                       s.source_file_mtime_ms, s.analysis_signature
+                SELECT p.asset_file_id, s.photo_id, s.source_file_size, s.source_file_mtime_ms
                 FROM photos p
                 JOIN face_analysis_state s ON s.photo_id = p.id AND s.session_id = p.session_id
-                WHERE p.asset_file_id IN (\(placeholders))
+                WHERE s.analysis_signature = ? AND p.asset_file_id IN (\(placeholders))
                 ORDER BY s.updated_at DESC
-              """).query(chunk.map { .text($0) })
+              """).query([.text(analysisSignature)] + chunk.map(DBValue.text))
             for row in rows {
                 let key = row[0].textValue ?? ""
-                var list = sourcesByAssetFile[key] ?? []
-                list.append(FaceReuseSource(
+                sourcesByAssetFile[key, default: []].append(FaceReuseSource(
                     photoId: row[1].textValue ?? "",
                     sourceFileSize: row[2].intValue ?? 0,
-                    sourceFileMtimeMs: row[3].doubleValue ?? 0,
-                    analysisSignature: row[4].textValue ?? ""
+                    sourceFileMtimeMs: row[3].doubleValue ?? 0
                 ))
-                sourcesByAssetFile[key] = list
             }
         }
+        var sourceByTarget: [String: String] = [:]
+        for target in targets {
+            guard let assetFileId = target.assetFileId else { continue }
+            sourceByTarget[target.photoId] = sourcesByAssetFile[assetFileId]?.first {
+                $0.photoId != target.photoId && $0.sourceFileSize == target.sourceFileSize &&
+                abs($0.sourceFileMtimeMs - target.sourceFileMtimeMs) < 1
+            }?.photoId
+        }
+        return sourceByTarget
+    }
+
+    /// An empty array is a cache hit with no faces. The caller reads these in one
+    /// transaction and publishes them together with their new cluster links.
+    public func reusableObservationsForAssetFile(
+        targets: [FaceReuseTarget], analysisSignature: String
+    ) throws -> [String: [FaceObservationInput]] {
+        let sources = try reuseSources(targets: targets, analysisSignature: analysisSignature)
+        let sourceIds = Set(sources.values).sorted()
+        let columns = FaceObservationRow.columns.joined(separator: ", ")
+        var observationsBySource: [String: [FaceObservationRow]] = [:]
+        for chunk in sourceIds.chunked(by: 800) {
+            let placeholders = chunk.map { _ in "?" }.joined(separator: ", ")
+            let rows = try connection.prepare("""
+                SELECT \(columns) FROM face_observations
+                WHERE photo_id IN (\(placeholders)) ORDER BY id
+                """).query(chunk.map(DBValue.text))
+            for row in rows {
+                let face = try FaceObservationRow(row: row)
+                observationsBySource[face.photoId, default: []].append(face)
+            }
+        }
+        return Dictionary(uniqueKeysWithValues: sources.map { photoId, sourceId in
+            let observations = (observationsBySource[sourceId] ?? []).map { face in
+                FaceObservationInput(
+                    photoId: photoId, bboxX: face.bboxX, bboxY: face.bboxY, bboxW: face.bboxW, bboxH: face.bboxH,
+                    embedding: Self.floats(from: face.embedding), confidence: face.confidence,
+                    analysisSignature: face.analysisSignature, quality: face.quality,
+                    faceSizePx: face.faceSizePx, rollDegrees: face.rollDegrees,
+                    modelId: face.modelId, modelVersion: face.modelVersion, embeddingDim: face.embeddingDim)
+            }
+            return (photoId, observations)
+        })
+    }
+
+    /// 复用同 asset file、文件状态（size/mtime）与签名完全一致的观察（批量形式）。
+    public func reuseObservationsForAssetFile(
+        sessionId: String,
+        targets: [FaceReuseTarget],
+        analysisSignature: String
+    ) throws -> [String: ReuseResult] {
+        let sources = try reuseSources(targets: targets, analysisSignature: analysisSignature)
+        guard !sources.isEmpty else { return [:] }
+        var results: [String: ReuseResult] = [:]
         let deleteStmt = try connection.prepare(
             "DELETE FROM face_observations WHERE session_id = ? AND photo_id = ?"
         )
@@ -298,14 +346,7 @@ extension FaceRepo {
               AND session_id = (SELECT session_id FROM photos WHERE id = ?)
           """)
         for target in targets {
-            guard let assetFileId = target.assetFileId else { continue }
-            let source = (sourcesByAssetFile[assetFileId] ?? []).first { candidate in
-                candidate.photoId != target.photoId &&
-                candidate.sourceFileSize == target.sourceFileSize &&
-                abs(candidate.sourceFileMtimeMs - target.sourceFileMtimeMs) < 1 &&
-                candidate.analysisSignature == analysisSignature
-            }
-            guard let source else { continue }
+            guard let source = sources[target.photoId] else { continue }
             var faceCount: Int64 = 0
             try connection.transaction {
                 _ = try deleteEmbeddingsStmt.run([.text(sessionId), .text(target.photoId)])
@@ -313,7 +354,7 @@ extension FaceRepo {
                 _ = try deleteStmt.run([.text(sessionId), .text(target.photoId)])
                 let copied = try copyStmt.run([
                     .text(target.photoId), .text(sessionId), .text(nowISOString()),
-                    .text(source.photoId), .text(source.photoId),
+                    .text(source), .text(source),
                 ])
                 faceCount = Int64(copied)
                 try upsertAnalysisState(
@@ -530,7 +571,6 @@ extension FaceRepo {
         let photoId: String
         let sourceFileSize: Int64
         let sourceFileMtimeMs: Double
-        let analysisSignature: String
     }
 
     /// TS `Buffer.from(new Float32Array(floats).buffer)`：原生字节序的 Float32 序列。

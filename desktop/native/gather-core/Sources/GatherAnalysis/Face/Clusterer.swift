@@ -53,14 +53,20 @@ public struct EmbeddingEntry: Equatable, Sendable {
     /// 人脸质量分（0...1 语义，越大越可靠）。默认 1.0：既有调用点不传即
     /// 「所有点都合格」，配合默认 coreQualityFloor = 0 与引入 quality 前的行为一致。
     public let quality: Double
+    public let needsDetectorCorroboration: Bool
+    /// Ephemeral evidence from an independently matched system face.
+    public let systemIdentityHint: String?
 
     public init(
-        observationId: Int, photoId: String, embedding: [Float], quality: Double = 1.0
+        observationId: Int, photoId: String, embedding: [Float], quality: Double = 1.0,
+        needsDetectorCorroboration: Bool = false, systemIdentityHint: String? = nil
     ) {
         self.observationId = observationId
         self.photoId = photoId
         self.embedding = embedding
         self.quality = quality
+        self.needsDetectorCorroboration = needsDetectorCorroboration
+        self.systemIdentityHint = systemIdentityHint
     }
 }
 
@@ -75,12 +81,12 @@ public struct FaceClusterResult: Equatable, Sendable {
     }
 }
 
-/// 增量聚类的一条产出（FaceClusterer.assignIncrementally 返回值元素）：
+/// 增量聚类的一条产出：
 /// clusterId 非 nil = 追加到该已有簇；nil = 本次新建、库中尚无对应行的簇。
 public struct IncrementalClusterAssignment: Equatable, Sendable {
     /// 已有簇 id；nil 表示新簇（调用方负责建行并取回真实 id）。
     public let clusterId: Int?
-    /// 该簇**本次新增**的成员（已有成员的归属不变，不在返回值里；恒非空）。
+    /// 该簇本次新增的成员。
     public let entries: [EmbeddingEntry]
 
     public init(clusterId: Int?, entries: [EmbeddingEntry]) {
@@ -89,15 +95,33 @@ public struct IncrementalClusterAssignment: Equatable, Sendable {
     }
 }
 
-/// 增量聚类结果：assignments 覆盖全部归簇的新条目（已有簇追加 + 新簇），
-/// noise 为未归入任何簇的新条目（语义同 FaceClusterResult.noise，调用方不落库）。
+public struct FaceIdentitySeparation: Sendable {
+    public let members: Set<Int>
+    public let peers: Set<Int>
+
+    public init(members: Set<Int>, peers: Set<Int>) {
+        self.members = members
+        self.peers = peers
+    }
+}
+
+public struct IdentityClusterMerge: Equatable, Sendable {
+    public let sourceClusterId: Int
+    public let targetClusterId: Int
+}
+
 public struct IncrementalClusterResult: Equatable, Sendable {
     public let assignments: [IncrementalClusterAssignment]
     public let noise: [EmbeddingEntry]
+    public let merges: [IdentityClusterMerge]
 
-    public init(assignments: [IncrementalClusterAssignment], noise: [EmbeddingEntry]) {
+    public init(
+        assignments: [IncrementalClusterAssignment], noise: [EmbeddingEntry],
+        merges: [IdentityClusterMerge] = []
+    ) {
         self.assignments = assignments
         self.noise = noise
+        self.merges = merges
     }
 }
 

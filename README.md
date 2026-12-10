@@ -120,8 +120,8 @@ GatherHost（AppComposition 组合根 / AppRuntime / Live*API）
   ↓
 GatherApplication（服务编排、JobService）
   ├─ GatherDelivery：DeliveryCoordinator（XMP 写回：重试 / 冲突 / 重启恢复）
-  ├─ GatherPersistence：SQLite WAL + SchemaCurrent（55 表 / 451 列 / user_version=1）
-  └─ GatherAnalysis：dHash/LSH 聚类、Vision 人脸、RAW/ImageIO 解码
+  ├─ GatherPersistence：SQLite WAL + SchemaCurrent（57 表 / 461 列 / user_version=1）
+  └─ GatherAnalysis：dHash 精确汉明聚类、Vision/Core ML 人脸、RAW/ImageIO 解码
 ```
 
 The nine functional targets are `GatherProtocol` (values, API, error codes),

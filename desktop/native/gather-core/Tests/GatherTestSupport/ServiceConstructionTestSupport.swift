@@ -215,14 +215,16 @@ extension FaceKwService {
         settings: any SettingsReading = ClosureSettingsReader { _ in nil },
         decodeProvider: DecodeProvider? = nil,
         inferenceProvider: FaceInferenceProvider? = nil,
+        systemFaceDirectory: URL? = nil,
+        systemAnalyzer: @escaping SystemAnalysisProvider = SystemFaceAnalyzer.analyze,
         clusterProvider: @escaping FaceClusterProvider = { entries, eps, minPts, options, onProgress, isCancelled in
             // 与生产 init 的默认值逐字一致。
-            try FaceClusterer.clusterEmbeddings(
+            try FaceClusterer.groupIdentities(
                 entries: entries,
-                eps: eps,
-                minPts: minPts,
+                similarityThreshold: eps,
+                minSamples: minPts,
                 coreQualityFloor: options.coreQualityFloor,
-                retryMinSamples: options.retryMinSamples,
+                ambiguityMargin: options.ambiguityMargin, separations: options.separations,
                 onProgress: onProgress,
                 isCancelled: isCancelled)
         },
@@ -242,6 +244,8 @@ extension FaceKwService {
             settings: settings,
             decodeProvider: decodeProvider,
             inferenceProvider: inferenceProvider,
+            systemFaceDirectory: systemFaceDirectory,
+            systemAnalyzer: systemAnalyzer,
             clusterProvider: clusterProvider,
             writebackProvider: writebackProvider,
             // 旧默认：宿主未注入时按同一 connection 自建 coordinator（行为不变）。

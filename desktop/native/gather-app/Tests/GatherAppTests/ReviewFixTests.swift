@@ -1012,11 +1012,16 @@ struct ReviewFixTests {
             ThumbnailDiskCache.directoryOverride = nil
         }
         let payload = Data([0xFF, 0xD8, 0x01, 0x02, 0x03, 0xFF, 0xD9])
+        let entry = try #require(ThumbnailDiskCache.entryURL(path: source.path, size: 512, preview: true))
+        try Data().write(to: entry)
+        #expect(!ThumbnailDiskCache.contains(path: source.path, size: 512, preview: true))
         ThumbnailDiskCache.store(payload, path: source.path, size: 512, preview: true)
+        #expect(ThumbnailDiskCache.contains(path: source.path, size: 512, preview: true))
         #expect(ThumbnailDiskCache.data(path: source.path, size: 512, preview: true) == payload,
                 "写入后必须能读回（缓存真正落盘）")
         // 源文件变化 → 键变化 → 旧缓存不再命中。
         try Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9]).write(to: source)
+        #expect(!ThumbnailDiskCache.contains(path: source.path, size: 512, preview: true))
         #expect(ThumbnailDiskCache.data(path: source.path, size: 512, preview: true) == nil,
                 "源文件变化后旧缓存必须失效")
     }

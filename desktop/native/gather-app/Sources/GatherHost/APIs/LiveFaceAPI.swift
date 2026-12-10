@@ -130,7 +130,7 @@ public final class LiveFaceAPI: FaceAPI, @unchecked Sendable {
         // #9：默认值改由键决定（0.65）——旧写法 0.6 是这里的本地默认，与注册表漂移。
         let resolvedEps = input.eps ?? settingsService.double(.defaultEps)
         let resolvedMinPts = input.minSamples.map(Double.init)
-            ?? settingsService.double(.defaultMinSamples)
+            ?? FaceKwService.configuredMinimumSamples(from: settingsService)
         try map { try validateFaceClusteringParameters(eps: resolvedEps, minPts: resolvedMinPts) }
 
         let job = try map {
@@ -163,7 +163,7 @@ public final class LiveFaceAPI: FaceAPI, @unchecked Sendable {
     public func recluster(_ input: FaceReclusterInput) async throws {
         let resolvedEps = input.eps ?? settingsService.double(.defaultEps)
         let resolvedMinPts = input.minSamples.map(Double.init)
-            ?? settingsService.double(.defaultMinSamples)
+            ?? FaceKwService.configuredMinimumSamples(from: settingsService)
         try map { try validateFaceClusteringParameters(eps: resolvedEps, minPts: resolvedMinPts) }
         try await mapAsync {
             try await faceKwService.recluster(
@@ -236,6 +236,12 @@ public final class LiveFaceAPI: FaceAPI, @unchecked Sendable {
     // MARK: - 模型状态
 
     public func modelsStatus() async throws -> FaceModelsStatus {
+        let backend = faceKwService.activeAnalysisBackend
+        if backend == .macOS {
+            return FaceModelsStatus(
+                provider: FaceAnalysisBackend.macOS.rawValue, fallbackToOnnxEnabled: false,
+                modelsPresent: faceKwService.systemAnalyzerAvailable, downloading: false)
+        }
         // 配置层（FaceInferenceConfig）是 fallback 开关与嵌入模型路径的唯一来源；
         // 这里只补“文件是否存在”的宿主判定（与旧命令的读法一致）。
         let config = FaceInferenceConfig(
@@ -248,9 +254,10 @@ public final class LiveFaceAPI: FaceAPI, @unchecked Sendable {
             : URL(fileURLWithPath: (configuredPath as NSString).expandingTildeInPath)
                 .resolvingSymlinksInPath()
         return FaceModelsStatus(
-            provider: FaceProvider.vision.rawValue,
+            provider: backend == .fused ? backend.rawValue : FaceProvider.vision.rawValue,
             fallbackToOnnxEnabled: config.fallbackToOnnxEnabled,
-            modelsPresent: url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false,
+            modelsPresent: (backend != .fused || faceKwService.systemAnalyzerAvailable)
+                && (url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false),
             downloading: false
         )
     }

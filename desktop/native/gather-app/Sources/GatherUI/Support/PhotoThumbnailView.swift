@@ -572,26 +572,29 @@ public enum PhotoThumbnailDecoder {
         // 单次 actor 事务：查已有 / 否则创建并登记（关闭 check-then-act 的重复解码窗口）。
         let box = await PhotoDecodeGate.shared.taskBox(for: key) {
             PhotoDecodeTaskBox(Task<Data, Error> {
-                if let cached = ThumbnailDiskCache.data(path: path, size: size, preview: preview) {
+                // Capture the source revision once. A file changed during decode
+                // must not receive this result under its new cache key.
+                let entry = ThumbnailDiskCache.entryURL(path: path, size: size, preview: preview)
+                if let entry, let cached = ThumbnailDiskCache.data(at: entry) {
                     return cached
                 }
                 try Task.checkCancellation()
-                let acquired = await PhotoDecodeGate.shared.acquire()
-                guard acquired else { throw CancellationError() }
-                defer { Task { await PhotoDecodeGate.shared.release() } }
-                // 取到名额后再查一次：排队期间可能已被取消（滚动离开/换照片）。
-                try Task.checkCancellation()
-            let data = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    do {
-                        let decoded = try decodeUncached(path: path, size: size, preview: preview)
-                        continuation.resume(returning: decoded)
-                    } catch {
-                        continuation.resume(throwing: error)
+                let data: Data
+                do {
+                    guard await PhotoDecodeGate.shared.acquire() else { throw CancellationError() }
+                    defer { Task { await PhotoDecodeGate.shared.release() } }
+                    try Task.checkCancellation()
+                    data = try await withCheckedThrowingContinuation { continuation in
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            continuation.resume(with: Result {
+                                try decodeUncached(path: path, size: size, preview: preview)
+                            })
+                        }
                     }
                 }
-            }
-                ThumbnailDiskCache.store(data, path: path, size: size, preview: preview)
+                if let entry, entry == ThumbnailDiskCache.entryURL(path: path, size: size, preview: preview) {
+                    ThumbnailDiskCache.store(data, at: entry)
+                }
                 return data
             })
         }

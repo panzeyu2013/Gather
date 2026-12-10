@@ -127,13 +127,13 @@ public struct GlobalDuplicateQuery: Sendable {
             let rows = try statements.statement(connection, """
                 SELECT p.id, p.session_id, COALESCE(s.name, ''), p.filepath, p.filename,
                        p.checksum, p.checksum_file_size,
-                       COALESCE((SELECT MIN(sh.hash_hex) FROM similarity_hashes sh
-                                 WHERE sh.photo_id = p.id), '')
+                       COALESCE(h.hash_hex, '')
                 FROM photos p
+                LEFT JOIN similarity_hash_artifacts h ON \(SimilarityHashRepo.currentPhotoMatch)
                 LEFT JOIN sessions s ON s.id = p.session_id
                 WHERE \(PhotoVisibility.visiblePredicate()) AND p.checksum IN (\(placeholders))
                 ORDER BY p.checksum, p.session_id, p.id
-                """).query(chunk.map(DBValue.text))
+                """).query([.text(SimilarityHashProfile.canonical)] + chunk.map(DBValue.text))
             result.append(contentsOf: rows.map(Self.mapPhotoRow))
         }
         return result.sorted { ($0.checksum, $0.photoId) < ($1.checksum, $1.photoId) }
@@ -149,15 +149,14 @@ public struct GlobalDuplicateQuery: Sendable {
         let rows = try connection.prepare("""
             SELECT p.id, p.session_id, COALESCE(s.name, ''), p.filepath, p.filename,
                    p.checksum, p.checksum_file_size,
-                   COALESCE((SELECT MIN(sh.hash_hex) FROM similarity_hashes sh
-                             WHERE sh.photo_id = p.id), '')
+                   h.hash_hex
             FROM photos p
+            JOIN similarity_hash_artifacts h ON \(SimilarityHashRepo.currentPhotoMatch)
             LEFT JOIN sessions s ON s.id = p.session_id
-            WHERE \(PhotoVisibility.visiblePredicate())
-              AND EXISTS (SELECT 1 FROM similarity_hashes sh2 WHERE sh2.photo_id = p.id)
-            ORDER BY 8, p.id
+            WHERE \(PhotoVisibility.visiblePredicate()) AND p.status <> 'missing'
+            ORDER BY h.hash_hex, p.id
             LIMIT ?
-            """).query([.int(Int64(boundedLimit))])
+            """).query([.text(SimilarityHashProfile.canonical), .int(Int64(boundedLimit))])
         return rows.map(Self.mapPhotoRow)
     }
 

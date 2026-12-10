@@ -235,6 +235,9 @@ public final class IndexerRepo {
             _ = try connection.prepare(
                 "DELETE FROM photo_metadata_cache WHERE photo_id IN (\(placeholders))"
             ).run(chunk.map { .text($0) })
+            _ = try connection.prepare(
+                "DELETE FROM photo_semantics WHERE photo_id IN (\(placeholders))"
+            ).run(chunk.map { .text($0) })
         }
     }
 

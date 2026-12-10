@@ -72,7 +72,7 @@ struct StreamingClusteringEquivalenceTests {
             let legacyComponents = DegreeGatedBFS.components(
                 of: StreamingNeighborhoodGraph(
                     table: table, threshold: item.threshold, degrees: legacyDegrees))
-            let fast = table.degreesAndComponents(threshold: item.threshold)
+            let fast = table.streamingSummaries(thresholds: [item.threshold]).tiers[0]
             #expect(fast.degrees == legacyDegrees, "degrees 不一致 threshold=\(item.threshold)")
             #expect(
                 fast.components == legacyComponents,
@@ -87,7 +87,7 @@ struct StreamingClusteringEquivalenceTests {
         for seed in [UInt64(0x1), 0x2, 0x3] {
             let entries = Self.plantedEntries(clusters: 6, perCluster: 30, seed: seed)
             let table = try HashGraphTable(hashes: entries.map { $0.hash })
-            let (degrees, components) = table.degreesAndComponents(threshold: 8)
+            let (degrees, components) = table.streamingSummaries(thresholds: [8]).tiers[0]
             let unscoped = StreamingNeighborhoodGraph(
                 table: table, threshold: 8, degrees: degrees)
             let scoped = StreamingNeighborhoodGraph(
@@ -137,6 +137,103 @@ struct StreamingClusteringEquivalenceTests {
                 entries: entries, thresholds: tiers,
                 minGroupSize: 3, maxBitsetEntries: limit)
             #expect(perTier == shared, "多档不一致 maxBitsetEntries=\(limit)")
+        }
+    }
+
+    @Test("streaming 多档共享距离扫描保留输入顺序、重复档和边界阈值")
+    func streamingTiersPreserveOrderAndBoundaries() throws {
+        let entries = Self.plantedEntries(clusters: 5, perCluster: 24, seed: 0xCAFE)
+        let tiers = [64, 12, 12, 0, 6, -1, 2, 30, 3]
+        let shared = try ClusterGraphPipeline.runTiers(
+            entries: entries, thresholds: tiers, minGroupSize: 3, maxBitsetEntries: 0)
+        let separate = try tiers.map { tier in
+            try ClusterGraphPipeline.run(
+                entries: entries, threshold: tier, minGroupSize: 3).result
+        }
+        #expect(shared == separate)
+    }
+
+    @Test("分块候选枚举与逐对汉明距离完全一致")
+    func hammingBucketEdgesMatchBruteForce() throws {
+        var random = Random(seed: 0xFA7E)
+        var words = (0..<4_096).map { _ in random.next() }
+        let boundaryDistances = [[1, 1, 1, 1], [2, 0, 1, 1], [2, 1, 0, 1], [2, 1, 1, 0]]
+        for (index, distances) in boundaryDistances.enumerated() {
+            var mask: UInt64 = 0
+            for (block, distance) in distances.enumerated() {
+                mask |= ((UInt64(1) << distance) - 1) << (16 * block)
+            }
+            words[2 * index + 1] = words[2 * index] ^ mask
+        }
+        words[8] = words[9]
+        let index = try #require(HammingBucketIndex(words: words, threshold: 4))
+        var actual = Set<Int>()
+        var unique = true
+        index.forEachEdge(onProgress: nil) { first, second, _ in
+            if !actual.insert(first * words.count + second).inserted { unique = false }
+        }
+
+        var expected = Set<Int>()
+        for first in words.indices {
+            for second in (first + 1)..<words.count {
+                if (words[first] ^ words[second]).nonzeroBitCount <= 4 {
+                    expected.insert(first * words.count + second)
+                }
+            }
+        }
+        #expect(unique)
+        #expect(actual == expected)
+        #expect(expected.count >= 5)
+    }
+
+    @Test("采样遗漏局部密集桶时逐行回退仍只列出每条边一次")
+    func hammingBucketCrowdedRowFallback() throws {
+        var random = Random(seed: 0xB0D6E7)
+        var words = (0..<4_096).map { _ in random.next() }
+        // The index samples every 64th row. Keep those rows unchanged and
+        // make a dense cluster between them, larger than the per-row budget.
+        let crowded = (1..<550).filter { !$0.isMultiple(of: 64) }
+        for row in crowded { words[row] = 0 }
+        let index = try #require(HammingBucketIndex(words: words, threshold: 0))
+        var actual = Set<Int>()
+        var duplicates = false
+        index.forEachEdge(onProgress: nil) { first, second, _ in
+            if !actual.insert(first * words.count + second).inserted { duplicates = true }
+        }
+        let expected = Set(crowded.enumerated().flatMap { offset, first in
+            crowded.dropFirst(offset + 1).map { first * words.count + $0 }
+        })
+        #expect(!duplicates)
+        #expect(actual == expected)
+        #expect(HammingBucketIndex(
+            words: [UInt64](repeating: 0, count: words.count), threshold: 0) == nil)
+    }
+
+    @Test("稀疏邻接按节点升序过滤各档距离")
+    func sparseAdjacencySortsNodesAndRetainsDistances() throws {
+        let table = try HashGraphTable(hashes: [String](repeating: "0", count: 4_096))
+        var builder = try #require(SparseHashAdjacency.Builder(table: table))
+        let edges = [(1, 4, 3), (0, 4, 7), (0, 2, 4), (2, 4, 6), (0, 1, 13)]
+        var degrees = [Int](repeating: 0, count: table.count)
+        for (first, second, distance) in edges {
+            let appended = builder.append(first, second, distance: distance)
+            #expect(appended)
+            degrees[first] += 1
+            degrees[second] += 1
+        }
+        let adjacency = builder.build(degrees: degrees)
+        for node in 0..<6 {
+            for tier in [0, 4, 7, 13] {
+                var actual: [Int] = []
+                adjacency.forEachNeighbor(of: node, threshold: tier) { actual.append($0) }
+                let expected: [Int] = edges.compactMap { first, second, distance in
+                    guard distance <= tier else { return nil }
+                    if first == node { return second }
+                    if second == node { return first }
+                    return nil
+                }
+                #expect(actual == expected.sorted())
+            }
         }
     }
 

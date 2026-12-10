@@ -534,9 +534,9 @@ final class PortFakeHashes: SimilarityHashRepository {
     private(set) var getHashMapCalls = 0
     private(set) var upserted: [SimilarityHashWrite] = []
 
-    func getRecords(sessionId: String) throws -> [SimilarityHashRecord] { [] }
+    func getRecords(sessionId: String, profile: String?) throws -> [SimilarityHashRecord] { [] }
 
-    func getHashMap(sessionId: String) throws -> [String: String] {
+    func getHashMap(sessionId: String, profile: String?) throws -> [String: String] {
         getHashMapCalls += 1
         return hashMap
     }
@@ -546,7 +546,7 @@ final class PortFakeHashes: SimilarityHashRepository {
     }
 
     func getPhotoAssetFileIds(sessionId: String) throws -> [PhotoAssetFileRef] { [] }
-    func getReuseCandidates(assetFileIds: [String]) throws -> [SimilarityHashCandidate] { [] }
+    func getReuseCandidates(assetFileIds: [String], profile: String?) throws -> [SimilarityHashCandidate] { [] }
     func deleteByPhotoIds(_ photoIds: [String]) throws {}
 }
 
@@ -654,21 +654,10 @@ final class PortFakeFaceRepo: FaceRepository {
     func countsByPhoto(sessionId: String, photoIds: [String]) throws -> [String: Int] { [:] }
     func getAnalysisStates(_ sessionId: String) throws -> [String: FaceAnalysisState] { [:] }
 
-    func reuseObservationsForAssetFile(
-        sessionId: String,
+    func reusableObservationsForAssetFile(
         targets: [FaceReuseTarget],
         analysisSignature: String
-    ) throws -> [String: ReuseResult] { [:] }
-
-    func reuseObservationsForAssetFile(
-        sessionId: String,
-        photoId: String,
-        sourceFileSize: Int64,
-        sourceFileMtimeMs: Double,
-        analysisSignature: String
-    ) throws -> ReuseResult {
-        throw PortFakeError.unimplemented("FaceRepository.reuseObservationsForAssetFile")
-    }
+    ) throws -> [String: [FaceObservationInput]] { [:] }
 
     func upsertAnalysisState(
         sessionId: String,

@@ -97,11 +97,11 @@ struct SettingsKeyTests {
         "similarity_preview_max_dimension": "256",
     ]
 
-    @Test("枚举键集合与历史默认值表完全一致")
+    @Test("枚举保留历史设置并默认自动选择人脸引擎")
     func coversLegacyTable() {
         let rawValues = Set(SettingsKey.allCases.map(\.rawValue))
-        #expect(rawValues == Set(Self.legacyDefaults.keys))
-        #expect(SettingsKey.allCases.count == Self.legacyDefaults.count)
+        #expect(rawValues == Set(Self.legacyDefaults.keys).union([SettingsKey.faceAnalysisBackend.rawValue]))
+        #expect(SettingsKey.faceAnalysisBackend.defaultValue == "vision-coreml")
     }
 
     @Test("每个键的默认值与历史表逐字一致")

@@ -12,8 +12,13 @@ private final class MultiSeedStore: PhotoSemanticsStore {
 
     func upsert(_ inserts: [PhotoSemanticsInsert]) throws {}
     func load(photoId: String) throws -> PhotoSemanticsRow? { rows[photoId] }
-    func loadRows(sessionId: String, limit: Int) throws -> [PhotoSemanticsRow] {
-        rows.values.filter { $0.sessionId == sessionId }.sorted { $0.photoId < $1.photoId }
+    func loadRows(
+        sessionId: String, limit: Int, modelVersion: String?
+    ) throws -> [PhotoSemanticsRow] {
+        let filtered = rows.values
+            .filter { $0.sessionId == sessionId && (modelVersion == nil || $0.modelVersion == modelVersion) }
+            .sorted { $0.photoId < $1.photoId }
+        return limit > 0 ? Array(filtered.prefix(limit)) : filtered
     }
     func loadRows(sessionId: String, photoIds: [String]) throws -> [PhotoSemanticsRow] {
         photoIds.compactMap { rows[$0] }.filter { $0.sessionId == sessionId }

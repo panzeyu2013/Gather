@@ -7,7 +7,7 @@
 // 2. 质量等待按 progress 续期 —— 5000 张素材的会话不会被 5 分钟总上限误杀；
 // 3. 索引等待预算放宽到 6×（扫描进度只在收尾刷新）；
 // 4. E3：pipeline 在 quality 后、generate 前调 ensureGroupArtifacts（失败仍生成）；
-//    宿主侧 duplicatePlan 近期成功/活跃复用/入队判定，以及失败互不影响 + 有界等待预算。
+//    宿主侧目录版本/活跃复用/入队判定，以及失败互不影响 + 有界等待预算。
 //
 // 假调度器驱动，不 sleep 真时间；不依赖数据库/文件系统。
 import Foundation
@@ -285,23 +285,18 @@ private final class GroupArtifactsProbe: Sendable {
     }
 }
 
-private func isoDate(_ date: Date) -> String {
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime]
-    return formatter.string(from: date)
-}
-
 private func makeGroupArtifactsCoordinator(
     probe: GroupArtifactsProbe,
     jobs: [AnalysisJobData],
-    hasNavigationGroups: Bool = false,
+    currentDuplicates: Bool = false,
+    publishesDuplicates: Bool = true,
     enqueueFails: Bool = false,
     waitFails: Bool = false,
-    navigationFails: Bool = false,
-    now: Date = Date(timeIntervalSince1970: 1_000_000)
+    navigationFails: Bool = false
 ) -> AITriageGroupArtifactsCoordinator {
     AITriageGroupArtifactsCoordinator(
         deps: AITriageGroupArtifactsCoordinator.Dependencies(
+            hasCurrentDuplicates: { _ in currentDuplicates || (publishesDuplicates && !probe.waited.isEmpty) },
             listJobs: { jobs },
             enqueueDuplicateScan: { sessionId in
                 probe.recordEnqueue(sessionId)
@@ -317,66 +312,45 @@ private func makeGroupArtifactsCoordinator(
                         field: "duplicate-wait", reason: "injected timeout")
                 }
             },
-            hasNavigationGroups: { _ in hasNavigationGroups },
             analyzeNavigation: { sessionId in
                 probe.recordAnalyze(sessionId)
                 if navigationFails {
                     throw GatherError.invalidParameter(field: "navigation", reason: "injected")
                 }
             },
-            now: { now },
             log: { probe.recordLog($0) }))
 }
 
 @Suite("自动初审：分组产物准备（Wave5 batch6 / E3）")
 struct AITriageGroupArtifactsTests {
-    @Test("duplicatePlan：近期成功跳过 / 活跃 job 复用等待 / 其余入队（含不可解析 finishedAt）")
-    func duplicatePlanDecisions() {
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        let recent = pipelineJob(
-            id: "d1", type: .duplicateScan, status: .succeeded,
-            finishedAt: isoDate(now.addingTimeInterval(-60)))
-        let old = pipelineJob(
-            id: "d2", type: .duplicateScan, status: .succeeded,
-            finishedAt: isoDate(now.addingTimeInterval(-3_600)))
-        let active = pipelineJob(
-            id: "d3", type: .duplicateScan, status: .running,
-            createdAt: "2026-11-11T00:10:00Z")
-        let unknown = pipelineJob(id: "d4", type: .duplicateScan, status: .succeeded)
-        let otherSession = pipelineJob(
-            id: "d5", type: .duplicateScan, status: .running, sessionId: "s2")
-
-        #expect(AITriageGroupArtifactsCoordinator.duplicatePlan(
-            jobs: [recent], sessionId: "s1", now: now, recentWindow: 900) == .recentSuccess)
-        #expect(AITriageGroupArtifactsCoordinator.duplicatePlan(
-            jobs: [old], sessionId: "s1", now: now, recentWindow: 900) == .enqueue)
-        #expect(AITriageGroupArtifactsCoordinator.duplicatePlan(
-            jobs: [active], sessionId: "s1", now: now, recentWindow: 900) == .waitActive("d3"))
-        #expect(AITriageGroupArtifactsCoordinator.duplicatePlan(
-            jobs: [], sessionId: "s1", now: now, recentWindow: 900) == .enqueue)
-        // finishedAt 为空/不可解析：不可判定"近期"，宁可重扫一次也不能当已就绪。
-        #expect(AITriageGroupArtifactsCoordinator.duplicatePlan(
-            jobs: [unknown], sessionId: "s1", now: now, recentWindow: 900) == .enqueue)
-        // 其它会话的 job 不参与判定。
-        #expect(AITriageGroupArtifactsCoordinator.duplicatePlan(
-            jobs: [otherSession], sessionId: "s1", now: now, recentWindow: 900) == .enqueue)
+    @Test("已完成的任务不能让上一版目录的分组被复用")
+    func staleSuccessEnqueuesNewScan() async {
+        let probe = GroupArtifactsProbe()
+        let recent = pipelineJob(id: "d1", type: .duplicateScan, status: .succeeded)
+        let coordinator = makeGroupArtifactsCoordinator(probe: probe, jobs: [recent])
+        #expect(await coordinator.run(sessionId: "s1") == .enqueued)
+        #expect(probe.enqueued == ["s1"])
     }
 
-    @Test("alreadyReady：近期成功 + 已有导航组 → 不入队、不等待、不重复分析")
-    func alreadyReadySkipsEverything() async {
+    @Test("目录版本匹配时复用重复组，导航仍校验输入")
+    func alreadyReadyReusesDuplicates() async {
         let probe = GroupArtifactsProbe()
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        let recent = pipelineJob(
-            id: "d1", type: .duplicateScan, status: .succeeded,
-            finishedAt: isoDate(now.addingTimeInterval(-60)))
-        let coordinator = makeGroupArtifactsCoordinator(
-            probe: probe, jobs: [recent], hasNavigationGroups: true, now: now)
-
-        let outcome = await coordinator.run(sessionId: "s1")
-        #expect(outcome == .alreadyReady)
+        let coordinator = makeGroupArtifactsCoordinator(probe: probe, jobs: [], currentDuplicates: true)
+        #expect(await coordinator.run(sessionId: "s1") == .alreadyReady)
         #expect(probe.enqueued.isEmpty)
         #expect(probe.waited.isEmpty)
-        #expect(probe.analyzed.isEmpty)
+        #expect(probe.analyzed == ["s1"])
+    }
+
+    @Test("任务成功但目录已变化时不能标记重复组已就绪")
+    func staleAfterWait() async {
+        let probe = GroupArtifactsProbe()
+        let coordinator = makeGroupArtifactsCoordinator(probe: probe, jobs: [], publishesDuplicates: false)
+        guard case .failed = await coordinator.run(sessionId: "s1") else {
+            Issue.record("Expected a stale result after the wait")
+            return
+        }
+        #expect(probe.analyzed == ["s1"])
     }
 
     @Test("enqueued：无结果 → 入队一次 + 60s 有界等待；导航组直接分析")
@@ -401,13 +375,13 @@ struct AITriageGroupArtifactsTests {
         let probe = GroupArtifactsProbe()
         let active = pipelineJob(id: "d-active", type: .duplicateScan, status: .running)
         let coordinator = makeGroupArtifactsCoordinator(
-            probe: probe, jobs: [active], hasNavigationGroups: true)
+            probe: probe, jobs: [active])
         let outcome = await coordinator.run(sessionId: "s1")
 
         #expect(outcome == .enqueued)
         #expect(probe.enqueued.isEmpty)
         #expect(probe.waited.map { $0.jobId } == ["d-active"])
-        #expect(probe.analyzed.isEmpty)
+        #expect(probe.analyzed == ["s1"])
     }
 
     @Test("失败互不影响：duplicate 超时 → navigation 仍分析，原因进 outcome/日志")
@@ -421,7 +395,7 @@ struct AITriageGroupArtifactsTests {
             Issue.record("expected .failed, got \(outcome)")
             return
         }
-        #expect(reason.hasPrefix("duplicate-wait"))
+        #expect(reason.hasPrefix("duplicate"))
         #expect(probe.analyzed == ["s1"], "duplicate 失败不能阻断 navigation")
         #expect(probe.logs.contains { $0.contains("groups.duplicate=failed") })
     }
@@ -429,12 +403,8 @@ struct AITriageGroupArtifactsTests {
     @Test("导航分析失败 → outcome 带 navigation 原因（duplicate 已就绪结果不丢）")
     func navigationFailureReported() async {
         let probe = GroupArtifactsProbe()
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        let recent = pipelineJob(
-            id: "d1", type: .duplicateScan, status: .succeeded,
-            finishedAt: isoDate(now.addingTimeInterval(-60)))
         let coordinator = makeGroupArtifactsCoordinator(
-            probe: probe, jobs: [recent], navigationFails: true, now: now)
+            probe: probe, jobs: [], currentDuplicates: true, navigationFails: true)
         let outcome = await coordinator.run(sessionId: "s1")
 
         guard case .failed(let reason) = outcome else {
@@ -442,7 +412,7 @@ struct AITriageGroupArtifactsTests {
             return
         }
         #expect(reason.hasPrefix("navigation"))
-        #expect(probe.enqueued.isEmpty, "近期成功已跳过 duplicate")
+        #expect(probe.enqueued.isEmpty, "已复用对应目录版本的重复组")
         #expect(probe.logs.contains { $0.contains("groups.navigation=failed") })
     }
 }

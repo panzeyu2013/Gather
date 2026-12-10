@@ -55,13 +55,9 @@ struct PhotoFileTypesTests {
         #expect(PhotoFileTypes.sortedRawExtensions == PhotoFileTypes.rawExtensions.sorted())
         // PhotoRepo 的排序别名必须与 Protocol 的排序结果完全一致（SQL 文本稳定）。
         #expect(PhotoRepo.rawExtensions == PhotoFileTypes.sortedRawExtensions)
-        // rawVariantSQL 由同一份清单拼出：22 个扩展名 → 22 个 LIKE 子句，按字典序。
         let sql = PhotoRepo.rawVariantSQL(alias: "p2")
-        #expect(sql.hasPrefix("(p2.filename LIKE '%.3fr'"), "首个子句应为 .3fr：\(sql)")
-        #expect(sql.hasSuffix("LIKE '%.x3f')"), "末个子句应为 .x3f：\(sql)")
-        #expect(sql.components(separatedBy: " OR ").count == Self.legacyRawExtensions.count)
         for ext in Self.legacyRawExtensions {
-            #expect(sql.contains("LIKE '%\(ext)'"), "缺子句：\(ext)")
+            #expect(sql.contains("'\(ext)'"), "RAW 分类 SQL 需要包含 \(ext)")
         }
     }
 

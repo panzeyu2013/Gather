@@ -47,6 +47,7 @@ public final class SessionService {
     private let assetRepo: (any AssetRepository)?
     private let deliverySummary: any DeliverySummaryReading
     private let transactions: any TransactionRunner
+    private let onDeleted: (String) -> Void
 
     public init(
         sessionRepo: any SessionRepository,
@@ -61,7 +62,8 @@ public final class SessionService {
         settings: any SettingsReading = ClosureSettingsReader { _ in nil },
         dimensionsProvider: @escaping (String) throws -> (width: Int, height: Int) = { _ in
             throw SessionServiceError.sourceNotDir
-        }
+        },
+        onDeleted: @escaping (String) -> Void = { _ in }
     ) {
         self.sessionRepo = sessionRepo
         self.photoRepo = photoRepo
@@ -74,6 +76,7 @@ public final class SessionService {
         self.settings = settings
         self.dimensionsProvider = dimensionsProvider
         self.assetRepo = assetRepo
+        self.onDeleted = onDeleted
     }
 
     public func createSession(name: String, source: String, sourcePath: String = "", truncatedImport: Bool = false) throws -> SessionData {
@@ -123,11 +126,12 @@ public final class SessionService {
             if !deleted { throw SessionServiceError.sessionNotFound }
             try sessionRepo.markOrphanedAssets()
         }
+        onDeleted(sessionId)
     }
 
     public func deleteSessions(_ sessionIds: [String], confirmed: Bool) throws -> Int {
         if !confirmed { throw SessionServiceError.deleteNotConfirmed }
-        return try transactions.transaction {
+        let deleted = try transactions.transaction {
             for id in sessionIds {
                 try deleteSessionDependencies(id)
             }
@@ -135,6 +139,8 @@ public final class SessionService {
             try sessionRepo.markOrphanedAssets()
             return sessionIds.count
         }
+        sessionIds.forEach(onDeleted)
+        return deleted
     }
 
     /// 按依赖顺序删除所有引用 photos(id)/face_observations(id) 且无

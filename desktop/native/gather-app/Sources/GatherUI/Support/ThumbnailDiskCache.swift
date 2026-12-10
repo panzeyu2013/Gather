@@ -99,10 +99,20 @@ public enum ThumbnailDiskCache {
         return "\(preview ? "preview" : "thumb"):\(size):\(path):\(Int64(mtime.timeIntervalSince1970 * 1000)):\(fileSize)"
     }
 
-    private static func fileURL(for key: String) -> URL? {
-        guard let directory = directory() else { return nil }
+    static func entryURL(path: String, size: Int, preview: Bool) -> URL? {
+        guard isEnabled, let key = key(path: path, size: size, preview: preview),
+              let directory = directory() else { return nil }
         let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
         return directory.appendingPathComponent("\(digest).jpg")
+    }
+
+    /// Prefetch only needs to know whether the file is present. The viewer reads
+    /// and touches it when it actually uses the cached JPEG.
+    static func contains(path: String, size: Int, preview: Bool) -> Bool {
+        guard let url = entryURL(path: path, size: size, preview: preview),
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        else { return false }
+        return values.isRegularFile == true && (values.fileSize ?? 0) > 0
     }
 
     /// 命中时 mtime 触碰的节流窗口（round-4 性能）。
@@ -114,8 +124,11 @@ public enum ThumbnailDiskCache {
     static let touchInterval: TimeInterval = 3600
 
     public static func data(path: String, size: Int, preview: Bool) -> Data? {
-        guard isEnabled, let key = key(path: path, size: size, preview: preview),
-              let url = fileURL(for: key) else { return nil }
+        guard let url = entryURL(path: path, size: size, preview: preview) else { return nil }
+        return data(at: url)
+    }
+
+    static func data(at url: URL) -> Data? {
         guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
         touchIfStale(url)
         return data
@@ -145,8 +158,12 @@ public enum ThumbnailDiskCache {
     }
 
     public static func store(_ data: Data, path: String, size: Int, preview: Bool) {
-        guard isEnabled, !data.isEmpty, let key = key(path: path, size: size, preview: preview),
-              let url = fileURL(for: key) else { return }
+        guard !data.isEmpty, let url = entryURL(path: path, size: size, preview: preview) else { return }
+        store(data, at: url)
+    }
+
+    static func store(_ data: Data, at url: URL) {
+        guard isEnabled, !data.isEmpty else { return }
         do {
             try data.write(to: url, options: .atomic)
         } catch {

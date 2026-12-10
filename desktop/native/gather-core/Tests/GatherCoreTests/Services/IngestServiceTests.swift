@@ -150,6 +150,76 @@ struct IngestServiceTests {
                 "第二目的地必须补拷 sidecar")
     }
 
+    @Test("重跑时恢复主副本和第二目的地缺失的 XMP，并保持模板序号与 RAW/JPEG 配对")
+    func resumesInterruptedCopies() async throws {
+        let source = try makeSource(["a.CR3", "a.JPG", "a.xmp", "b.CR3"], contents: [:])
+        let dest = try makeDestination()
+        let second = try makeDestination()
+        defer {
+            [source, dest, second].forEach { try? FileManager.default.removeItem(atPath: $0) }
+        }
+        let service = IngestService()
+        let options = IngestOptions(
+            destinationRoot: dest, renameTemplate: "{orig}-{seq:3}.{ext}", secondDestinationRoot: second)
+        let original = try await service.plan(sourcePaths: [source], options: options)
+        let first = try #require(original.items.first)
+        // Model interruption after the primary image was published and before XMP/mirroring.
+        try FileManager.default.copyItem(atPath: first.sourcePath, toPath: first.destPath)
+
+        let resumed = try await service.plan(sourcePaths: [source], options: options)
+        #expect(resumed.alreadyPresent == [first.destPath])
+        #expect(resumed.items.map(\.destPath) == original.items.dropFirst().map(\.destPath))
+        let result = service.execute(resumed, options: options)
+        #expect(result.failed.isEmpty)
+        #expect(result.alreadyPresent == [first.destPath])
+        #expect(result.secondCopied.count == 3)
+        #expect(try String(contentsOfFile: TSPath.join(dest, "a-001.xmp"), encoding: .utf8) == "a.xmp")
+        #expect(try String(contentsOfFile: TSPath.join(second, "a-001.xmp"), encoding: .utf8) == "a.xmp")
+    }
+
+    @Test("旧版暂存文件可能是唯一原件，后续移动失败时保留它和当前源文件")
+    func preservesLegacyStageAcrossRetries() async throws {
+        let source = try makeSource(["a.CR3"], contents: ["a.CR3": "current"])
+        let dest = try makeDestination()
+        defer { [source, dest].forEach { try? FileManager.default.removeItem(atPath: $0) } }
+        let legacy = TSPath.join(dest, "a.CR3.gather-part")
+        try Data("unique original".utf8).write(to: URL(fileURLWithPath: legacy))
+        let service = IngestService()
+        let options = IngestOptions(
+            destinationRoot: dest, renameTemplate: "{orig}.{ext}", moveInsteadOfCopy: true)
+        let plan = try await service.plan(sourcePaths: [source], options: options)
+        for _ in 0..<2 {
+            let result = service.execute(plan, options: options)
+            #expect(result.copied.isEmpty)
+            #expect(result.failed.first?.message.contains(legacy) == true)
+            #expect(try String(contentsOfFile: legacy, encoding: .utf8) == "unique original")
+            #expect(try String(contentsOfFile: TSPath.join(source, "a.CR3"), encoding: .utf8) == "current")
+        }
+    }
+
+    @Test("已落地主副本恢复时，第二目的地的异内容文件不会被视为成功")
+    func detectsConflictingExistingMirror() async throws {
+        let source = try makeSource(["a.CR3"], contents: ["a.CR3": "original"])
+        let dest = try makeDestination()
+        let second = try makeDestination()
+        defer {
+            [source, dest, second].forEach { try? FileManager.default.removeItem(atPath: $0) }
+        }
+        let primary = TSPath.join(dest, "a.CR3")
+        let mirror = TSPath.join(second, "a.CR3")
+        try Data("original".utf8).write(to: URL(fileURLWithPath: primary))
+        try Data("new-file".utf8).write(to: URL(fileURLWithPath: mirror))
+        let service = IngestService()
+        let options = IngestOptions(
+            destinationRoot: dest, renameTemplate: "{orig}.{ext}", secondDestinationRoot: second)
+        let plan = try await service.plan(sourcePaths: [source], options: options)
+        let result = service.execute(plan, options: options)
+        #expect(result.alreadyPresent.isEmpty)
+        #expect(result.failed.first?.code == GatherErrorCode.INGEST_DESTINATION_EXISTS.rawValue)
+        #expect(try String(contentsOfFile: primary, encoding: .utf8) == "original")
+        #expect(try String(contentsOfFile: mirror, encoding: .utf8) == "new-file")
+    }
+
     @Test("模板里的 ../ 不得把文件写到目的地根目录之外")
     func rejectsPathTraversalTemplate() async throws {
         let source = try makeSource(["a.CR3"], contents: ["a.CR3": "x"])
@@ -181,6 +251,113 @@ struct IngestServiceTests {
         #expect(result.failed.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: plan.items[0].sourcePath), "移动后源文件应消失")
         #expect(try String(contentsOfFile: result.copied[0], encoding: .utf8) == "move-payload")
+    }
+
+    @Test("移动单个变体时，未选中的兄弟照片仍能读取源 XMP")
+    func movePreservesUnselectedSiblingSidecar() async throws {
+        let source = try makeSource(["a.CR3", "a.JPG", "a.xmp"], contents: [:])
+        let dest = try makeDestination()
+        defer { [source, dest].forEach { try? FileManager.default.removeItem(atPath: $0) } }
+        let service = IngestService()
+        let options = IngestOptions(
+            destinationRoot: dest, renameTemplate: "{orig}.{ext}", moveInsteadOfCopy: true)
+        let original = TSPath.join(source, "a.CR3")
+        let sibling = TSPath.join(source, "a.JPG")
+        let sourceSidecar = TSPath.join(source, "a.xmp")
+        let rawPlan = try await service.plan(sourcePaths: [original], options: options)
+        #expect(service.execute(rawPlan, options: options).failed.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: original))
+        #expect(FileManager.default.fileExists(atPath: sourceSidecar))
+
+        let jpegPlan = try await service.plan(sourcePaths: [sibling], options: options)
+        #expect(service.execute(jpegPlan, options: options).failed.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: sourceSidecar))
+        #expect(try String(contentsOfFile: TSPath.join(dest, "a.xmp"), encoding: .utf8) == "a.xmp")
+    }
+
+    @Test("移动确认前第二副本发生变化时保留原片和 XMP")
+    func moveKeepsSourceWhenMirrorChangesBeforeCleanup() async throws {
+        let source = try makeSource(["a.CR3", "a.xmp"], contents: [:])
+        let dest = try makeDestination()
+        let second = try makeDestination()
+        defer {
+            [source, dest, second].forEach { try? FileManager.default.removeItem(atPath: $0) }
+        }
+        let service = IngestService()
+        let options = IngestOptions(
+            destinationRoot: dest, renameTemplate: "{orig}.{ext}", secondDestinationRoot: second,
+            moveInsteadOfCopy: true)
+        let mirror = TSPath.join(second, "a.CR3")
+        let plan = try await service.plan(sourcePaths: [source], options: options)
+        let result = service.execute(plan, options: options, onProgress: { _, _ in
+            try? Data("new mirror".utf8).write(to: URL(fileURLWithPath: mirror), options: .atomic)
+        })
+        #expect(result.copied.count == 1)
+        #expect(result.failed.first?.sourcePath == TSPath.join(source, "a.CR3"))
+        #expect(try String(contentsOfFile: TSPath.join(source, "a.CR3"), encoding: .utf8) == "a.CR3")
+        #expect(try String(contentsOfFile: TSPath.join(source, "a.xmp"), encoding: .utf8) == "a.xmp")
+        #expect(try String(contentsOfFile: mirror, encoding: .utf8) == "new mirror")
+    }
+
+    @Test("按原计划重跑部分清理的移动，核对已发布的主副本、镜像和 XMP 后继续")
+    func retriesPartiallyCleanedMoveWithExactPlan() async throws {
+        let source = try makeSource(["a.CR3", "a.xmp", "b.CR3", "b.xmp"], contents: [:])
+        let dest = try makeDestination()
+        let second = try makeDestination()
+        defer {
+            [source, dest, second].forEach { try? FileManager.default.removeItem(atPath: $0) }
+        }
+        let service = IngestService()
+        let options = IngestOptions(
+            destinationRoot: dest, renameTemplate: "{orig}-{seq:3}.{ext}", secondDestinationRoot: second,
+            moveInsteadOfCopy: true)
+        let plan = try await service.plan(sourcePaths: [source], options: options)
+        let secondMirror = TSPath.join(second, "b-002.CR3")
+        let initial = service.execute(plan, options: options, onProgress: { completed, total in
+            if completed == total {
+                try? Data("wrong".utf8).write(to: URL(fileURLWithPath: secondMirror), options: .atomic)
+            }
+        })
+        #expect(initial.copied.count == 2)
+        #expect(initial.failed.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: TSPath.join(source, "a.CR3")))
+        #expect(!FileManager.default.fileExists(atPath: TSPath.join(source, "a.xmp")))
+        #expect(FileManager.default.fileExists(atPath: TSPath.join(source, "b.CR3")))
+        #expect(FileManager.default.fileExists(atPath: TSPath.join(source, "b.xmp")))
+
+        let conflicted = service.execute(plan, options: options)
+        #expect(conflicted.alreadyPresent == [TSPath.join(dest, "a-001.CR3")])
+        #expect(conflicted.failed.first?.code == GatherErrorCode.INGEST_DESTINATION_EXISTS.rawValue)
+        #expect(try String(contentsOfFile: secondMirror, encoding: .utf8) == "wrong")
+        #expect(FileManager.default.fileExists(atPath: TSPath.join(source, "b.CR3")))
+
+        try Data("b.CR3".utf8).write(to: URL(fileURLWithPath: secondMirror), options: .atomic)
+        let resumed = service.execute(plan, options: options)
+        #expect(resumed.failed.isEmpty)
+        #expect(resumed.alreadyPresent == plan.items.map(\.destPath))
+        #expect(!FileManager.default.fileExists(atPath: TSPath.join(source, "b.CR3")))
+        #expect(!FileManager.default.fileExists(atPath: TSPath.join(source, "b.xmp")))
+        #expect(try String(contentsOfFile: TSPath.join(second, "b-002.xmp"), encoding: .utf8) == "b.xmp")
+    }
+
+    @Test("原片已移走时，重跑不会把同尺寸异内容的目标报告为成功")
+    func moveReplayRejectsChangedDestinationWithoutSource() async throws {
+        let source = try makeSource(["a.CR3"], contents: [:])
+        let dest = try makeDestination()
+        defer { [source, dest].forEach { try? FileManager.default.removeItem(atPath: $0) } }
+        let service = IngestService()
+        let options = IngestOptions(
+            destinationRoot: dest, renameTemplate: "{orig}.{ext}", verifyChecksum: false,
+            moveInsteadOfCopy: true)
+        let plan = try await service.plan(sourcePaths: [source], options: options)
+        #expect(service.execute(plan, options: options).failed.isEmpty)
+        let destination = TSPath.join(dest, "a.CR3")
+        try Data("wrong".utf8).write(to: URL(fileURLWithPath: destination), options: .atomic)
+
+        let replay = service.execute(plan, options: options)
+        #expect(replay.alreadyPresent.isEmpty)
+        #expect(replay.failed.first?.code == GatherErrorCode.INGEST_CHECKSUM_MISMATCH.rawValue)
+        #expect(try String(contentsOfFile: destination, encoding: .utf8) == "wrong")
     }
 
     @Test("XMP sidecar 随照片一起搬（主目的地与第二目的地都带上）")

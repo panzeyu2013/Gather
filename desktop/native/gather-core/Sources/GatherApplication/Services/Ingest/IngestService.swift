@@ -7,10 +7,9 @@
 //
 // 安全原则：
 // - 先计划后执行：plan 阶段完成重名检测、{seq} 一次性分配、去重判定；
-// - 执行时先写 .gather-part 临时文件，校验通过后 rename（半成品不会顶着正式文件名）；
+// - 执行时先写专属暂存目录，校验通过后原子发布（不会覆盖后来出现的目标）；
 // - 第二目的地只在主目的地校验通过后才复制；任何一步失败都记进结果，不抛出中断整批；
-// - 单张原子性：主副本落地后任一步失败（sidecar/第二目的地）都会把这张已落地的文件
-//   回滚，避免同一张同时出现在 copied（被登记）与 failed（用户以为没摄进来）。
+// - 主副本、sidecar 与第二目的地完成前保留源文件；失败时只回滚本次发布的文件。
 // M14a：实现按职责拆到 IngestTypes.swift / IngestService+Plan.swift /
 // IngestService+Execution.swift（纯搬移，参数/行为/注释零变化）。
 import Foundation
@@ -49,12 +48,14 @@ public final class IngestService: @unchecked Sendable {
         case outsideDestinationRoot(String)
         /// 上次 replace 中途崩溃遗留的备份：拒绝覆盖并要求人工确认（绝不静默删除）。
         case leftoverReplaceBackup(String)
+        case leftoverTransfer(String)
+        case fileChanged(String)
         public var code: GatherErrorCode {
             switch self {
             case .checksumMismatch: .INGEST_CHECKSUM_MISMATCH
             case .destinationExists: .INGEST_DESTINATION_EXISTS
             case .outsideDestinationRoot: .INGEST_PATH_INVALID
-            case .leftoverReplaceBackup: .INGEST_TRANSFER_FAILED
+            case .leftoverReplaceBackup, .leftoverTransfer, .fileChanged: .INGEST_TRANSFER_FAILED
             }
         }
 
@@ -65,6 +66,9 @@ public final class IngestService: @unchecked Sendable {
             case .outsideDestinationRoot(let path): "目标不在目的地根目录下：\(path)"
             case .leftoverReplaceBackup(let path):
                 "发现上次替换遗留的备份，可能是您的原片，请人工确认后再重试：\(path)"
+            case .leftoverTransfer(let path):
+                "发现旧版导入留下的文件，可能是您的原片，请人工确认后再重试：\(path)"
+            case .fileChanged(let path): "导入期间文件发生变化：\(path)"
             }
         }
     }
@@ -76,9 +80,8 @@ public final class IngestService: @unchecked Sendable {
         }
         defer { try? handle.close() }
         var hasher = SHA256()
-        while autoreleasepool(invoking: {
-            let data = handle.readData(ofLength: 4 << 20)
-            if data.isEmpty { return false }
+        while try autoreleasepool(invoking: {
+            guard let data = try handle.read(upToCount: 4 << 20), !data.isEmpty else { return false }
             hasher.update(data: data)
             return true
         }) {}

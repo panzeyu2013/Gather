@@ -976,22 +976,25 @@ struct IndexScanScopeTests {
         try FileManager.default.createDirectory(atPath: picked, withIntermediateDirectories: true)
         let inner = try writeTempFile(in: picked, name: "a.jpg")
         _ = try writeTempFile(in: picked, name: "b.jpg")
+        let sibling = base + "/picked-extra"
+        try FileManager.default.createDirectory(atPath: sibling, withIntermediateDirectories: true)
+        let siblingPhoto = try writeTempFile(in: sibling, name: "c.jpg")
 
         let harness = try makeHarness(root: base)
         let fileScoped = try harness.sessionRepo.create(name: "Ancestor", source: "local")
         // 目录 + 目录内文件 + 同一文件的词法变体（/./ 变体归一化后同键）。
         let result = try await harness.indexer.scanSession(
             sessionId: fileScoped.id,
-            requestedPaths: [inner, picked, picked + "/./a.jpg"]
+            requestedPaths: [inner, picked, picked + "/./a.jpg", siblingPhoto]
         )
 
-        #expect(result.discovered == 2, "a.jpg 只能被计入一次")
-        #expect(result.added == 2)
+        #expect(result.discovered == 3, "a.jpg 只能被计入一次，同前缀的相邻目录仍应扫描")
+        #expect(result.added == 3)
         let paths = try harness.db.prepare(
             "SELECT filepath FROM photos WHERE session_id = ? ORDER BY filepath"
         ).query([.text(fileScoped.id)]).compactMap { $0[0].textValue }
-        #expect(paths.count == 2)
-        #expect(paths == paths.sorted())
+        #expect(paths.count == 3)
+        #expect(paths.contains(ScanPath.canonical(siblingPhoto)))
     }
 
     /// 历史库可能留下「字符串不同、归一化后相同」的两行（唯一索引只按字符串，

@@ -84,9 +84,7 @@ extension FaceRepo {
               """).query(chunk.map { .int($0) })
             for row in rows {
                 let clusterId = row[0].intValue ?? 0
-                var list = memberPhotoIdsByCluster[clusterId] ?? []
-                list.append(row[1].textValue ?? "")
-                memberPhotoIdsByCluster[clusterId] = list
+                memberPhotoIdsByCluster[clusterId, default: []].append(row[1].textValue ?? "")
             }
         }
         return bindings.map { row in

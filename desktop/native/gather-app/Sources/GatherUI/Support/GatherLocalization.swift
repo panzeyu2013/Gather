@@ -340,6 +340,8 @@ public enum GatherLocalization {
         "similarity.analyzing": "正在计算哈希并聚类…",
         "face.init": "正在初始化人脸检测器…",
         "face.detect": "正在检测人脸…",
+        "face.system-detect": "macOS 正在分析人脸…",
+        "face.vision-fallback": "正在切换到 Vision + Core ML…",
         "face.detecting": "正在检测人脸…",
         "face.cached-clusters": "正在复用缓存的人脸聚类…",
         "face.cached-faces": "正在复用缓存的人脸…",

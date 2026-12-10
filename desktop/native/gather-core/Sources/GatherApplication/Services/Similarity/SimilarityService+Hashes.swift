@@ -17,21 +17,34 @@ extension SimilarityService {
         sessionId: String,
         photos: [PhotoProjectionRow],
         sourceStats: [String: (size: Int, mtimeMs: Double)],
-        existingHashMap: inout [String: String]
+        existingHashMap: inout [String: String],
+        profile: String? = nil
     ) throws -> Int {
         var assetFileByPhoto: [String: String] = [:]
         var assetFileIds: [String] = []
         var seenAssetFiles = Set<String>()
-        for row in try hashes.getPhotoAssetFileIds(sessionId: sessionId) {
+        // Versioned callers already have the file identity in their index snapshot.
+        let fileRefs: [PhotoAssetFileRef]
+        if profile != nil {
+            fileRefs = photos.compactMap { photo in
+                guard existingHashMap[photo.id] == nil, sourceStats[photo.id] != nil,
+                      let fileId = photo.assetFileId else { return nil }
+                return PhotoAssetFileRef(photoId: photo.id, assetFileId: fileId)
+            }
+        } else {
+            fileRefs = try hashes.getPhotoAssetFileIds(sessionId: sessionId)
+        }
+        for row in fileRefs {
             assetFileByPhoto[row.photoId] = row.assetFileId
             if seenAssetFiles.insert(row.assetFileId).inserted { assetFileIds.append(row.assetFileId) }
         }
+        guard !assetFileIds.isEmpty else { return 0 }
 
         // 每个资产文件分块一次批量读：与任何目标照片共享资产文件的全部相似 hash。
         var rowsByAssetFile: [String: [SimilarityHashCandidate]] = [:]
         for chunkStart in stride(from: 0, to: assetFileIds.count, by: reuseHashChunkSize) {
             let chunk = Array(assetFileIds[chunkStart..<min(chunkStart + reuseHashChunkSize, assetFileIds.count)])
-            for candidate in try hashes.getReuseCandidates(assetFileIds: chunk) {
+            for candidate in try hashes.getReuseCandidates(assetFileIds: chunk, profile: profile) {
                 rowsByAssetFile[candidate.assetFileId, default: []].append(candidate)
             }
         }
@@ -49,13 +62,18 @@ extension SimilarityService {
                 for candidate in candidates {
                     if candidate.photoId == photo.id { continue }
                     if candidate.fileSize != sourceStat.size { continue }
-                    if abs(candidate.fileMtimeMs - sourceStat.mtimeMs) >= 1 { continue }
+                    if profile == nil {
+                        if abs(candidate.fileMtimeMs - sourceStat.mtimeMs) >= 1 { continue }
+                    } else if candidate.fileMtimeMs != sourceStat.mtimeMs {
+                        continue
+                    }
                     if source == nil || candidate.id > source!.id { source = candidate }
                 }
                 guard let source else { continue }
                 writes.append(SimilarityHashWrite(
                     sessionId: sessionId, photoId: photo.id, hashHex: source.hashHex,
-                    fileSize: sourceStat.size, fileMtimeMs: sourceStat.mtimeMs
+                    fileSize: sourceStat.size, fileMtimeMs: sourceStat.mtimeMs,
+                    profile: profile, assetFileId: assetFileId
                 ))
                 existingHashMap[photo.id] = source.hashHex
                 reused += 1
@@ -74,6 +92,8 @@ extension SimilarityService {
         minGroupSize: Int,
         groupingMode: SimilarityGroupingMode,
         precomputed: Bool,
+        hashProfile: String? = nil,
+        indexSeq: Int? = nil,
         compactGroupsJson: Bool = false
     ) -> StoredResultPayload {
         let groups: [SimilarityGroup] = rawGroups.enumerated().map { idx, memberIds in
@@ -98,16 +118,18 @@ extension SimilarityService {
             groupsJson = "{\"groups\":[],\"ungrouped\":[]}"
         } else {
             let payload = StoredGroupsJSON(groups: groups, ungrouped: ungrouped)
-            groupsJson = String(data: (try? JSONEncoder().encode(payload)) ?? Data(), encoding: .utf8) ?? "{}"
+            groupsJson = String(data: (try? JSONValueCoding.encoder.encode(payload)) ?? Data(), encoding: .utf8) ?? "{}"
         }
         let statsJson = String(
-            data: (try? JSONEncoder().encode(StoredStatsPayload(
+            data: (try? JSONValueCoding.encoder.encode(StoredStatsPayload(
                 totalGroups: groups.count,
                 totalUngrouped: ungrouped.count,
                 threshold: Double(threshold),
                 minGroupSize: minGroupSize,
                 groupingMode: groupingMode,
-                precomputed: precomputed ? true : nil
+                precomputed: precomputed ? true : nil,
+                hashProfile: hashProfile,
+                indexSeq: indexSeq
             ))) ?? Data(),
             encoding: .utf8
         ) ?? "{}"
@@ -141,6 +163,9 @@ extension SimilarityService {
         threshold: Int,
         minGroupSize: Int,
         groupingMode: SimilarityGroupingMode,
+        hashProfile: String?,
+        indexSeq: Int?,
+        expectedIndexSeq: Int,
         signal: JobAbortSignal?,
         onProgress: ProgressHandler?
     ) async throws {
@@ -171,17 +196,37 @@ extension SimilarityService {
                 minGroupSize: minGroupSize,
                 groupingMode: groupingMode,
                 precomputed: true,
+                hashProfile: hashProfile,
+                indexSeq: indexSeq,
                 compactGroupsJson: true
             )
-            _ = try similarityResultRepo.replaceForThreshold(
-                sessionId: sessionId,
-                groupsJson: built.groupsJson,
-                statsJson: built.statsJson,
-                threshold: tier,
-                minGroupSize: minGroupSize,
-                memberships: built.memberships
-            )
+            try transactions.transaction {
+                try requireCurrentCatalog(sessionId: sessionId, expectedIndexSeq: expectedIndexSeq, signal: signal)
+                _ = try similarityResultRepo.replaceForThreshold(
+                    sessionId: sessionId,
+                    groupsJson: built.groupsJson,
+                    statsJson: built.statsJson,
+                    threshold: tier,
+                    minGroupSize: minGroupSize,
+                    memberships: built.memberships
+                )
+            }
         }
+    }
+
+    func requireCurrentCatalog(
+        sessionId: String, expectedIndexSeq: Int, signal: JobAbortSignal?
+    ) throws {
+        if signal?.aborted ?? false { throw JobCancelledError() }
+        guard try sessionRepo.getIndexSeq(id: sessionId) == expectedIndexSeq else {
+            throw GroupAnalysisInputsChanged()
+        }
+    }
+
+    /// Legacy result snapshots still read their original hashes and have no known revision.
+    func storedResultSource(_ statsJson: String) throws -> (hashProfile: String?, indexSeq: Int?) {
+        let stats = try JSONValueCoding.decoder.decode(StoredStatsPayload.self, from: Data(statsJson.utf8))
+        return (stats.hashProfile, stats.indexSeq)
     }
 
     /// TS: getResult 的 stats 解析（Partial + 默认值；畸形 JSON 抛错对齐
@@ -190,7 +235,7 @@ extension SimilarityService {
         guard let data = statsJson.data(using: .utf8) else {
             throw SimilarityServiceError.noResults
         }
-        let stored = try JSONDecoder().decode(StoredStatsPayload.self, from: data)
+        let stored = try JSONValueCoding.decoder.decode(StoredStatsPayload.self, from: data)
         return SimilarityResultStats(
             totalGroups: stored.totalGroups ?? 0,
             totalUngrouped: stored.totalUngrouped ?? 0,
@@ -226,4 +271,6 @@ private struct StoredStatsPayload: Codable {
     let minGroupSize: Int?
     let groupingMode: SimilarityGroupingMode?
     let precomputed: Bool?
+    let hashProfile: String?
+    let indexSeq: Int?
 }

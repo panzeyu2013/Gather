@@ -32,6 +32,7 @@ public enum SettingsKey: String, CaseIterable, Sendable, Hashable {
     case facePreviewMaxDimension = "face_preview_max_dimension"
     case encoderInputSize = "encoder_input_size"
     case embeddingDim = "embedding_dim"
+    case faceAnalysisBackend = "face_analysis_backend"
     case faceComputeUnits = "face_compute_units"
     case defaultEps = "default_eps"
     case defaultMinSamples = "default_min_samples"
@@ -126,6 +127,7 @@ public enum SettingsKey: String, CaseIterable, Sendable, Hashable {
         case .facePreviewMaxDimension: "2048"
         case .encoderInputSize: "112"
         case .embeddingDim: "128"
+        case .faceAnalysisBackend: FaceAnalysisBackend.defaultBackend.rawValue
         case .faceComputeUnits: "auto"
         case .defaultEps: "0.65"
         case .defaultMinSamples: "2"

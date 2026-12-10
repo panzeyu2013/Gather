@@ -253,43 +253,38 @@ public enum RAWDecoder {
     /// { fit: 'fill' }).grayscale().raw()）。非等比拉伸到 9x8（fill 语义），
     /// 输出 top-down 行序（CGContext 默认左下原点，须翻转对齐 sharp raw）。
     public static func pixels9x8(path: String, maxPixel: Int? = nil) -> [UInt8]? {
-        let url = URL(fileURLWithPath: path)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = makeImage(from: source, maxPixel: maxPixel)
-                ?? fallbackImage(from: source, maxPixel: maxPixel) else { return nil }
-        let width = 9
-        let height = 8
-        var pixels = [UInt8](repeating: 0, count: width * height)
-        guard let colorSpace = CGColorSpaceCreateDeviceGray() as CGColorSpace?,
-              let context = CGContext(
-                  data: &pixels,
-                  width: width,
-                  height: height,
-                  bitsPerComponent: 8,
-                  bytesPerRow: width,
-                  space: colorSpace,
-                  bitmapInfo: CGImageAlphaInfo.none.rawValue
-              ) else { return nil }
-        context.interpolationQuality = .high
-        // 翻转坐标系：内存第 0 行 = 图像顶部（sharp raw 的 top-down 行序）。
-        context.translateBy(x: 0, y: CGFloat(height))
-        context.scaleBy(x: 1, y: -1)
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        return pixels
+        autoreleasepool {
+            let url = URL(fileURLWithPath: path)
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let image = makeImage(from: source, maxPixel: maxPixel)
+                    ?? fallbackImage(from: source, maxPixel: maxPixel) else { return nil }
+            let width = 9
+            let height = 8
+            var pixels = [UInt8](repeating: 0, count: width * height)
+            // CGContext 借用像素缓冲，创建、绘制和释放都在借用期内完成。
+            let drawn = pixels.withUnsafeMutableBytes { buffer in
+                guard let context = CGContext(
+                    data: buffer.baseAddress,
+                    width: width, height: height,
+                    bitsPerComponent: 8, bytesPerRow: width,
+                    space: CGColorSpaceCreateDeviceGray(),
+                    bitmapInfo: CGImageAlphaInfo.none.rawValue
+                ) else { return false }
+                context.interpolationQuality = .high
+                context.translateBy(x: 0, y: CGFloat(height))
+                context.scaleBy(x: 1, y: -1)
+                context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
+            }
+            return drawn ? pixels : nil
+        }
     }
 
     /// 缩放解码公共路径：maxPixel <= 0 表示不缩放（全尺寸）。
     public static func decodeScaled(
         path: String, maxPixel: Int?, quality: Double, allowEmbeddedPreview: Bool = false
     ) throws -> RAWDecodeResult {
-        let ext = (path as NSString).pathExtension.lowercased()
-        guard !ext.isEmpty, PhotoFileTypes.isSupported(ext) else {
-            throw RAWDecoderError.unsupportedExtension(ext.isEmpty ? path : ".\(ext)")
-        }
-        let url = URL(fileURLWithPath: path)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            throw RAWDecoderError.cannotOpenSource(path)
-        }
+        let (source, ext) = try openImageSource(path: path)
         // B3 / RAW 嵌入 JPEG 快档（20-culling-viewer §2 B3）：缩略图/预览优先用
         // 容器里的内嵌 JPEG 预览，避免为 1024px 缩略图整解 50MP RAW。判定全部
         // 收在纯函数 embeddedPreviewAcceptable 里（格式 / 请求档位 / 可用像素比例）；
@@ -303,6 +298,36 @@ public enum RAWDecoder {
                source: source, ext: ext, maxPixel: maxPixel, quality: quality) {
             return fast
         }
+        let image = try trueImage(source: source, path: path, ext: ext, maxPixel: maxPixel)
+        let width = image.width
+        let height = image.height
+        guard let jpeg = encodeJPEG(image, quality: quality) else {
+            throw RAWDecoderError.jpegEncodeFailed(path)
+        }
+        return RAWDecodeResult(buffer: jpeg, format: "jpeg", width: width, height: height)
+    }
+
+    /// Orientation-correct source pixels for analysis without a JPEG round trip.
+    public static func getAnalysisImage(path: String, maxDimension: Int) throws -> CGImage {
+        let (source, ext) = try openImageSource(path: path)
+        return try trueImage(source: source, path: path, ext: ext, maxPixel: max(1, maxDimension))
+    }
+
+    private static func openImageSource(path: String) throws -> (CGImageSource, String) {
+        let ext = (path as NSString).pathExtension.lowercased()
+        guard !ext.isEmpty, PhotoFileTypes.isSupported(ext) else {
+            throw RAWDecoderError.unsupportedExtension(ext.isEmpty ? path : ".\(ext)")
+        }
+        let url = URL(fileURLWithPath: path)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            throw RAWDecoderError.cannotOpenSource(path)
+        }
+        return (source, ext)
+    }
+
+    private static func trueImage(
+        source: CGImageSource, path: String, ext: String, maxPixel: Int?
+    ) throws -> CGImage {
         // P0-8：缩略图 API 失败时退回「整图解码 → 缩放」兜底（HEIC/HEIF/PSD
         // 这类由 ImageIO 按内容合成的格式，容器里没有内嵌缩略图时最常触发）。
         guard let image = makeImage(from: source, maxPixel: maxPixel)
@@ -314,12 +339,7 @@ public enum RAWDecoder {
             }
             throw RAWDecoderError.noImage(path)
         }
-        let width = image.width
-        let height = image.height
-        guard let jpeg = encodeJPEG(image, quality: quality) else {
-            throw RAWDecoderError.jpegEncodeFailed(path)
-        }
-        return RAWDecodeResult(buffer: jpeg, format: "jpeg", width: width, height: height)
+        return image
     }
 
     // MARK: - B3 / RAW 嵌入 JPEG 快档

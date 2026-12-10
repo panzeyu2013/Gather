@@ -46,6 +46,94 @@ private let e0: [Float] = [1, 0, 0, 0]
 private let e1: [Float] = [0, 1, 0, 0]
 private let e2: [Float] = [0, 0, 1, 0]
 
+/// Two strong pairs with weaker cross-pair comparisons. The Gram matrix is
+/// constructed explicitly so each individual cosine has a known value.
+func splitIdentityVectors(diagonal: Double = 0.75, cross: Double = 0.60) -> [[Float]] {
+    let b0y = (cross - 0.8 * diagonal) / 0.6
+    let b0z = (1 - diagonal * diagonal - b0y * b0y).squareRoot()
+    let b1y = (diagonal - 0.8 * cross) / 0.6
+    let b1z = (0.8 - diagonal * cross - b0y * b1y) / b0z
+    let b1w = (1 - cross * cross - b1y * b1y - b1z * b1z).squareRoot()
+    return [e0, [0.8, 0.6, 0, 0], [Float(diagonal), Float(b0y), Float(b0z), 0],
+            [Float(cross), Float(b1y), Float(b1z), Float(b1w)]]
+}
+
+@Suite("Conservative identity consolidation")
+struct FaceConsolidationTests {
+    private func group(
+        _ entries: [EmbeddingEntry], enabled: Bool = true, separations: [FaceIdentitySeparation] = []
+    ) throws -> [[Int]] {
+        let result = try FaceClusterer.groupIdentities(
+            entries: entries, similarityThreshold: 0.65, minSamples: 2, coreQualityFloor: 0.35,
+            ambiguityMargin: 0.01, consolidate: enabled, separations: separations)
+        return partition(result.clusters)
+    }
+
+    @Test("Two supported groups consolidate in either input order")
+    func mergesIndependentlySupportedGroups() throws {
+        let entries = splitIdentityVectors().enumerated().map { entry($0.offset, $0.element) }
+        #expect(try group(entries, enabled: false) == [[0, 1], [2, 3]])
+        #expect(try group(entries) == [[0, 1, 2, 3]])
+        #expect(try group(Array(entries.reversed())) == [[0, 1, 2, 3]])
+        #expect(try group(entries, separations: [.init(members: [0], peers: [3])]) == [[0, 1], [2, 3]])
+        let identical = (0..<4).map { entry($0, e0) }
+        #expect(try group(identical, separations: [.init(members: [0, 1], peers: [2, 3])]) == [[0, 1], [2, 3]])
+    }
+
+    @Test("Shared photos, contradictions and weak evidence do not join core groups")
+    func keepsConflictingGroupsSeparate() throws {
+        let vectors = splitIdentityVectors()
+        let overlaps = vectors.enumerated().map { index, vector in
+            EmbeddingEntry(observationId: index, photoId: "photo-\(index % 2)", embedding: vector)
+        }
+        #expect(try group(overlaps) == [[0, 1], [2, 3]])
+        let contradiction = splitIdentityVectors(diagonal: 0.71, cross: 0.52).enumerated()
+            .map { entry($0.offset, $0.element) }
+        #expect(try group(contradiction) == [[0, 1], [2, 3]])
+        let weak = vectors.enumerated().map { index, vector in
+            EmbeddingEntry(observationId: index, photoId: "photo-\(index)", embedding: vector,
+                           needsDetectorCorroboration: index >= 2, systemIdentityHint: "same-group")
+        }
+        #expect(try group(weak) == [[0, 1]])
+    }
+
+    @Test("Two matching Apple votes per group corroborate only the narrow threshold band")
+    func requiresLocalSupportAndConsistentSystemHints() throws {
+        func make(_ diagonal: Double, _ hints: [String?]) -> [EmbeddingEntry] {
+            splitIdentityVectors(diagonal: diagonal).enumerated().map { index, vector in
+                EmbeddingEntry(observationId: index, photoId: "photo-\(index)", embedding: vector,
+                               systemIdentityHint: hints[index])
+            }
+        }
+        #expect(try group(make(0.66, [nil, nil, nil, nil])) == [[0, 1], [2, 3]])
+        #expect(try group(make(0.66, ["a", "a", "a", "a"])) == [[0, 1, 2, 3]])
+        #expect(try group(make(0.66, ["a", "a", "a", nil])) == [[0, 1], [2, 3]])
+        #expect(try group(make(0.66, ["a", "a", "b", "b"])) == [[0, 1], [2, 3]])
+        #expect(try group(make(0.63, ["a", "a", "a", "a"])) == [[0, 1], [2, 3]])
+    }
+
+    @Test("Incumbents require a reciprocal winner and compatible person suggestions")
+    func incrementalReciprocity() throws {
+        let vectors = splitIdentityVectors()
+        let a = (clusterId: 4, entries: [entry(0, vectors[0]), entry(1, vectors[1])])
+        let b = (clusterId: 8, entries: [entry(2, vectors[2]), entry(3, vectors[3])])
+        let c = (clusterId: 12, entries: [entry(5, vectors[2]), entry(6, vectors[3])])
+        func update(
+            _ clusters: [(clusterId: Int, entries: [EmbeddingEntry])], suggestions: [Int: String] = [:]
+        ) throws -> IncrementalClusterResult {
+            try FaceClusterer.updateIdentityGroups(
+                existing: clusters, newEntries: [entry(4, vectors[0])],
+                similarityThreshold: 0.65, minSamples: 2, coreQualityFloor: 0.35,
+                ambiguityMargin: 0.01, suggestedPersonIds: suggestions)
+        }
+        let merged = try update([b, a])
+        #expect(merged.merges == [IdentityClusterMerge(sourceClusterId: 8, targetClusterId: 4)])
+        #expect(merged.assignments.first?.clusterId == 4)
+        #expect(try update([a, b], suggestions: [4: "Alice", 8: "Bob"]).merges.isEmpty)
+        #expect(try update([a, b, c]).merges.isEmpty)
+    }
+}
+
 // MARK: - FaceClusterer.assignIncrementally
 
 @Suite("FaceClusterer 增量入口")
@@ -328,7 +416,52 @@ private func observationPartition(_ harness: IncrementalFaceHarness) throws -> [
 
 @Suite("FaceKwService 增量聚类接线")
 struct FaceKwIncrementalServiceTests {
-    @Test("增量保留簇 id / matched_person_id / 角色绑定；全量重建会丢这些身份")
+    @Test("Incremental consolidation publishes moves and metadata atomically", arguments: [false, true])
+    func persistsConsolidationAtomically(failDelete: Bool) async throws {
+        let harness = try makeIncrementalFaceHarness()
+        defer { try? FileManager.default.removeItem(atPath: harness.dir) }
+        let vectors = splitIdentityVectors()
+        for (index, vector) in vectors.enumerated() {
+            try addFacePhoto(harness, id: "p\(index)", vector: vector)
+        }
+        #expect(try await runAnalyze(harness, eps: 0.65).status == "done")
+        let first = try #require(harness.faceRepo.getClusters(harness.sessionId, includeMembers: true).first)
+        let memberIds = try #require(first.members).filter { ["p2", "p3"].contains($0.photoId) }.map(\.id)
+        // Create the same persisted partition as a complete-link-only analysis.
+        let second = try harness.faceRepo.createCluster(sessionId: harness.sessionId, label: "Person 2")
+        #expect(memberIds.count == 2)
+        #expect(try harness.faceRepo.moveClusterMembers(
+            memberIds: memberIds, toClusterId: second, sessionId: harness.sessionId, expectedClusterId: first.id) == 2)
+        #expect(try harness.faceRepo.getClusters(harness.sessionId).count == 2)
+        let person = try harness.personRepo.create(name: "Suggestion")
+        try harness.faceRepo.setClusterMatch(clusterId: second, personId: person, confidence: 0.9)
+
+        try addFacePhoto(harness, id: "p4", vector: vectors[0])
+        if failDelete {
+            try harness.db.exec("""
+                CREATE TRIGGER fail_merge BEFORE DELETE ON face_clusters
+                WHEN OLD.id = \(second) BEGIN SELECT RAISE(ABORT, 'merge fixture'); END
+                """)
+            await #expect(throws: (any Error).self) { try await runAnalyze(harness, eps: 0.65) }
+            let rolledBack = try clusterSnapshots(harness)
+            #expect(rolledBack.map(\.id) == [first.id, second])
+            #expect(rolledBack.map(\.memberCount) == [2, 2])
+            #expect(rolledBack.first?.matchedPersonId == nil)
+            #expect(rolledBack.last?.matchedPersonId == person)
+            return
+        }
+        #expect(try await runAnalyze(harness, eps: 0.65).status == "done")
+        let saved = try clusterSnapshots(harness)
+        #expect(saved.count == 1)
+        #expect(saved.first?.id == first.id)
+        #expect(saved.first?.memberCount == 5)
+        #expect(saved.first?.matchedPersonId == person)
+        #expect(saved.first?.binding == nil)
+        #expect(try await runAnalyze(harness, eps: 0.65).status == "done")
+        #expect(try clusterSnapshots(harness).map(\.id) == [first.id])
+    }
+
+    @Test("增量保留簇与人物建议，已有确认的角色不会自动接纳新脸")
     func incrementalPreservesClusterIdentity() async throws {
         let harness = try makeIncrementalFaceHarness()
         try addFacePhoto(harness, id: "p1", vector: e0)
@@ -356,7 +489,7 @@ struct FaceKwIncrementalServiceTests {
         #expect(afterIncremental.map(\.id) == before.map(\.id))
         #expect(afterIncremental[0].binding == "Alice")
         #expect(afterIncremental[1].matchedPersonId == bob)
-        #expect(afterIncremental[0].memberCount == 3)
+        #expect(afterIncremental[0].memberCount == 2)
         #expect(afterIncremental[1].memberCount == 3)
 
         // 增量路径必须把 face_cluster_state 写成当前签名：无变化的第三次 analyze 应

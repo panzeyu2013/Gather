@@ -222,11 +222,11 @@ struct SettingsSaveSemanticsTests {
         viewModel.edits["face_match_margin"] = "0.05"
         viewModel.saveField(margin, with: zh)
 
-        let retry = SettingField(
-            key: "face_core_retry_min_samples", type: .number(min: 1, max: 10),
-            zhLabel: "二遍最小样本数", zhDesc: "")
-        viewModel.edits["face_core_retry_min_samples"] = "3"
-        viewModel.saveField(retry, with: zh)
+        let support = SettingField(
+            key: "default_min_samples", type: .number(min: 2, max: 20),
+            zhLabel: "最小样本数", zhDesc: "")
+        viewModel.edits["default_min_samples"] = "3"
+        viewModel.saveField(support, with: zh)
 
         let modelVersion = SettingField(
             key: "face_embedding_model_version", type: .text,
@@ -239,7 +239,7 @@ struct SettingsSaveSemanticsTests {
         #expect(sent.count == 3)
         #expect(sent.contains { $0.key.value == "face_match_margin"
             && $0.value.value == "0.05" })
-        #expect(sent.contains { $0.key.value == "face_core_retry_min_samples"
+        #expect(sent.contains { $0.key.value == "default_min_samples"
             && $0.value.value == "3" })
         #expect(sent.contains { $0.key.value == "face_embedding_model_version"
             && $0.value.value == "arcface-r100-w600k" })

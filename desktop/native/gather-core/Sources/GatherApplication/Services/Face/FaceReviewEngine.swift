@@ -7,6 +7,7 @@
 // - lowQuality/unresolved/incompatible 不参与质心，也不标 suspect；
 // - smallFace 仍参与判据并展示。
 import Foundation
+import GatherAnalysis
 import GatherPersistence
 import GatherProtocol
 
@@ -44,7 +45,8 @@ enum FaceReviewEngine {
             let dimension = dominantDimension(members)
             var eligible: [(member: FaceReviewMemberRow, vector: [Float])] = []
             for member in members {
-                guard member.observationId != nil, !member.embedding.isEmpty else { continue }
+                guard member.observationId != nil, !member.embedding.isEmpty,
+                      !member.needsDetectorCorroboration else { continue }
                 guard member.quality >= thresholds.minQuality else { continue }
                 guard modelMatches(member, mode: mode) else { continue }
                 guard let dimension, member.embedding.count == dimension else { continue }
@@ -80,11 +82,15 @@ enum FaceReviewEngine {
             var reviewCount = 0
             for member in members {
                 var flags: [FaceReviewFlag] = []
-                let resolved = member.observationId != nil && !member.embedding.isEmpty
+                let systemFace = member.modelId == SystemFaceAnalyzer.modelId
+                let systemOnly = member.needsDetectorCorroboration
+                let resolved = member.observationId != nil && (systemFace || systemOnly || !member.embedding.isEmpty)
                 if !resolved {
                     // 未解析行不叠 lowQuality：LEFT JOIN 的缺省 0 不是真实质量结论。
                     flags.append(.unresolvedObservation)
-                } else {
+                } else if systemOnly {
+                    flags.append(.systemOnlyDetection)
+                } else if !systemFace {
                     if member.quality < thresholds.minQuality { flags.append(.lowQuality) }
                     let dimensionMismatch = dimension.map { member.embedding.count != $0 } ?? false
                     // 只有“簇内存在可比较模型”时，空 modelId 才算不兼容；
@@ -95,10 +101,10 @@ enum FaceReviewEngine {
                         flags.append(.incompatibleModel)
                     }
                 }
-                if resolved, member.faceSizePx < thresholds.minFaceSize { flags.append(.smallFace) }
+                if resolved, !systemFace, member.faceSizePx < thresholds.minFaceSize { flags.append(.smallFace) }
 
                 let cohesion = resolved ? (cohesionByMember[member.memberId] ?? -1) : -1
-                if resolved,
+                if resolved, !systemFace, !systemOnly,
                    member.quality >= thresholds.minQuality,
                    modelMatches(member, mode: mode),
                    !flags.contains(.incompatibleModel),

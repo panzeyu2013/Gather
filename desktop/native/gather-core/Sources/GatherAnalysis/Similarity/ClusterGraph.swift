@@ -11,6 +11,7 @@
 //   HashEntry / HashGroupingMode / ClusterResult  输入输出 DTO（随引擎迁入）
 //   ClusterGraphError                             invalidHash（原 ClusterEngineError）
 //   HashGraphTable             hex -> 定宽大端字节 + UInt64 快路径（距离/阈值判定）
+//   HammingBucketIndex         64 位哈希分块查桶 + 精确距离验证
 //   NeighborhoodGraph          邻接枚举协议（位集图与 streaming 图共用）
 //   HashNeighborhoodGraph      n <= defaultMaxBitsetEntries 的位集邻接（单档生产主路径）
 //   MultiThresholdHashGraph    多档共享最高档并集行 + 逐档距离核验（预计算档位）
@@ -39,9 +40,10 @@
 // 约 134 MB。超过 defaultMaxBitsetEntries 时调用方改用 StreamingNeighborhoodGraph，
 // 其额外空间为 O(n)（degrees + 结果），邻接按需扫描。
 //
-// 文件布局（纯移动：算法 / 边界 / 错误 / 顺序均未改，类型与成员逐字未改）：
+// 文件布局：
 //   ClusterGraph.swift                 头部语义 + 输入输出 DTO + 错误（本文件）
-//   ClusterGraph+HashTable.swift       HashGraphTable（hex 存储 / 距离 / 度数预扫）
+//   ClusterGraph+HashTable.swift       HashGraphTable（hex 存储 / 距离 / 图的边枚举）
+//   ClusterGraph+HammingIndex.swift    HammingBucketIndex（可选的候选枚举）
 //   ClusterGraph+Neighborhood.swift    NeighborhoodGraph 协议 + 位集 / 多档并集 / streaming 图
 //   ClusterGraph+DegreeGatedBFS.swift  DegreeGatedBFS（分量 / 度门控分组唯一实现）
 //   ClusterGraph+State.swift           ClusterWorkspace / ClusterGraphOutcome / 版本·指纹·diff

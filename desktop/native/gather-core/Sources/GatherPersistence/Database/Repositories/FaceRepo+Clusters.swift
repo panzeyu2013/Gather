@@ -176,24 +176,35 @@ extension FaceRepo {
     /// - 成员清单 LEFT JOIN photos（孤儿成员保留，photoPath 为空）；
     /// - **有绑定但无成员的孤儿绑定同样返回**（size=0），作为清理入口。
     public func getClusters(_ sessionId: String, includeMembers: Bool = false) throws -> [FaceClusterRow] {
+        try getClusters(sessionId, includeMembers: includeMembers, onlyBound: false)
+    }
+
+    public func getBoundClusters(_ sessionId: String) throws -> [FaceClusterRow] {
+        try getClusters(sessionId, includeMembers: true, onlyBound: true)
+    }
+
+    private func getClusters(
+        _ sessionId: String, includeMembers: Bool, onlyBound: Bool
+    ) throws -> [FaceClusterRow] {
+        let visible = PhotoVisibility.visiblePredicate(alias: "p")
+        let memberCount = """
+            (SELECT COUNT(*) FROM face_cluster_members m LEFT JOIN photos p ON p.id = m.photo_id
+             WHERE m.cluster_id = c.id AND \(visible))
+            """
+        let hasBinding = "EXISTS (SELECT 1 FROM role_bindings rb WHERE rb.cluster_id = c.id)"
+        let eligible = onlyBound ? hasBinding : "(\(memberCount) > 0 OR \(hasBinding))"
         // SELECT 列序由 FaceClusterRow.columns 单点定义；member_count 是实时 COUNT 别名。
         let selectList = FaceClusterRow.columns.map { column in
             column == "member_count"
                 // 只数可见照片的成员（归档件不再贡献簇大小）。
                 // LEFT JOIN：照片行缺失的孤儿成员仍计入（清理入口）；只排除已归档照片。
-                ? "(SELECT COUNT(*) FROM face_cluster_members m LEFT JOIN photos p ON p.id = m.photo_id WHERE m.cluster_id = c.id AND \(PhotoVisibility.visiblePredicate(alias: "p"))) AS member_count"
+                ? "\(memberCount) AS member_count"
                 : "c." + column
         }.joined(separator: ", ")
         let clusters = try connection.prepare("""
             SELECT \(selectList)
             FROM face_clusters c
-            WHERE c.session_id = ?
-              AND (
-                (SELECT COUNT(*) FROM face_cluster_members m
-                   LEFT JOIN photos p ON p.id = m.photo_id
-                  WHERE m.cluster_id = c.id AND \(PhotoVisibility.visiblePredicate(alias: "p"))) > 0
-                OR EXISTS (SELECT 1 FROM role_bindings rb WHERE rb.cluster_id = c.id)
-              )
+            WHERE c.session_id = ? AND \(eligible)
             ORDER BY c.id
             """).query([.text(sessionId)]).map { try FaceClusterRow(row: $0) }
         if !includeMembers || clusters.isEmpty { return clusters }
@@ -213,9 +224,7 @@ extension FaceRepo {
               """).query(chunk.map { .int($0) })
             for row in rows {
                 let member = FaceClusterMemberRow(row: row)
-                var list = membersByCluster[member.clusterId] ?? []
-                list.append(member)
-                membersByCluster[member.clusterId] = list
+                membersByCluster[member.clusterId, default: []].append(member)
             }
         }
 
@@ -406,7 +415,7 @@ extension FaceRepo {
     }
 
     /// 存储 BLOB 的 Float32 视图（与 FaceKwService.floats 同语义）。
-    private static func floats(from data: Data) -> [Float] {
+    static func floats(from data: Data) -> [Float] {
         guard !data.isEmpty else { return [] }
         let count = data.count / MemoryLayout<Float>.size
         var floats = [Float](repeating: 0, count: count)

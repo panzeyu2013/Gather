@@ -266,6 +266,30 @@ struct PhotoFilterQueryBoundaryTests {
         #expect(try query.countGlobally(criteria: criteria) == 501)
     }
 
+    @Test("全库分页保留跨会话的可见成员，并稳定排列相同评分")
+    func paginatedGlobalMembership() throws {
+        let db = try makeQueryTestDB()
+        try queryInsertSession(db, id: "s", name: "Current")
+        try queryInsertSession(db, id: "shared", name: "Shared")
+        try queryInsertSession(db, id: "archived", name: "Archived")
+        try queryInsertAsset(db, id: "a")
+        try queryInsertPhoto(db, id: "z-local", sessionId: "s")
+        try queryInsertPhoto(db, id: "a-local", sessionId: "s", assetId: "a")
+        try queryInsertPhoto(db, id: "a-shared", sessionId: "shared", assetId: "a")
+        try queryInsertPhoto(db, id: "a-archived", sessionId: "archived", assetId: "a")
+        _ = try db.prepare("UPDATE photos SET archived_at = '2026-01-01' WHERE id = 'a-archived'").run([])
+
+        let query = PhotoFilterQuery(connection: db)
+        let all = try query.filterGlobally(criteria: emptyGroup(), sortBy: "rating", sessionId: "s")
+        let first = try query.filterGlobally(criteria: emptyGroup(), sortBy: "rating", limit: 1, sessionId: "s")
+        let next = try query.filterGlobally(
+            criteria: emptyGroup(), sortBy: "rating", limit: 1, offset: 1, sessionId: "s")
+        #expect(all.map(\.photoId) == ["a-local", "z-local"])
+        #expect(first + next == all)
+        #expect(first.first?.sessionIds == ["s", "shared"])
+        #expect(first.first?.sessionNames == ["Current", "Shared"])
+    }
+
     @Test("directory 的 LIKE 转义在 SQL 中真实生效（_ 与 % 不作通配符）")
     func directoryEscapesWildcardsInSQL() throws {
         let db = try makeQueryTestDB()

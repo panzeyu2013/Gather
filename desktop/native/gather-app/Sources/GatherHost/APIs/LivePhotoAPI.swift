@@ -169,20 +169,15 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
     }
 
     public func search(_ query: PhotoQuery) async throws -> PhotoSearchResult {
-        let photos = try mapFilterError {
-            try filterEngine.filterGlobally(
-                criteria: query.criteria,
-                sortBy: query.sortBy,
-                sortOrder: query.sortOrder,
-                limit: query.page.limit,
-                offset: query.page.offset,
-                sessionId: query.sessionId
-            )
+        try mapFilterError {
+            try filterEngine.withReadSnapshot { engine in
+                let photos = try engine.filterGlobally(
+                    criteria: query.criteria, sortBy: query.sortBy, sortOrder: query.sortOrder,
+                    limit: query.page.limit, offset: query.page.offset, sessionId: query.sessionId)
+                let total = try engine.countGlobally(criteria: query.criteria, sessionId: query.sessionId)
+                return PhotoSearchResult(photos: photos, total: total)
+            }
         }
-        let total = try mapFilterError {
-            try filterEngine.countGlobally(criteria: query.criteria, sessionId: query.sessionId)
-        }
-        return PhotoSearchResult(photos: photos, total: total)
     }
 
     public func select(_ query: PhotoSelectionQuery) async throws -> PhotoSelectionIds {
@@ -203,12 +198,13 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
         let criteria = FilterGroup(logic: .and, conditions: conditions)
         let limit = query.limit ?? 20_000
         // 一次 CTE 取代表行 id（旧实现按 500/页循环，20k=41 次全量扫描）。
-        let ids = try mapFilterError {
-            try filterEngine.filterGloballyIDs(
-                criteria: criteria, sessionId: query.sessionId, limit: limit)
-        }
-        let total = try mapFilterError {
-            try filterEngine.countGlobally(criteria: criteria, sessionId: query.sessionId)
+        let (ids, total) = try mapFilterError {
+            try filterEngine.withReadSnapshot { engine in
+                let ids = try engine.filterGloballyIDs(
+                    criteria: criteria, sessionId: query.sessionId, limit: limit)
+                let total = try engine.countGlobally(criteria: criteria, sessionId: query.sessionId)
+                return (ids, total)
+            }
         }
         let digest = SHA256.hash(Data(ids.sorted().joined(separator: "\n").utf8))
             .map { String(format: "%02x", $0) }
@@ -377,24 +373,20 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
         }
     }
 
-    /// P1 / C：facet 计数。每维单独 COUNT，且按该维剔除自身条件（同维多选取并集）。
+    /// 多维 facet 共享代表行，计数前仍按维度排除自身条件。
     public func facets(_ input: PhotoFacetInput) async throws -> [PhotoFacetGroup] {
         guard let facetQuery else { return [] }
         let requested: [FacetDimension] = input.dimensions.isEmpty
             ? FacetDimension.allCases
             : input.dimensions.compactMap(FacetDimension.init(rawValue:))
         return try mapFilterError {
-            try requested.map { dimension in
-                let buckets = try facetQuery.buckets(
-                    sessionId: input.sessionId,
-                    criteria: input.criteria,
-                    dimension: dimension,
-                    limit: input.limit,
-                    keywordPrefix: input.keywordPrefix
-                )
-                return PhotoFacetGroup(
+            let byDimension = try facetQuery.buckets(
+                sessionId: input.sessionId, criteria: input.criteria, dimensions: requested,
+                limit: input.limit, keywordPrefix: input.keywordPrefix)
+            return requested.map { dimension in
+                PhotoFacetGroup(
                     dimension: dimension.rawValue,
-                    buckets: buckets.map { PhotoFacetBucket(value: $0.value, count: $0.count) }
+                    buckets: (byDimension[dimension] ?? []).map { PhotoFacetBucket(value: $0.value, count: $0.count) }
                 )
             }
         }

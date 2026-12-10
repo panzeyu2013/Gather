@@ -62,6 +62,10 @@ public final class FilterEngine {
         self.query = query
     }
 
+    public func withReadSnapshot<T>(_ body: (FilterEngine) throws -> T) throws -> T {
+        try query.withReadSnapshot { try body(FilterEngine(query: $0)) }
+    }
+
     // MARK: API
 
     /// TS: filterPhotos —— 引擎内不钳制 limit/offset。

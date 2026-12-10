@@ -144,6 +144,7 @@ public final class SettingsService: @unchecked Sendable {
         "embedding_dim",
         "encoder_input_size",
         "encoder_model_path",
+        "face_analysis_backend",
         "face_compute_units",
         "face_core_quality",
         "face_core_retry_min_samples",

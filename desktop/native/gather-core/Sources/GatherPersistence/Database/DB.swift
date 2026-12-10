@@ -501,6 +501,17 @@ public final class DBConnection: @unchecked Sendable {
         }
     }
 
+    /// Run a group of synchronous reads on one SQLite snapshot. File databases
+    /// use the WAL reader pool; nested writer transactions retain read-your-writes.
+    public func withReadSnapshot<T>(_ body: (DBConnection) throws -> T) throws -> T {
+        if threadTransactionDepth > 0 { return try body(self) }
+        if let pool = ensureReadPool(), let reader = pool.acquire() {
+            defer { pool.release(reader) }
+            return try reader.transaction { try body(reader) }
+        }
+        return try transaction { try body(self) }
+    }
+
     // ── 事务 ──
     /// 事务开启模式（WP6a / 设计 §4.4）。默认 deferred 保持既有 30+ 调用点行为；
     /// 迁移器用 immediate：WAL 下先拿写锁，避免 deferred 读→写升级撞 SQLITE_BUSY_SNAPSHOT。
@@ -692,8 +703,12 @@ public final class DBStatement {
         case .text(let v):
             rc = sqlite3_bind_text(stmt, Int32(index), v, -1, SQLITE_TRANSIENT_PTR)
         case .blob(let v):
-            rc = v.withUnsafeBytes { buf in
-                sqlite3_bind_blob(stmt, Int32(index), buf.baseAddress, Int32(buf.count), SQLITE_TRANSIENT_PTR)
+            if v.isEmpty {
+                rc = sqlite3_bind_zeroblob(stmt, Int32(index), 0)
+            } else {
+                rc = v.withUnsafeBytes { buf in
+                    sqlite3_bind_blob(stmt, Int32(index), buf.baseAddress, Int32(buf.count), SQLITE_TRANSIENT_PTR)
+                }
             }
         }
             guard rc == SQLITE_OK else { throw DBError.message("绑定参数失败: \(sqlite3_errcode(stmt))") }
@@ -825,8 +840,9 @@ public final class DBStatement {
                 guard let c = sqlite3_column_text(stmt, Int32(col)) else { return .null }
                 return .text(String(cString: c))
             case SQLITE_BLOB:
-                guard let p = sqlite3_column_blob(stmt, Int32(col)) else { return .null }
                 let n = Int(sqlite3_column_bytes(stmt, Int32(col)))
+                if n == 0 { return .blob(Data()) }
+                guard let p = sqlite3_column_blob(stmt, Int32(col)) else { return .null }
                 return .blob(Data(bytes: p, count: n))
             default:
                 return .null

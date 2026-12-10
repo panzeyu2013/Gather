@@ -33,8 +33,8 @@
 
 ## 三、当前状态（2026-11-18 第四轮性能专项加固后校准；原 2026-10-30 采样）
 
-- 9 个功能 target（含测试/工具共 18 个）；16 域 API / 195 方法；SQLite 单一 schema（55 表 /
-  451 列 / 86 索引 / 81 外键，user_version=1）；声明口径 core 2,001 @Test / 235 @Suite、
+- 9 个功能 target（含测试/工具共 18 个）；16 域 API / 195 方法；SQLite 单一 schema（57 表 /
+  461 列 / 87 索引 / 84 外键，user_version=1）；声明口径 core 2,001 @Test / 235 @Suite、
   app 1,266 / 184；最近一次 macOS 运行（2026-11-16）core 1,970 / 290 + 串行 25 / 4、app 1,260 / 184。
 - 2026-11-17 第三轮性能专项加固（DB/查询、渲染、启动/缓存、perf ratchet）：gallery 去冗余
   `DISTINCT`、热点查询 `prepare` 复用（`DBStatementCache`）、UI 渲染 O(1) 化、启动 7 阶段计时与

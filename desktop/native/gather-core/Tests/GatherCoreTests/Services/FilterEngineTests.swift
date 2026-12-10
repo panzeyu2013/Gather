@@ -301,7 +301,7 @@ struct FilterEngineTests {
         #expect(PhotoAssets.rawExtensions == AssetRepo.rawExtensions)
         #expect(AssetRepo.rawExtensions.contains(".x3f"))
         #expect(AssetRepo.rawExtensions.contains(".iiq"))
-        #expect(PhotoRepo.rawVariantSQL(alias: "q").contains("LIKE '%.x3f'"))
+        #expect(PhotoRepo.rawVariantSQL(alias: "q").contains("'.x3f'"))
         // 片段整体带括号：嵌入 AND/OR 复合表达式时优先级仍正确。
         #expect(PhotoRepo.rawVariantSQL(alias: "q").hasPrefix("("))
         #expect(PhotoRepo.rawVariantSQL(alias: "q").hasSuffix(")"))

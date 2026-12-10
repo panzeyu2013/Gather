@@ -32,11 +32,20 @@ extension SimilarityService {
         defer { releaseSlot(slot, for: sessionId) }
         if signal.aborted { throw JobCancelledError() }
 
-        let existing = try similarityResultRepo.getLatest(sessionId: sessionId)
-        if existing == nil { throw SimilarityServiceError.noResults }
-
-        let photos = PhotoAssets.collapse(try photoRepo.getBySessionProjection(sessionId: sessionId))
-        let hashMap = try hashes.getHashMap(sessionId: sessionId)
+        let (existing, indexSeq, photos) = try transactions.transaction {
+            guard let result = try similarityResultRepo.getLatest(sessionId: sessionId) else {
+                throw SimilarityServiceError.noResults
+            }
+            let revision = try sessionRepo.getIndexSeq(id: sessionId)
+            let photos = PhotoAssets.collapse(try photoRepo.getBySessionProjection(sessionId: sessionId)
+                .filter { PhotoVisibility.isVisible(archivedAt: $0.archivedAt) })
+            return (result, revision, photos)
+        }
+        let (hashProfile, resultIndexSeq) = try storedResultSource(existing.statsJson)
+        if let resultIndexSeq, resultIndexSeq != indexSeq {
+            throw SimilarityServiceError.noHashRecluster
+        }
+        let hashMap = try hashes.getHashMap(sessionId: sessionId, profile: hashProfile)
 
         let entries: [HashEntry] = photos.compactMap { photo in
             guard let hash = hashMap[photo.id] else { return nil }
@@ -54,7 +63,6 @@ extension SimilarityService {
             onProgress: onProgress
         )
         if signal.aborted { throw JobCancelledError() }
-        onProgress?(entries.count, entries.count, "similarity.cluster-done")
 
         let pathMap = Dictionary(uniqueKeysWithValues: photos.map { ($0.id, $0.filepath) })
         let built = buildStoredResult(
@@ -64,7 +72,9 @@ extension SimilarityService {
             threshold: threshold,
             minGroupSize: minGroupSize,
             groupingMode: groupingMode,
-            precomputed: false
+            precomputed: false,
+            hashProfile: hashProfile,
+            indexSeq: resultIndexSeq
         )
 
         _ = try persistClusterOutcome(
@@ -72,8 +82,11 @@ extension SimilarityService {
             threshold: threshold,
             minGroupSize: minGroupSize,
             built: built,
-            stateUpdate: decision.stateUpdate
+            stateUpdate: decision.stateUpdate,
+            expectedIndexSeq: indexSeq,
+            signal: signal
         )
+        onProgress?(entries.count, entries.count, "similarity.cluster-done")
 
         do {
             try await precomputeNeighborTiers(
@@ -83,6 +96,9 @@ extension SimilarityService {
                 threshold: threshold,
                 minGroupSize: minGroupSize,
                 groupingMode: groupingMode,
+                hashProfile: hashProfile,
+                indexSeq: resultIndexSeq,
+                expectedIndexSeq: indexSeq,
                 signal: signal,
                 onProgress: onProgress
             )
@@ -248,9 +264,12 @@ extension SimilarityService {
         threshold: Int,
         minGroupSize: Int,
         built: StoredResultPayload,
-        stateUpdate: ClusterStateUpdate?
+        stateUpdate: ClusterStateUpdate?,
+        expectedIndexSeq: Int,
+        signal: JobAbortSignal
     ) throws -> Int64 {
         try transactions.transaction {
+            try requireCurrentCatalog(sessionId: sessionId, expectedIndexSeq: expectedIndexSeq, signal: signal)
             let resultId = try similarityResultRepo.replace(
                 sessionId: sessionId,
                 groupsJson: built.groupsJson,

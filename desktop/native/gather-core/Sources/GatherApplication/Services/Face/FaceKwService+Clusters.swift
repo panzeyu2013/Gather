@@ -34,6 +34,9 @@ extension FaceKwService {
         let feedback: [FaceIdentityFeedback]
         let clusters: [FaceClusterRow]
         let personRows: [String: PersonRow]
+        let revision: String?
+        let constraints: [FaceClusterConstraintRow]
+        var hasConstraints: Bool { !constraints.isEmpty }
     }
 
     /// 聚类输入的统一视图（DB 行或 A 阶段待提交的迁移观察）。
@@ -45,6 +48,7 @@ extension FaceKwService {
         let quality: Double
         let embedding: [Float]
         let analysisSignature: String
+        let isSystemFace: Bool
     }
 
     /// 角色绑定迁移的只读投影（Persistence 的 FaceBindingDetail 没有公开构造器，
@@ -63,6 +67,13 @@ extension FaceKwService {
         let personId: String
         let roleName: String
         let keywords: [String]
+    }
+
+    private struct ManualIdentityAssignments {
+        var personByObservation: [Int: String] = [:]
+        var unresolvedByPerson: [String: [FaceClusterMemberInput]] = [:]
+        var reviewObservationIds = Set<Int>()
+        var hasRejections = false
     }
 
     /// 全量路径的 C 阶段输入（B 内算完，C 只落库）。
@@ -88,11 +99,14 @@ extension FaceKwService {
         eps: Double,
         minPts: Int,
         options: FaceClusterOptions,
-        signature: String,
+        signature: String?,
         signal: JobAbortSignal?,
         clearOnEmpty: Bool,
         incremental: Bool = false,
         prepared: [String: PreparedObservations] = [:],
+        removedPhotoIds: Set<String> = [],
+        systemBackend: Bool = false,
+        systemIdentityFaces: [String: [SystemFace]] = [:],
         onProgress: ((Int, Int) -> Void)? = nil
     ) throws {
         do {
@@ -100,7 +114,8 @@ extension FaceKwService {
                 sessionId: sessionId, photos: photos, indexSeq: indexSeq, eps: eps,
                 minPts: minPts, options: options, signature: signature, signal: signal,
                 clearOnEmpty: clearOnEmpty, incremental: incremental,
-                prepared: prepared, onProgress: onProgress)
+                prepared: prepared, removedPhotoIds: removedPhotoIds, systemBackend: systemBackend,
+                systemIdentityFaces: systemIdentityFaces, onProgress: onProgress)
         } catch {
             // A 与 C 之间失败的统一失效：观测可能已是新的，簇还是旧的；签名必须清空，
             // 否则下一次 analyze 的 "photosNeedingAnalysis.isEmpty && signatureMatches"
@@ -117,11 +132,14 @@ extension FaceKwService {
         eps: Double,
         minPts: Int,
         options: FaceClusterOptions,
-        signature: String,
+        signature requestedSignature: String?,
         signal: JobAbortSignal?,
         clearOnEmpty: Bool,
         incremental: Bool,
         prepared: [String: PreparedObservations],
+        removedPhotoIds: Set<String>,
+        systemBackend: Bool,
+        systemIdentityFaces: [String: [SystemFace]],
         onProgress: ((Int, Int) -> Void)?
     ) throws {
         if signal?.aborted ?? false { throw JobCancelledError() }
@@ -130,111 +148,287 @@ extension FaceKwService {
         }
         let snapshot = try readClusterSnapshot(sessionId: sessionId)
         let (observations, tempIdsByPhoto) = Self.clusterObservations(
-            snapshot.observations, photos: photos, prepared: prepared)
-        let spaces = Set(observations.map {
-            FaceIdentityPolicy.modelSpace(analysisSignature: $0.analysisSignature)
+            snapshot.observations, photos: photos, prepared: prepared, removedPhotoIds: removedPhotoIds)
+        let useSystem = systemBackend || observations.contains(where: \.isSystemFace)
+        let signatures = Set(observations.lazy.filter { !$0.isSystemFace }.map(\.analysisSignature))
+        let spaces = Set(signatures.map {
+            FaceIdentityPolicy.modelSpace(analysisSignature: $0)
         })
-        guard spaces.count <= 1 else {
+        guard spaces.count <= 1, !useSystem || spaces.isEmpty else {
             throw DBError.message("当前工作区包含不同人脸模型的向量，请先完成全量人脸分析")
         }
-        let modelSpace = spaces.first
-        let feedbackByPhoto = Dictionary(grouping: snapshot.feedback, by: \.photoId)
+        let modelSpace = useSystem ? "" : spaces.first
+        let signature = requestedSignature ?? (useSystem
+            ? Self.systemClusterSignature(minPts: minPts)
+            : Self.clusterSignature(eps: eps, minPts: minPts, options: options))
         let observationById = Dictionary(uniqueKeysWithValues: observations.map { ($0.id, $0) })
-        let photoById = Dictionary(uniqueKeysWithValues: photos.map { ($0.id, $0.filepath) })
+        let photoById = Dictionary(uniqueKeysWithValues: photos.lazy
+            .filter { !removedPhotoIds.contains($0.id) && $0.status != "missing" }
+            .map { ($0.id, $0.filepath) })
 
+        let weakSignatures = signatures.filter { FaceIdentityPolicy.needsDetectorCorroboration(analysisSignature: $0) }
+        let hints = try Self.systemIdentityHints(systemIdentityFaces, observations: observations, cancel: cancelCheck)
         var entries: [EmbeddingEntry] = []
+        entries.reserveCapacity(observations.count)
         for observation in observations {
-            if observation.embedding.contains(where: { $0 != 0 }) {
+            let needsCorroboration = weakSignatures.contains(observation.analysisSignature)
+            if observation.isSystemFace || needsCorroboration || observation.embedding.contains(where: { $0 != 0 }) {
                 entries.append(EmbeddingEntry(
                     observationId: Int(observation.id),
                     photoId: observation.photoId,
                     embedding: observation.embedding,
                     // quality ≤ 0 = v34 迁移的旧行（或注入式假推理未提供质量）：按"不设限"
                     // 处理，否则升级后旧库会被质量门槛整库判成噪声；真实质量分恒 > 0。
-                    quality: observation.quality > 0 ? observation.quality : 1))
+                    quality: observation.quality > 0 ? observation.quality : 1,
+                    needsDetectorCorroboration: needsCorroboration,
+                    systemIdentityHint: hints[observation.id]))
             }
         }
 
-        // 增量资格在 run 开始时的状态上判定（signatureMatches / hasClusters 取分析前
-        // 的快照）：设置开启 + 聚类签名未变 + 库里已有簇 + 本次分析没有整体失败。
-        // recluster 命令恒走全量。约束检查与旧实现逐行相同。
-        let constraintsPermitIncremental = snapshot.feedback.allSatisfy { correction in
-            guard correction.decision == "confirmed" else { return false }
-            let matchingObservations = observations.filter {
-                $0.photoId == correction.photoId && FaceIdentityPolicy.overlap(
-                    $0.bbox, correction.bbox) >= 0.5
-            }
-            return matchingObservations.allSatisfy { observation in
-                snapshot.clusters.contains { cluster in
-                    cluster.matchedPersonId == correction.personId &&
-                    (cluster.members ?? []).contains { $0.observationId == observation.id }
-                }
-            }
-        }
-        if incremental && !entries.isEmpty && constraintsPermitIncremental {
+        let manual = try Self.resolveManualIdentities(
+            feedback: snapshot.feedback, entries: entries, observationById: observationById,
+            photoById: photoById, personRows: snapshot.personRows, cancel: cancelCheck)
+        let constraintsPermitIncremental = Self.canKeepManualBindings(manual, in: snapshot.clusters)
+        if incremental && !useSystem && !snapshot.hasConstraints && !entries.isEmpty &&
+            constraintsPermitIncremental && removedPhotoIds.isEmpty {
             try commitIncrementalClusters(
                 sessionId: sessionId, indexSeq: indexSeq, signature: signature,
                 entries: entries, observationById: observationById, photoById: photoById,
                 existingRows: snapshot.clusters, modelSpace: modelSpace,
                 eps: eps, minPts: minPts, options: options, signal: signal,
-                cancelCheck: cancelCheck, onProgress: onProgress)
+                cancelCheck: cancelCheck, onProgress: onProgress, revision: snapshot.revision)
             return
         }
 
-        // 全量：自动/人工确认/待复核分类（与旧实现逐行相同）。
+        // Manual decisions survive changes to detection. Ambiguous new boxes remain
+        // available for review and cannot inherit an existing name or become a core.
         var automatic: [EmbeddingEntry] = []
         var confirmed: [String: [EmbeddingEntry]] = [:]
         var review: [[EmbeddingEntry]] = []
         for entry in entries {
-            guard let observation = observationById[Int64(entry.observationId)] else { continue }
-            let decisions = (feedbackByPhoto[entry.photoId] ?? []).filter {
-                FaceIdentityPolicy.overlap($0.bbox, observation.bbox) >= 0.5
-            }
-            if let identity = decisions.last(where: { $0.decision == "confirmed" })?.personId {
+            if let identity = manual.personByObservation[entry.observationId] {
                 confirmed[identity, default: []].append(entry)
-            } else if decisions.contains(where: { $0.decision == "rejected" }) {
+            } else if manual.reviewObservationIds.contains(entry.observationId) {
                 // Keep the face visible for reassignment, but never silently restore a rejected label.
                 review.append([entry])
             } else { automatic.append(entry) }
         }
-        // B：聚类计算在连接锁之外执行（isCancelled 注入到 DBSCAN 内）。
-        let clustered = try clusterProvider(
-            automatic, eps, minPts, options, onProgress, cancelCheck)
-        let manualIds = confirmed.keys.sorted()
-        let automaticClusters = clustered.clusters.filter { !$0.isEmpty }
-        let resolvedClusters = automaticClusters + manualIds.compactMap { confirmed[$0] } + review
+        let manualIds = Set(confirmed.keys).union(manual.unresolvedByPerson.keys).sorted()
+        let automaticClusters: [[EmbeddingEntry]]
+        if useSystem {
+            let entities = Dictionary(uniqueKeysWithValues: observations.compactMap { observation in
+                SystemFaceProvenance.entity(in: observation.analysisSignature)
+                    .map { (Int(observation.id), $0) }
+            })
+            automaticClusters = try Self.systemGroups(
+                automatic: automatic, all: entries, entities: entities, confirmed: manual.personByObservation,
+                minPts: minPts, onProgress: onProgress, cancel: cancelCheck)
+        } else {
+            var options = options
+            options.separations = Self.resolveSeparations(
+                snapshot.constraints, observations: observations, byId: observationById)
+            let clustered = try clusterProvider(automatic, eps, minPts, options, onProgress, cancelCheck)
+            automaticClusters = clustered.clusters.filter { !$0.isEmpty }
+            review.append(contentsOf: clustered.noise.filter(\.needsDetectorCorroboration).map { [$0] })
+        }
+        let resolvedClusters = automaticClusters + manualIds.map { confirmed[$0] ?? [] } + review
         let manualOffset = automaticClusters.count
         if signal?.aborted ?? false { throw JobCancelledError() }
 
         let clusterInputs = resolvedClusters.enumerated().map { index, cluster in
-            FaceClusterInput(
-                label: "Person \(index + 1)",
-                members: cluster.map { entry in
-                    memberInput(for: entry, observationById: observationById, photoById: photoById)
-                }
-            )
+            var members = cluster.map {
+                memberInput(for: $0, observationById: observationById, photoById: photoById)
+            }
+            let manualIndex = index - manualOffset
+            if manualIds.indices.contains(manualIndex) {
+                members.append(contentsOf: manual.unresolvedByPerson[manualIds[manualIndex]] ?? [])
+            }
+            return FaceClusterInput(label: "Person \(index + 1)", members: members)
         }
         // 人工绑定所需的 person.name / keywords 也来自 B 的快照（C 内零读取）。
+        let latestKeywords = snapshot.feedback.reduce(into: [String: [String]]()) { keywords, correction in
+            if correction.decision == "confirmed", let personId = correction.personId {
+                keywords[personId] = correction.keywords
+            }
+        }
         var manualBindings: [ManualBindingWrite] = []
         for (offset, personId) in manualIds.enumerated() {
             guard let person = snapshot.personRows[personId] else { continue }
-            let keywords = snapshot.feedback.last(where: {
-                $0.personId == personId && $0.decision == "confirmed"
-            })?.keywords ?? Self.parseKeywords(person.keywords)
+            let keywords = latestKeywords[personId] ?? Self.parseKeywords(person.keywords)
             manualBindings.append(ManualBindingWrite(
                 index: manualOffset + offset, personId: personId,
                 roleName: person.name, keywords: keywords))
         }
         let plan = FullClusterPlan(
             clusterInputs: clusterInputs,
-            embeddingsByCluster: resolvedClusters.map { $0.map(\.embedding) },
+            embeddingsByCluster: resolvedClusters.map { group in
+                group.filter { !$0.needsDetectorCorroboration }.map(\.embedding)
+            },
             manualBindings: manualBindings,
             previousBindings: Self.bindings(from: snapshot.clusters),
             feedbackWasEmpty: snapshot.feedback.isEmpty)
         try commitFullClusters(
             sessionId: sessionId, indexSeq: indexSeq, signature: signature, plan: plan,
             photos: photos, prepared: prepared, tempIdsByPhoto: tempIdsByPhoto,
-            clearOnEmpty: clearOnEmpty, signal: signal, modelSpace: modelSpace)
+            clearOnEmpty: clearOnEmpty, signal: signal, modelSpace: modelSpace,
+            removedPhotoIds: removedPhotoIds, revision: snapshot.revision, hasConstraints: snapshot.hasConstraints)
+    }
+
+    private static func resolveManualIdentities(
+        feedback: [FaceIdentityFeedback],
+        entries: [EmbeddingEntry],
+        observationById: [Int64: ClusterObservation],
+        photoById: [String: String],
+        personRows: [String: PersonRow],
+        cancel: (() throws -> Void)?
+    ) throws -> ManualIdentityAssignments {
+        var result = ManualIdentityAssignments()
+        guard !feedback.isEmpty else { return result }
+        let correctionsByPhoto = Dictionary(grouping: feedback, by: \.photoId)
+        let byPhoto = Dictionary(grouping: entries.lazy.filter { correctionsByPhoto[$0.photoId] != nil }, by: \.photoId)
+        for (photoId, corrections) in correctionsByPhoto.sorted(by: { $0.key < $1.key }) {
+            try cancel?()
+            guard let path = photoById[photoId] else { continue }
+            let faces = (byPhoto[photoId] ?? []).compactMap { observationById[Int64($0.observationId)] }
+            let confirmed = corrections.filter {
+                $0.decision == "confirmed" && $0.personId.flatMap { personRows[$0] } != nil
+            }
+            var candidatesByAnchor = [[(id: Int, score: Double)]]()
+            var anchorsByCandidate: [Int: [(id: Int, score: Double)]] = [:]
+            for (anchor, correction) in confirmed.enumerated() {
+                let candidates = faces.compactMap { face -> (id: Int, score: Double)? in
+                    let score = FaceIdentityPolicy.overlap(correction.bbox, face.bbox)
+                    return score >= 0.5 ? (Int(face.id), score) : nil
+                }
+                for candidate in candidates {
+                    anchorsByCandidate[candidate.id, default: []].append((anchor, candidate.score))
+                }
+                candidatesByAnchor.append(candidates)
+            }
+
+            for (anchor, correction) in confirmed.enumerated() {
+                guard let personId = correction.personId else { continue }
+                let candidates = candidatesByAnchor[anchor]
+                if let observationId = unambiguousFaceMatch(candidates),
+                   unambiguousFaceMatch(anchorsByCandidate[observationId] ?? []) == anchor {
+                    result.personByObservation[observationId] = personId
+                } else {
+                    result.unresolvedByPerson[personId, default: []].append(
+                        FaceClusterMemberInput(photoId: photoId, photoPath: path,
+                                               bbox: correction.bbox, confidence: 0, observationId: nil))
+                    result.reviewObservationIds.formUnion(candidates.map(\.id))
+                }
+            }
+
+            for correction in corrections where correction.decision == "rejected" {
+                result.hasRejections = true
+                for face in faces where FaceIdentityPolicy.overlap(correction.bbox, face.bbox) >= 0.5 {
+                    result.reviewObservationIds.insert(Int(face.id))
+                }
+            }
+        }
+        return result
+    }
+
+    private static func unambiguousFaceMatch(_ candidates: [(id: Int, score: Double)]) -> Int? {
+        let ranked = candidates.sorted { $0.score > $1.score }
+        guard let best = ranked.first,
+              ranked.count == 1 || best.score - ranked[1].score >= 0.1 else { return nil }
+        return best.id
+    }
+
+    /// A detector's entity ID is a hint only when both detectors uniquely agree on
+    /// which face it refers to. Nearby or overlapping faces cannot share a hint.
+    private static func systemIdentityHints(
+        _ faces: [String: [SystemFace]],
+        observations: [ClusterObservation],
+        cancel: (() throws -> Void)?
+    ) throws -> [Int64: String] {
+        guard !faces.isEmpty else { return [:] }
+        let byPhoto = Dictionary(grouping: observations, by: \.photoId)
+        var hints: [Int64: String] = [:]
+        for (photoId, systemFaces) in faces {
+            try cancel?()
+            guard let local = byPhoto[photoId] else { continue }
+            var candidates = [[(id: Int, score: Double)]](repeating: [], count: local.count)
+            var peers = [[(id: Int, score: Double)]](repeating: [], count: systemFaces.count)
+            for (index, observation) in local.enumerated() {
+                for (peer, face) in systemFaces.enumerated() {
+                    let score = FaceIdentityPolicy.overlap(observation.bbox, face.bounds)
+                    guard score >= 0.5 else { continue }
+                    candidates[index].append((peer, score))
+                    peers[peer].append((index, score))
+                }
+            }
+            for (index, observation) in local.enumerated() {
+                if let peer = unambiguousFaceMatch(candidates[index]),
+                   unambiguousFaceMatch(peers[peer]) == index,
+                   let entity = systemFaces[peer].entityId, !entity.isEmpty {
+                    hints[observation.id] = entity
+                }
+            }
+        }
+        return hints
+    }
+
+    private static func resolveSeparations(
+        _ constraints: [FaceClusterConstraintRow],
+        observations: [ClusterObservation],
+        byId: [Int64: ClusterObservation]
+    ) -> [FaceIdentitySeparation] {
+        let separate = constraints.filter { $0.kind == .separate }
+        guard !separate.isEmpty else { return [] }
+        let byPhoto = Dictionary(grouping: observations, by: \.photoId)
+        func resolve(_ keys: [FaceClusterConstraintKey]) -> Set<Int> {
+            var ids = Set<Int>()
+            for key in keys {
+                if byId[key.observationId]?.photoId == key.photoId {
+                    ids.insert(Int(key.observationId))
+                } else {
+                    for observation in byPhoto[key.photoId] ?? []
+                    where FaceIdentityPolicy.overlap(observation.bbox, key.bbox) >= 0.5 {
+                        ids.insert(Int(observation.id))
+                    }
+                }
+            }
+            return ids
+        }
+        return separate.compactMap { constraint in
+            let members = resolve(constraint.memberKeys)
+            let peers = resolve(constraint.peerKeys)
+            guard !members.isEmpty, !peers.isEmpty else { return nil }
+            return FaceIdentitySeparation(members: members, peers: peers)
+        }
+    }
+
+    private static func canKeepManualBindings(
+        _ assignments: ManualIdentityAssignments, in clusters: [FaceClusterRow]
+    ) -> Bool {
+        guard !assignments.hasRejections, assignments.reviewObservationIds.isEmpty else { return false }
+        var personByObservation: [Int: String] = [:]
+        var unresolvedByPerson: [String: Set<ManualFaceGeometry>] = [:]
+        for cluster in clusters where cluster.binding != nil {
+            guard let personId = cluster.matchedPersonId else { continue }
+            for member in cluster.members ?? [] {
+                if let observation = member.observationId {
+                    personByObservation[Int(observation)] = personId
+                } else {
+                    unresolvedByPerson[personId, default: []].insert(
+                        ManualFaceGeometry(photoId: member.photoId, bbox: parseBbox(member.bbox)))
+                }
+            }
+        }
+        return assignments.personByObservation.allSatisfy { personByObservation[$0.key] == $0.value }
+            && assignments.unresolvedByPerson.allSatisfy { personId, anchors in
+                anchors.allSatisfy {
+                    unresolvedByPerson[personId]?.contains(ManualFaceGeometry(photoId: $0.photoId, bbox: $0.bbox)) == true
+                }
+            }
+    }
+
+    private struct ManualFaceGeometry: Hashable {
+        let photoId: String
+        let bbox: [Double]
     }
 
     /// B 阶段读快照（唯一读事务；不包含任何写）。
@@ -252,7 +446,9 @@ extension FaceKwService {
             }
             return ClusterReadSnapshot(
                 observations: observations, feedback: feedback,
-                clusters: clusters, personRows: personRows)
+                clusters: clusters, personRows: personRows,
+                revision: try faceRepo.reviewRevision(sessionId: sessionId),
+                constraints: try faceRepo.getConstraints(sessionId: sessionId))
         }
     }
 
@@ -262,11 +458,13 @@ extension FaceKwService {
     private static func clusterObservations(
         _ rows: [FaceObservationRow],
         photos: [PhotoProjectionRow],
-        prepared: [String: PreparedObservations]
+        prepared: [String: PreparedObservations],
+        removedPhotoIds: Set<String>
     ) -> (observations: [ClusterObservation], tempIdsByPhoto: [String: [Int64]]) {
         var observations: [ClusterObservation] = []
         observations.reserveCapacity(rows.count)
-        for row in rows where prepared[row.photoId] == nil {
+        let photoIds = Set(photos.map(\.id)).subtracting(removedPhotoIds)
+        for row in rows where photoIds.contains(row.photoId) && prepared[row.photoId] == nil {
             observations.append(ClusterObservation(
                 id: row.id,
                 photoId: row.photoId,
@@ -274,7 +472,8 @@ extension FaceKwService {
                 confidence: row.confidence,
                 quality: row.quality,
                 embedding: floats(from: row.embedding),
-                analysisSignature: row.analysisSignature))
+                analysisSignature: row.analysisSignature,
+                isSystemFace: row.modelId == SystemFaceAnalyzer.modelId))
         }
         var tempIdsByPhoto: [String: [Int64]] = [:]
         var nextTempId: Int64 = -1
@@ -293,7 +492,8 @@ extension FaceKwService {
                     confidence: input.confidence,
                     quality: input.quality,
                     embedding: input.embedding,
-                    analysisSignature: input.analysisSignature ?? item.analysisSignature))
+                    analysisSignature: input.analysisSignature ?? item.analysisSignature,
+                    isSystemFace: input.modelId == SystemFaceAnalyzer.modelId))
             }
             tempIdsByPhoto[photo.id] = tempIds
         }
@@ -312,6 +512,60 @@ extension FaceKwService {
         }
     }
 
+    private func validateFaceRevision(_ revision: String?, sessionId: String) throws {
+        guard let revision else { return }
+        guard try faceRepo.reviewRevision(sessionId: sessionId) == revision else {
+            throw DBError.message("人物分组或人工复核已变化，请重新运行人脸分析")
+        }
+    }
+
+    static func systemGroups(
+        automatic: [EmbeddingEntry],
+        all: [EmbeddingEntry],
+        entities: [Int: String],
+        confirmed: [Int: String],
+        minPts: Int,
+        onProgress: ((Int, Int) -> Void)?,
+        cancel: (() throws -> Void)?
+    ) throws -> [[EmbeddingEntry]] {
+        var photosByEntity: [String: Set<String>] = [:]
+        var peopleByEntity: [String: Set<String>] = [:]
+        var unsafe = Set<String>()
+        for entry in all {
+            try cancel?()
+            guard let entity = entities[entry.observationId] else { continue }
+            if !photosByEntity[entity, default: []].insert(entry.photoId).inserted {
+                unsafe.insert(entity)
+            }
+            if let personId = confirmed[entry.observationId] {
+                peopleByEntity[entity, default: []].insert(personId)
+                if peopleByEntity[entity, default: []].count > 1 { unsafe.insert(entity) }
+            }
+        }
+        var groups: [String: [EmbeddingEntry]] = [:]
+        var review: [[EmbeddingEntry]] = []
+        for (index, entry) in automatic.enumerated() {
+            try cancel?()
+            if let entity = entities[entry.observationId], !unsafe.contains(entity) {
+                groups[entity, default: []].append(entry)
+            } else {
+                review.append([entry])
+            }
+            if index.isMultiple(of: 32) { onProgress?(index + 1, automatic.count) }
+        }
+        var accepted: [[EmbeddingEntry]] = []
+        for group in groups.values {
+            let ordered = group.sorted { $0.observationId < $1.observationId }
+            if ordered.count >= minPts { accepted.append(ordered) }
+            else { review.append(contentsOf: ordered.map { [$0] }) }
+        }
+        onProgress?(automatic.count, automatic.count)
+        return (accepted + review).sorted {
+            if $0.count != $1.count { return $0.count > $1.count }
+            return ($0.first?.observationId ?? 0) < ($1.first?.observationId ?? 0)
+        }
+    }
+
     /// C 阶段（全量）：一个短事务落库 + 一个 best-effort 的身份/匹配阶段。
     private func commitFullClusters(
         sessionId: String,
@@ -323,15 +577,28 @@ extension FaceKwService {
         tempIdsByPhoto: [String: [Int64]],
         clearOnEmpty: Bool,
         signal: JobAbortSignal?,
-        modelSpace: String?
+        modelSpace: String?,
+        removedPhotoIds: Set<String>,
+        revision: String?,
+        hasConstraints: Bool
     ) throws {
         let pathById = Dictionary(uniqueKeysWithValues: photos.map { ($0.id, $0.filepath) })
         var newClusterIds: [Int64] = []
+        var constraintsMovedFaces = false
         try transactions.transaction {
             guard try sessionRepo.getIndexSeq(id: sessionId) == indexSeq else {
                 throw DBError.message("工作区内容已变化，请重新运行人脸分析")
             }
+            try validateFaceRevision(revision, sessionId: sessionId)
             if signal?.aborted ?? false { throw JobCancelledError() }
+
+            for photoId in removedPhotoIds {
+                guard let path = pathById[photoId], case .missing = Self.sourceStat(path) else {
+                    throw DBError.message("分析期间原始照片已变化，请重新运行人脸分析")
+                }
+                try faceRepo.deleteObservationsByPhoto(sessionId: sessionId, photoId: photoId)
+                try faceRepo.deleteAnalysisStateByPhoto(sessionId: sessionId, photoId: photoId)
+            }
 
             // 迁移观察在 C 内落库：任一步失败整事务回滚，旧观测/旧簇/旧绑定保持原样。
             var realIdByTemp: [Int64: Int64] = [:]
@@ -360,8 +627,6 @@ extension FaceKwService {
                 if clearOnEmpty {
                     try faceRepo.clearClusterMembers(sessionId: sessionId)
                     try faceRepo.deleteUnboundClusters(sessionId: sessionId)
-                    // 无脸结果 = 簇重建；人工拆分约束随旧簇失效，必须一起清。
-                    try faceRepo.deleteConstraints(sessionId: sessionId)
                 }
                 try faceRepo.upsertClusterSignature(sessionId: sessionId, signature: signature)
                 return
@@ -370,7 +635,7 @@ extension FaceKwService {
             // 幂等重放（Cut 5 / 5c-2）：目标状态与库中现有簇逐行一致时只推进签名。
             // recluster 同参数重跑不再"删全表重插"（簇 id / 绑定 / UI 选中都不抖动）；
             // 成员或反馈变化时走下面的替换路径（旧语义不变）。
-            if prepared.isEmpty, plan.feedbackWasEmpty,
+            if prepared.isEmpty, removedPhotoIds.isEmpty, plan.feedbackWasEmpty, !hasConstraints,
                let current = try? faceRepo.getClusters(sessionId, includeMembers: true),
                Self.clusterRowsMatch(plan.clusterInputs, current) {
                 try faceRepo.upsertClusterSignature(sessionId: sessionId, signature: signature)
@@ -396,7 +661,9 @@ extension FaceKwService {
                     })
             }
             let ids = try faceRepo.saveClusters(sessionId: sessionId, clusters: resolvedInputs)
-            if plan.feedbackWasEmpty && !plan.previousBindings.isEmpty {
+            // Backend changes require face-level feedback. Photo-only overlap can map
+            // an older binding onto a different person who appeared in the same photo.
+            if prepared.isEmpty && plan.feedbackWasEmpty && !plan.previousBindings.isEmpty {
                 let membersByCluster = ids.enumerated().map { index, clusterId in
                     (
                         clusterId: clusterId,
@@ -421,18 +688,9 @@ extension FaceKwService {
                 ])[0]
                 try faceRepo.updateBinding(clusterId: orphan, roleName: binding.roleName, keywords: binding.keywords)
             }
-            // P0 / F0：人工拆分/合并约束在绑定迁移之后、写签名之前应用。
-            // 约束冲突只记日志，绝不因陈旧约束回滚本次聚类结果。
-            do {
-                // 嵌套事务退化为 SAVEPOINT：约束应用失败只回滚约束写入，
-                // 本次聚类结果仍按原计划提交，不会留下半套约束状态。
-                _ = try transactions.transaction {
-                    try applyClusterConstraints(sessionId: sessionId)
-                }
-            } catch {
-                GatherLogger.log(
-                    "Face constraints apply failed (analysis kept): \(error)", level: .warn)
-            }
+            let constraintReport = try applyClusterConstraints(sessionId: sessionId)
+            constraintsMovedFaces = constraintReport.separateApplied > 0 || constraintReport.togetherApplied > 0
+            if signal?.aborted ?? false { throw JobCancelledError() }
             try faceRepo.upsertClusterSignature(sessionId: sessionId, signature: signature)
             newClusterIds = ids
         }
@@ -440,13 +698,37 @@ extension FaceKwService {
         // C2（txn2，best-effort）：身份投影 + 跨会话重识别都不再决定本次分析成败。
         // 旧实现把两者放在分析事务里，匹配建议写失败会连带回滚整批簇；阶段化后
         // 落库已完成，失败只记日志（下次重算可复原，与增量路径同口径）。
+        var matchInputs = newClusterIds.enumerated().map { index, clusterId in
+            (clusterId: clusterId, embeddings: plan.embeddingsByCluster[index])
+        }
+        if constraintsMovedFaces && modelSpace != "" {
+            do {
+                matchInputs = try readMatchInputsAfterConstraints(sessionId: sessionId)
+            } catch {
+                matchInputs = []
+                GatherLogger.log("Could not load face groups for identity matching: \(error)", level: .warn)
+            }
+        }
         try reconcileAndMatch(
-            sessionId: sessionId,
-            clusters: newClusterIds.enumerated().map { index, clusterId in
-                (clusterId: clusterId, embeddings: plan.embeddingsByCluster[index])
-            },
-            modelSpace: modelSpace,
-            reconcileEvenWhenEmpty: plan.clusterInputs.isEmpty)
+            sessionId: sessionId, clusters: matchInputs, modelSpace: modelSpace,
+            reconcileEvenWhenEmpty: constraintsMovedFaces || plan.clusterInputs.isEmpty)
+    }
+
+    private func readMatchInputsAfterConstraints(
+        sessionId: String
+    ) throws -> [(clusterId: Int64, embeddings: [[Float]])] {
+        let (observations, clusters) = try transactions.transaction {
+            (try faceRepo.getObservations(sessionId), try faceRepo.getClusters(sessionId, includeMembers: true))
+        }
+        let embedding = Dictionary(uniqueKeysWithValues: observations.lazy.filter {
+            !FaceIdentityPolicy.needsDetectorCorroboration(analysisSignature: $0.analysisSignature)
+        }.map { ($0.id, $0.embedding) })
+        return clusters.filter { $0.binding == nil }.map { cluster in
+            let vectors = (cluster.members ?? []).compactMap { member in
+                member.observationId.flatMap { embedding[$0] }.map(Self.floats(from:))
+            }
+            return (cluster.id, vectors)
+        }
     }
 
     /// C2：身份投影（短事务）+ 跨库匹配（读/算/写各自短语句，不持长事务）。
@@ -508,9 +790,8 @@ extension FaceKwService {
     /// - 跨会话身份匹配只对新簇做，已有簇的 matched_person_id 不重算；
     ///   person_photos 由 reconcileSession 按绑定+成员幂等重放（best-effort）。
     ///
-    /// Cut 5 / 5c-2：质心匹配 + 未命中集合 DBSCAN 全部在事务之外（B）；C 的落库
-    /// 事务以 index_seq 守卫开头、同事务写签名；身份桥接/跨库匹配降级为 txn2
-    /// best-effort（失败只记日志，不回滚已提交的簇）。
+    /// Keep established core groups and recheck only unconfirmed system-only members
+    /// plus new faces. Publish membership changes in the same transaction as the signature.
     private func commitIncrementalClusters(
         sessionId: String,
         indexSeq: Int,
@@ -525,88 +806,126 @@ extension FaceKwService {
         options: FaceClusterOptions,
         signal: JobAbortSignal?,
         cancelCheck: (() throws -> Void)?,
-        onProgress: ((Int, Int) -> Void)?
+        onProgress: ((Int, Int) -> Void)?,
+        revision: String?
     ) throws {
         if signal?.aborted ?? false { throw JobCancelledError() }
         let entryByObservationId = Dictionary(
             uniqueKeysWithValues: entries.map { (Int64($0.observationId), $0) })
 
-        // 1) 已有簇及其"现存"成员（observation_id 仍在当前观察集合 → 转 EmbeddingEntry）；
-        //    引用 NULL/已消失观察的成员行收集为幽灵，随后在落库事务内一并删除。
-        //    同一观察只会被一个簇认领（covered），重复成员行按幽灵处理。
+        // Bound faces are kept as anchors. Unbound weak members are reconsidered
+        // against the updated cores, including candidates awaiting review as singletons.
         var covered = Set<Int64>()
         var ghostMemberIds: [Int64] = []
+        var clustersToClean = Set<Int64>()
+        var priorWeak: [Int: (entry: EmbeddingEntry, clusterId: Int64, memberId: Int64, singleton: Bool)] = [:]
         var existing: [(clusterId: Int, entries: [EmbeddingEntry])] = []
+        var suggestedPersonIds: [Int: String] = [:]
         for row in existingRows {
+            try cancelCheck?()
             var members: [EmbeddingEntry] = []
-            for member in row.members ?? [] {
+            let savedMembers = row.members ?? []
+            for member in savedMembers {
+                if row.binding != nil, member.observationId == nil, photoById[member.photoId] != nil {
+                    continue
+                }
                 guard let observationId = member.observationId,
                       let entry = entryByObservationId[observationId],
                       covered.insert(observationId).inserted
                 else {
                     ghostMemberIds.append(member.id)
+                    if row.binding == nil { clustersToClean.insert(row.id) }
                     continue
                 }
-                members.append(entry)
+                if row.binding == nil, entry.needsDetectorCorroboration {
+                    priorWeak[entry.observationId] = (entry, row.id, member.id, savedMembers.count == 1)
+                } else {
+                    members.append(entry)
+                }
             }
-            existing.append((clusterId: Int(row.id), entries: members))
+            if row.binding == nil, !members.isEmpty {
+                existing.append((clusterId: Int(row.id), entries: members))
+                suggestedPersonIds[Int(row.id)] = row.matchedPersonId
+            }
         }
         let newEntries = entries.filter { !covered.contains(Int64($0.observationId)) }
-        if newEntries.isEmpty {
-            // 没有新增观测就不需要聚类；只有确有幽灵行时才落一次清理事务。
-            guard !ghostMemberIds.isEmpty else { return }
-            if signal?.aborted ?? false { throw JobCancelledError() }
-            try transactions.transaction {
-                guard try sessionRepo.getIndexSeq(id: sessionId) == indexSeq else {
-                    throw DBError.message("工作区内容已变化，请重新运行人脸分析")
-                }
-                try deleteClusterMembers(ids: ghostMemberIds)
-                try faceRepo.upsertClusterSignature(sessionId: sessionId, signature: signature)
-            }
-            return
-        }
+        let groupingChanged = !newEntries.isEmpty || !ghostMemberIds.isEmpty
+        if !groupingChanged, try faceRepo.getClusterSignature(sessionId) == signature { return }
 
-        // B：质心匹配 + 未命中集合 DBSCAN（连接锁外；isCancelled 注入）。
-        let incremental = try FaceClusterer.assignIncrementally(
-            existingClusters: existing,
-            newEntries: newEntries,
-            eps: eps,
-            minPts: minPts,
-            coreQualityFloor: options.coreQualityFloor,
-            retryMinSamples: options.retryMinSamples,
-            // 歧义不猜：与 matchClustersAgainstLibrary 的 face_match_margin 同源同语义，
-            // 冠军/亚军近似并列时宁可另立新簇，也不把脸塞进可能错误的人。
-            ambiguityMargin: max(0, settings.double(.faceMatchMargin)),
-            onProgress: onProgress,
-            isCancelled: cancelCheck)
+        let incremental = if groupingChanged {
+            try FaceClusterer.updateIdentityGroups(
+                existing: existing, newEntries: newEntries + priorWeak.values.map(\.entry),
+                similarityThreshold: eps, minSamples: minPts,
+                coreQualityFloor: options.coreQualityFloor, ambiguityMargin: options.ambiguityMargin,
+                suggestedPersonIds: suggestedPersonIds,
+                onProgress: onProgress, isCancelled: cancelCheck)
+        } else {
+            IncrementalClusterResult(assignments: [], noise: [])
+        }
         if signal?.aborted ?? false { throw JobCancelledError() }
 
-        // 2) 落库：清理幽灵成员 + 追加新成员 + 建新簇（同一事务）。已有簇行与其
-        //    绑定/匹配列不动。
+        // Publish ghost removal, consolidation and new assignments together.
         var appendedMembers: [(clusterId: Int64, members: [FaceClusterMemberInput])] = []
         var newClusters: [FaceClusterInput] = []
         var newClusterEntries: [[EmbeddingEntry]] = []
         let labelBase = existingRows.count
-        for assignment in incremental.assignments {
-            let members = assignment.entries.map {
-                memberInput(for: $0, observationById: observationById, photoById: photoById)
+        func propose(_ entries: [EmbeddingEntry], to target: Int64?, pending: Bool = false) {
+            let changed = entries.filter { entry in
+                guard let previous = priorWeak[entry.observationId] else { return true }
+                if target == previous.clusterId || (pending && previous.singleton) { return false }
+                ghostMemberIds.append(previous.memberId)
+                clustersToClean.insert(previous.clusterId)
+                return true
             }
-            if let clusterId = assignment.clusterId {
-                appendedMembers.append((Int64(clusterId), members))
+            guard !changed.isEmpty else { return }
+            let members = changed.map { memberInput(for: $0, observationById: observationById, photoById: photoById) }
+            if let target {
+                appendedMembers.append((target, members))
             } else {
                 newClusters.append(FaceClusterInput(
                     label: "Person \(labelBase + newClusters.count + 1)", members: members))
-                newClusterEntries.append(assignment.entries)
+                newClusterEntries.append(changed)
             }
         }
+        for assignment in incremental.assignments {
+            propose(assignment.entries, to: assignment.clusterId.map(Int64.init))
+        }
+        for entry in incremental.noise where entry.needsDetectorCorroboration {
+            propose([entry], to: nil, pending: true)
+        }
+        let rowsById = incremental.merges.isEmpty
+            ? [:] : Dictionary(uniqueKeysWithValues: existingRows.map { ($0.id, $0) })
+        let ghosts = incremental.merges.isEmpty ? [] : Set(ghostMemberIds)
         var createdClusterIds: [Int64] = []
         try transactions.transaction {
             guard try sessionRepo.getIndexSeq(id: sessionId) == indexSeq else {
                 throw DBError.message("工作区内容已变化，请重新运行人脸分析")
             }
+            try validateFaceRevision(revision, sessionId: sessionId)
             if signal?.aborted ?? false { throw JobCancelledError() }
             if !ghostMemberIds.isEmpty {
                 try deleteClusterMembers(ids: ghostMemberIds)
+            }
+            for merge in incremental.merges {
+                try cancelCheck?()
+                let source = Int64(merge.sourceClusterId)
+                let target = Int64(merge.targetClusterId)
+                guard let sourceRow = rowsById[source], let targetRow = rowsById[target],
+                      sourceRow.binding == nil, targetRow.binding == nil else {
+                    throw DBError.message("人脸簇已变化，请重新运行人脸分析")
+                }
+                let memberIds = (sourceRow.members ?? []).map(\.id).filter { !ghosts.contains($0) }
+                let moved = try faceRepo.moveClusterMembers(
+                    memberIds: memberIds, toClusterId: target,
+                    sessionId: sessionId, expectedClusterId: source)
+                guard moved == memberIds.count else {
+                    throw DBError.message("人脸簇成员已变化，请重新运行人脸分析")
+                }
+                if targetRow.matchedPersonId == nil, let personId = sourceRow.matchedPersonId {
+                    try faceRepo.setClusterMatch(
+                        clusterId: target, personId: personId, confidence: sourceRow.matchConfidence)
+                }
+                clustersToClean.insert(source)
             }
             if !appendedMembers.isEmpty {
                 // 语句准备与 bbox JSON 编码都在 Repo 内（与 saveClusters 同一实现）。
@@ -618,18 +937,24 @@ extension FaceKwService {
             if !newClusters.isEmpty {
                 createdClusterIds = try faceRepo.saveClusters(sessionId: sessionId, clusters: newClusters)
             }
+            if !clustersToClean.isEmpty {
+                _ = try faceRepo.deleteEmptyUnboundClusters(ids: clustersToClean.sorted())
+            }
             try faceRepo.upsertClusterSignature(sessionId: sessionId, signature: signature)
         }
 
         // 3) 身份桥接与跨会话建议只针对新簇；已有簇的 matched_person_id 不被覆盖。
         //    Best-effort：落库已完成，桥接失败只记日志（下次重算可复原）。
-        try reconcileAndMatch(
-            sessionId: sessionId,
-            clusters: createdClusterIds.enumerated().map { index, clusterId in
-                (clusterId: clusterId, embeddings: newClusterEntries[index].map(\.embedding))
-            },
-            modelSpace: modelSpace,
-            reconcileEvenWhenEmpty: true)
+        if groupingChanged {
+            try reconcileAndMatch(
+                sessionId: sessionId,
+                clusters: createdClusterIds.enumerated().map { index, clusterId in
+                    (clusterId: clusterId, embeddings: newClusterEntries[index]
+                        .filter { !$0.needsDetectorCorroboration }.map(\.embedding))
+                },
+                modelSpace: modelSpace,
+                reconcileEvenWhenEmpty: true)
+        }
     }
 
     /// 增量成员落库输入（bbox/confidence 取自观察行；照片路径缺失回落空串，同全量）。
@@ -696,16 +1021,17 @@ extension FaceKwService {
         }
     }
 
-    /// 聚类调参（竞品对标：PhotoPrism CLUSTER_CORE / CLUSTER_CORE_RETRY）：
+    /// 聚类调参：
     /// - `face_core_quality`（默认 0.35）：低于此质量的脸不能成为核心点。0.35 的标定依据——
     ///   96px 以上清晰正脸 ≈ 0.9，30px 但清晰 ≈ 0.6，明显模糊/侧倾 < 0.3；门槛只影响
     ///   "谁能带簇"，低质量脸仍会被吸收为边界点（见 FaceClusterer）。
-    /// - `face_core_retry_min_samples`（默认 2）：二遍核心点阈值，用于恢复被严格首遍漏掉的
-    ///   小簇；< 2 视为关闭——= 1 会让单张噪声脸各自成簇（PhotoPrism 的 retry 不产生单点簇）。
+    /// - `face_core_retry_min_samples`：保留给使用旧 DBSCAN 的注入式 provider。
     static func clusterOptions(from settings: any SettingsReading) -> FaceClusterOptions {
         let floor = min(max(settings.double(.faceCoreQuality), 0), 1)
         let retry = settings.int(.faceCoreRetryMinSamples)
-        return FaceClusterOptions(coreQualityFloor: floor, retryMinSamples: retry >= 2 ? retry : nil)
+        return FaceClusterOptions(
+            coreQualityFloor: floor, retryMinSamples: retry >= 2 ? retry : nil,
+            ambiguityMargin: max(0, settings.double(.faceMatchMargin)))
     }
 
     /// `face_incremental_clustering`（默认 "1" = 开；只有逐字 "1" 视为开，其余
@@ -717,21 +1043,11 @@ extension FaceKwService {
         settings.bool(.faceIncrementalClustering)
     }
 
-    /// 聚类签名（缓存键）：除 eps/minPts 外必须包含质量门槛、二遍阈值与聚类 LSH 门槛——
-    /// 否则改了 face_core_quality / 改了 LSH 门槛之后旧簇会被判定"仍然有效"而跳过重聚类
-    /// （P1：门槛 20_000 -> 4_000 时旧 exact 簇不失效、recluster 又共用同一缓存键）。
-    /// - Parameter lshMinPoints: **本次聚类实际使用的** LSH 门槛，由调用点从 clusterProvider
-    ///   的选项透传（生产默认 provider 见 FaceKwService.swift:154-163：它只接 eps/minPts/
-    ///   FaceClusterOptions，不接 LSH 选项 ⇒ 跑的是 `ClusterLshOptions.default`；注入
-    ///   provider 若自带 options，调用点必须把自己的 minPoints 传到这里）。构造处不再直接读
-    ///   `ClusterLshOptions.default`：provider 是注入点，构造处取全局默认会让「签名写着
-    ///   一个门槛、实跑 0/精确」这种不一致悄悄通过缓存校验而跳过重聚类。
-    ///   缺省值只是既有三参调用点的兼容值（= 生产默认）；新增调用点必须显式传实参。
+    /// 聚类策略版本和全部阈值共同决定缓存是否可用。
     static func clusterSignature(
-        eps: Double, minPts: Int, options: FaceClusterOptions,
-        lshMinPoints: Int = ClusterLshOptions.default.minPoints
+        eps: Double, minPts: Int, options: FaceClusterOptions
     ) -> String {
-        "\(eps):\(minPts):q\(options.coreQualityFloor):r\(options.retryMinSamples.map(String.init) ?? "-")"
-            + ":lsh\(lshMinPoints)"
+        "vision-face-v5:\(eps):\(minPts):q\(options.coreQualityFloor)"
+            + ":r\(options.retryMinSamples.map(String.init) ?? "-"):margin\(options.ambiguityMargin)"
     }
 }

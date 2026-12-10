@@ -117,7 +117,7 @@ extension FaceRepo {
             let result = try connection.prepare("""
                 SELECT fm.cluster_id, fc.label, fm.id, fm.photo_id, COALESCE(p.filepath,''),
                        fm.bbox, fm.confidence, fo.id, fo.embedding, fo.quality,
-                       fo.face_size_px, fo.model_id, fo.model_version
+                       fo.face_size_px, fo.model_id, fo.model_version, fo.analysis_signature
                 FROM face_cluster_members fm
                 JOIN face_clusters fc ON fc.id = fm.cluster_id
                 LEFT JOIN photos p ON p.id = fm.photo_id
@@ -139,7 +139,9 @@ extension FaceRepo {
                     quality: row[9].doubleValue ?? 0,
                     faceSizePx: row[10].doubleValue ?? 0,
                     modelId: row[11].textValue ?? "",
-                    modelVersion: row[12].textValue ?? ""
+                    modelVersion: row[12].textValue ?? "",
+                    needsDetectorCorroboration: FaceIdentityPolicy.needsDetectorCorroboration(
+                        analysisSignature: row[13].textValue ?? "")
                 )
             })
         }

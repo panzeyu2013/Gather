@@ -97,17 +97,14 @@ public final class NavigationService {
         dryRun: Bool = false
     ) throws -> [NavigationGroup] {
         try validateNavigationParameters(burstGapSeconds: burstGapSeconds, sceneGapSeconds: sceneGapSeconds)
+        let indexSeq = dryRun ? nil : try navigationRepo.catalogIndexSeq(sessionId: sessionId)
         let rows = try captureRows(sessionId: sessionId)
         let capturedAt = Dictionary(rows.map { ($0.id, $0.capturedAt) }, uniquingKeysWith: { first, _ in first })
         let fingerprint = try fingerprintHash(
             burst: burstGapSeconds, scene: sceneGapSeconds, rows: rows)
 
-        if !dryRun {
-            let cached = try list(sessionId: sessionId, capturedAt: capturedAt)
-            let cachedFingerprint = try navigationRepo.cachedFingerprint(sessionId: sessionId)
-            if !cached.isEmpty && cachedFingerprint == fingerprint {
-                return cached
-            }
+        if !dryRun, try navigationRepo.cachedFingerprint(sessionId: sessionId) == fingerprint {
+            return try list(sessionId: sessionId, capturedAt: capturedAt)
         }
 
         let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -124,7 +121,14 @@ public final class NavigationService {
         ).map { withLead(group: $0, byId: byId) }
 
         if !dryRun {
-            try persistAutomatic(sessionId: sessionId, groups: groups, fingerprint: fingerprint)
+            try navigationRepo.replaceAutomaticGroups(
+                sessionId: sessionId, indexSeq: indexSeq, fingerprint: fingerprint
+            ) { latestCaptures, manualRows in
+                let latest = try fingerprintHash(
+                    burst: burstGapSeconds, scene: sceneGapSeconds, rows: captures(latestCaptures))
+                guard latest == fingerprint else { throw GroupAnalysisInputsChanged() }
+                return automaticGroups(groups, excluding: manualRows, byId: byId, fingerprint: fingerprint)
+            }
             return try list(sessionId: sessionId, capturedAt: capturedAt)
         }
         return groups
@@ -245,7 +249,11 @@ public final class NavigationService {
     /// TS: captureRows —— 主查询 + 每 800 个 asset_file 一次 IN 查询的
     /// technical_quality 结果（每文件最新一条）。
     private func captureRows(sessionId: String) throws -> [CaptureRow] {
-        try navigationRepo.captureRows(sessionId: sessionId).map { row in
+        try captures(navigationRepo.captureRows(sessionId: sessionId))
+    }
+
+    private func captures(_ rows: [NavigationCaptureRow]) -> [CaptureRow] {
+        rows.map { row in
             let quality = safeQuality(value: row.qualityJSON)
             return CaptureRow(
                 id: row.id,
@@ -370,37 +378,29 @@ public final class NavigationService {
         )
     }
 
-    /// TS: persistAutomatic —— manual 成员从自动组剔除（per type）。
-    private func persistAutomatic(sessionId: String, groups: [NavigationGroup], fingerprint: String) throws {
-        let manualRows = try navigationRepo.manualGroups(sessionId: sessionId)
+    /// Preserve manual membership when refreshing the automatic groups.
+    private func automaticGroups(
+        _ groups: [NavigationGroup],
+        excluding manualRows: [(type: String, photoIdsJSON: String)],
+        byId: [String: CaptureRow],
+        fingerprint: String
+    ) -> [NavigationGroupWrite] {
         var manuallyGrouped: [NavigationGroupType: Set<String>] = [:]
         for row in manualRows {
             guard let type = NavigationGroupType(rawValue: row.type),
-                  let ids = parsePhotoIds(row.photoIdsJSON)
-            else { continue }
+                  let ids = parsePhotoIds(row.photoIdsJSON) else { continue }
             manuallyGrouped[type, default: []].formUnion(ids)
         }
-        var automaticGroups: [NavigationGroup] = []
-        for group in groups {
-            let photoIds = group.photoIds.filter { !(manuallyGrouped[group.type]?.contains($0) ?? false) }
-            if photoIds.count >= 2 {
-                // TS: { ...group, id: newUUID, photoIds } —— lead/explanation 保留。
-                automaticGroups.append(NavigationGroup(
-                    id: UUID().uuidString.lowercased(),
-                    type: group.type,
-                    photoIds: photoIds,
-                    startAt: group.startAt,
-                    endAt: group.endAt,
-                    leadPhotoId: group.leadPhotoId,
-                    explanation: group.explanation,
-                    source: .automatic
-                ))
-            }
+        return groups.compactMap { group in
+            let manual = manuallyGrouped[group.type] ?? []
+            let photoIds = group.photoIds.filter { !manual.contains($0) }
+            guard photoIds.count >= 2 else { return nil }
+            let filtered = NavigationGroup(
+                id: group.id, type: group.type, photoIds: photoIds,
+                startAt: group.startAt, endAt: group.endAt, explanation: "", source: .automatic)
+            let ranked = photoIds == group.photoIds ? group : withLead(group: filtered, byId: byId)
+            return write(ranked, source: .automatic, fingerprint: fingerprint)
         }
-        try navigationRepo.replaceAutomaticGroups(
-            sessionId: sessionId,
-            groups: automaticGroups.map { write($0, source: .automatic, fingerprint: fingerprint) }
-        )
     }
 
     /// NavigationGroup → 仓储写入载荷（JSON 编码在 Persistence）。
@@ -427,15 +427,20 @@ public final class NavigationService {
         burst: Double, scene: Double, rows: [CaptureRow]
     ) throws -> String {
         let payload: [Any] = [
+            "navigation.v2",
             burst,
             scene,
             rows.map { row -> [Any] in
                 [
                     row.id,
                     row.capturedAt,
+                    row.filename,
+                    TSPath.dirname(row.filepath),
+                    row.cameraModel,
                     row.hashHex,
                     row.rating,
                     row.qualityScore,
+                    row.hasQuality,
                     row.qualityWarnings.sorted(),
                 ]
             },

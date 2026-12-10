@@ -102,7 +102,8 @@ public final class NavigationRepo {
     public func listGroups(sessionId: String) throws -> [NavigationGroupRow] {
         let rows = try connection.prepare("""
             SELECT id, group_type, photo_ids_json, lead_photo_id, explanation, source
-            FROM navigation_groups WHERE session_id = ?
+            FROM navigation_groups WHERE session_id = ?1
+              AND (source = 'manual' OR \(GroupAnalysisRepo.readableGroups(.navigation, session: "?1")))
             ORDER BY group_type, created_at, id
         """).query([.text(sessionId)])
         return rows.map {
@@ -120,20 +121,26 @@ public final class NavigationRepo {
     /// captureRows：主查询 + 每 800 个 asset_file 一次 technical_quality 查询。
     /// qualityJSON 仍由 Application 解析（safeQuality 属导航业务）。
     public func captureRows(sessionId: String) throws -> [NavigationCaptureRow] {
+        try connection.withReadSnapshot { reader in
+            try NavigationRepo(connection: reader).readCaptureRows(sessionId: sessionId)
+        }
+    }
+
+    private func readCaptureRows(sessionId: String) throws -> [NavigationCaptureRow] {
         let rows = try connection.prepare("""
             SELECT p.id, p.filepath, p.filename,
                 COALESCE(NULLIF(pmc.date_taken, ''), p.created_at) AS captured_at,
                 COALESCE(pmc.camera_model, '') AS camera_model,
-                COALESCE(sh.hash_hex, '') AS hash_hex,
+                COALESCE(h.hash_hex, '') AS hash_hex,
                 COALESCE(pmc.rating, 0) AS rating,
                 p.asset_file_id
             FROM photos p
             LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id
-            LEFT JOIN similarity_hashes sh ON sh.photo_id = p.id AND sh.session_id = p.session_id
+            LEFT JOIN similarity_hash_artifacts h ON \(SimilarityHashRepo.currentPhotoMatch)
             WHERE p.session_id = ? AND p.status != 'missing'
               AND \(PhotoVisibility.visiblePredicate())
             ORDER BY captured_at, p.rowid
-        """).query([.text(sessionId)])
+        """).query([.text(SimilarityHashProfile.canonical), .text(sessionId)])
 
         let fileIds = Array(Set(rows.compactMap { $0[7].textValue }))
         var qualityByFile: [String: String] = [:]
@@ -175,11 +182,12 @@ public final class NavigationRepo {
         }
     }
 
+    public func catalogIndexSeq(sessionId: String) throws -> Int? {
+        try GroupAnalysisRepo(connection: connection).indexSeq(sessionId: sessionId)
+    }
+
     public func cachedFingerprint(sessionId: String) throws -> String? {
-        try connection.prepare("""
-            SELECT input_fingerprint FROM navigation_groups
-            WHERE session_id = ? AND source = 'automatic' LIMIT 1
-        """).get([.text(sessionId)])?[0].textValue
+        try GroupAnalysisRepo(connection: connection).currentFingerprint(sessionId: sessionId, kind: .navigation)
     }
 
     /// split：删除原组 + 插入两个 manual 组（同一事务）。
@@ -206,7 +214,7 @@ public final class NavigationRepo {
     }
 
     /// persistAutomatic：manual 成员查询（逐字保留原 SQL）。
-    public func manualGroups(sessionId: String) throws -> [(type: String, photoIdsJSON: String)] {
+    private func manualGroups(sessionId: String) throws -> [(type: String, photoIdsJSON: String)] {
         let rows = try connection.prepare("""
             SELECT group_type, photo_ids_json FROM navigation_groups
             WHERE session_id = ? AND source = 'manual'
@@ -215,8 +223,21 @@ public final class NavigationRepo {
     }
 
     /// persistAutomatic：清自动组 + 重插（同一事务）。
-    public func replaceAutomaticGroups(sessionId: String, groups: [NavigationGroupWrite]) throws {
+    public func replaceAutomaticGroups(
+        sessionId: String, indexSeq: Int?, fingerprint: String,
+        build: ([NavigationCaptureRow], [(type: String, photoIdsJSON: String)]) throws -> [NavigationGroupWrite]
+    ) throws {
         try connection.transaction {
+            if let indexSeq {
+                try GroupAnalysisRepo(connection: connection).publish(
+                    sessionId: sessionId, kind: .navigation, indexSeq: indexSeq, fingerprint: fingerprint)
+            } else {
+                guard try catalogIndexSeq(sessionId: sessionId) == nil else { throw GroupAnalysisInputsChanged() }
+                return
+            }
+            let groups = try build(
+                readCaptureRows(sessionId: sessionId),
+                manualGroups(sessionId: sessionId))
             _ = try connection.prepare(
                 "DELETE FROM navigation_groups WHERE session_id = ? AND source = 'automatic'"
             ).run([.text(sessionId)])

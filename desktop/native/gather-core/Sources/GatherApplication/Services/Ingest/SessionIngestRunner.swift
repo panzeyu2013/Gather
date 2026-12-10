@@ -43,7 +43,7 @@ public struct SessionIngestRunner {
         try context?.throwIfCancelled(forceDbCheck: true)
         let plan = try await planFor(payload: payload, options: options)
         context?.updateProgress(JobProgressUpdate(
-            current: 0, total: plan.items.count, phase: "copy"))
+            current: 0, total: plan.items.count + plan.alreadyPresent.count, phase: "copy"))
         let result = ingestService.execute(
             plan,
             options: options,
@@ -131,7 +131,7 @@ public struct SessionIngestRunner {
         return SessionIngestPreview(
             // 口径修正（Review P2）：total 计入被 skip 策略跳过的库内重复；
             // new 排除冲突项（目标同名异内容，执行期会跳过，不算"新增"）。
-            totalCount: plan.items.count + plan.skipped.count
+            totalCount: plan.items.count + plan.alreadyPresent.count + plan.skipped.count
                 + plan.unreadable.count + plan.librarySkipped.count
                 + plan.unsupportedFormats.count,
             newCount: plan.items.filter { !$0.conflict }.count,

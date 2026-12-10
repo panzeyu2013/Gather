@@ -631,7 +631,7 @@ extension CullingDecisionService {
 
     /// TS: isPreferredRawVariant —— 首选 RAW 变体探测（小写扩展名集合的 O(1)
     /// 探测替代 per-candidate `some(...endsWith)` 扫描）。扩展名表来自共享的
-    /// PhotoRepo.rawExtensions，与 preferredRowOrderSQL 的 LIKE 链同源。
+    /// PhotoRepo.rawExtensions，与 preferredRowOrderSQL 的后缀判定同源。
     private func isPreferredRawVariant(filename: String) -> Bool {
         let lower = filename.lowercased()
         guard let dot = lower.lastIndex(of: ".") else { return false }

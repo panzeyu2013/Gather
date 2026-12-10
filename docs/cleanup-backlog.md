@@ -662,3 +662,21 @@ grep -rn 'class LockedBox\|class AsyncGate' --include=*.swift desktop/native/*/T
 
 - 挑片工作区保存 Capture One 目标文档；写回前预检集合与变体，按结果核验判断写回及相册成员。
 - GatherHost 新增文档定位、变体预检与 AppleScript 回执，GatherUI 新增预检、变体选择及相册交接入口。G2 基线仅为本功能调整，测试覆盖同路径多变体、目标失效和部分回执。
+
+### 2026-12-10 目录查询与批量索引性能
+
+- 多维筛选共用代表行，导入顺序分页复用有界 `rowid` 查询，搜索分页延后跨会话成员聚合。保留精确回退以覆盖稀疏会话和变体密集窗口。
+- G2 通过 `check-module-size.sh --write-baseline --allow-growth` 更新。GatherPersistence Sources 26,496 → 26,635，Core Sources 103,240 → 103,379。增长来自共享分页 SQL、按筛选条件批量聚合和分页成员装配。
+- 实测与回归口径见 [Gather 非人脸流程性能剖析](performance-profile-2026-12-10.md)。
+
+### 2026-12-10 筛选计数与 RAW 路径复测
+
+- 无筛选的元数据分桶先通过资产组聚合选出照片，再查询元数据。RAW 优先和导入顺序规则与图库共用。无筛选条件的关键词与人物分桶省去元数据连接。
+- 相似度解码在同一并发上限下滚动调度，已有哈希仍按原字段复用。预览预取改查磁盘缓存文件属性，继续读取既有 JPEG 缓存。
+- G2 通过 `check-module-size.sh --write-baseline --allow-growth` 更新。Core Sources 103,379 → 103,403，App Sources 75,512 → 75,529。增长来自无筛选代表行聚合、解码缓冲借用和缓存条目查验。
+
+### 2026-12-10 导入恢复与分析流水线整合
+
+- 通过 `--write-baseline --allow-growth` 更新模块规模、公开面和端口三项基线。Core Sources 103,403 → 106,732。增长主要来自双后端人脸与校准工具、精确汉明候选索引、导入恢复，以及按版本核验的派生结果。
+- 重复扫描端口增加索引版本和发布记录。导航端口在事务内重读输入和人工分组。图库通过读快照取得同一版本的页和计数。
+- 基准、迁移兼容性与输入边界见 [性能剖析与流水线回归](performance-profile-2026-12-10.md)。

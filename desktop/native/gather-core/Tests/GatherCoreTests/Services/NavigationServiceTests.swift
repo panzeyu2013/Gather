@@ -39,9 +39,9 @@ private func makeHarness() throws -> Harness {
         ) VALUES (?, 'session', ?, 'Camera A', ?, '[]', ?, ?)
       """)
     let insertHash = try db.prepare("""
-        INSERT INTO similarity_hashes (
-          session_id, photo_id, hash_hex, file_size, file_mtime_ms
-        ) VALUES ('session', ?, ?, 10, 1)
+        INSERT INTO similarity_hash_artifacts (
+          photo_id, profile, hash_hex, file_size, file_mtime_ms
+        ) VALUES (?, ?, ?, 10, 1)
       """)
     let captures: [(String, String, String, Double)] = [
         // 生产库写入的是 EXIF 原值（冒号日期），不是 ISO8601。
@@ -57,7 +57,7 @@ private func makeHarness() throws -> Harness {
         _ = try insertMetadata.run([
             .text(id), .text(capturedAt), .real(rating), .text(now), .text(now),
         ])
-        _ = try insertHash.run([.text(id), .text("0000000000000000")])
+        _ = try insertHash.run([.text(id), .text(SimilarityHashProfile.canonical), .text("0000000000000000")])
     }
     return Harness(db: db, service: NavigationService(connection: db))
 }
@@ -129,7 +129,7 @@ struct NavigationServiceTests {
         _ = try harness.service.split(sessionId: "session", groupId: burst.id, beforePhotoId: "p2")
 
         _ = try harness.db.prepare(
-            "UPDATE similarity_hashes SET hash_hex = '0000000000000001' WHERE photo_id = 'p3'"
+            "UPDATE similarity_hash_artifacts SET hash_hex = '0000000000000001' WHERE photo_id = 'p3'"
         ).run([])
 
         let refreshed = try harness.service.analyze(sessionId: "session", burstGapSeconds: 2, sceneGapSeconds: 1_800)
@@ -224,6 +224,38 @@ struct NavigationServiceTests {
             WHERE session_id = 'session' AND group_type = 'burst' AND source = 'manual'
         """).query().first?[0].intValue ?? 0
         #expect(manualCount == 2)
+    }
+
+    @Test func cameraChangesInvalidateTheFingerprintAndCacheEmptyGroups() throws {
+        let harness = try makeHarness()
+        let initial = try harness.service.analyze(sessionId: "session", burstGapSeconds: 2, sceneGapSeconds: 2)
+        #expect(initial.count == 2)
+        try harness.db.exec("UPDATE photo_metadata_cache SET camera_model = 'Camera B' WHERE photo_id = 'p2'")
+
+        let empty = try harness.service.analyze(sessionId: "session", burstGapSeconds: 2, sceneGapSeconds: 2)
+        #expect(empty.isEmpty)
+        let repo = NavigationRepo(connection: harness.db)
+        let fingerprint = try #require(try repo.cachedFingerprint(sessionId: "session"))
+        #expect(try harness.service.analyze(sessionId: "session", burstGapSeconds: 2, sceneGapSeconds: 2).isEmpty)
+        #expect(try repo.cachedFingerprint(sessionId: "session") == fingerprint)
+
+        _ = try SessionRepo(connection: harness.db).bumpIndexSeq(id: "session")
+        #expect(try repo.cachedFingerprint(sessionId: "session") == nil)
+    }
+
+    @Test func staleWriteKeepsExistingNavigationGroups() throws {
+        let harness = try makeHarness()
+        let initial = try harness.service.analyze(sessionId: "session")
+        let repo = NavigationRepo(connection: harness.db)
+        let revision = try #require(try repo.catalogIndexSeq(sessionId: "session"))
+        _ = try SessionRepo(connection: harness.db).bumpIndexSeq(id: "session")
+
+        #expect(throws: GroupAnalysisInputsChanged.self) {
+            try repo.replaceAutomaticGroups(sessionId: "session", indexSeq: revision, fingerprint: "stale") { _, _ in [] }
+        }
+        #expect(try harness.service.list(sessionId: "session").isEmpty)
+        let retained = try harness.db.prepare("SELECT COUNT(*) FROM navigation_groups").get()?[0].intValue
+        #expect(retained == Int64(initial.count))
     }
 
     // TS: 缓存语义 —— 相同指纹直接返回缓存组（不重建，组 id 不变）。
