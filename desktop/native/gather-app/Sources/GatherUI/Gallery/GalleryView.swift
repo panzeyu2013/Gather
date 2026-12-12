@@ -139,7 +139,7 @@ package struct GalleryView: View {
                 let needsReset = !viewModel.search.isEmpty || viewModel.filter != .all
                 viewModel.search = ""
                 viewModel.filter = .all
-                if needsReset { viewModel.filterOrVariantChanged() }
+                if needsReset, !viewModel.loadedPhotos.isEmpty { await viewModel.reload() }
             }
             // D10：入口筛选意图（只看离线等）。目标照片的「清筛选」在前，
             // 意图在后；take 恒清，但两者同时存在时以照片目标为准

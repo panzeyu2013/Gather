@@ -44,12 +44,23 @@ actor AITriageBackgroundWorker {
         return created
     }
 
-    func generate(sessionId: String) throws -> TriageSummary {
-        try resolvedService().generate(sessionId: sessionId)
+    func generate(sessionId: String, indexSequence: Int) throws -> TriageSummary {
+        try resolvedService().generate(sessionId: sessionId, validateInputs: {
+            try requireCatalog(sessionId: sessionId, indexSequence: indexSequence)
+        })
     }
 
-    func apply(_ input: TriageApplyInput) throws -> TriageApplyResult {
-        try resolvedService().apply(Confirmed(input, source: .automation))
+    func apply(_ input: TriageApplyInput, indexSequence: Int) throws -> TriageApplyResult {
+        try resolvedService().apply(Confirmed(input, source: .automation), validateInputs: {
+            try requireCatalog(sessionId: input.sessionId, indexSequence: indexSequence)
+        })
+    }
+
+    private func requireCatalog(sessionId: String, indexSequence: Int) throws {
+        guard try SessionRepo(connection: database).getIndexSeq(id: sessionId) == indexSequence,
+              try !AnalysisJobRepo(connection: database).hasActiveMetadataScan(sessionId: sessionId) else {
+            throw TriageServiceError.stale
+        }
     }
 }
 
@@ -228,27 +239,21 @@ enum AITriageImportTrigger {
         }
         AITriageStatusStore.shared.set(sessionId: sessionId, phase: .waitingIndex)
         let worker = AITriageBackgroundWorker(database: database, settings: settings)
-        // Wave4b：一条导入链一个批次 nonce —— dedupeKey 唯一，`AnalysisJobRepo.create` 的
-        // 默认 `inheritCheckpoint` 不会命中上一批终态行（旧 photoIds 会只分析旧照片）。
-        let batchNonce = UUID().uuidString
         let deps = AITriageAutoPipeline.Dependencies(
             listJobs: { try jobService.list(status: nil, includeCheckpoint: false) },
-            enqueueQualityJob: { scopeId in
+            indexSequence: { try SessionRepo(connection: database).getIndexSeq(id: $0) },
+            enqueueQualityJob: { scopeId, indexSequence in
                 // 状态卡：质量分析已入队（复用活跃 job 时本闭包不调用，状态会停在
                 // "等待扫描"直到生成阶段——可接受的最小可见性）。
                 Task { @MainActor in
                     AITriageStatusStore.shared.set(
                         sessionId: scopeId, phase: .waitingQuality)
                 }
-                return try jobService.create(JobCreateParams(
-                    type: .qualityScore,
-                    scopeType: "session",
-                    scopeId: scopeId,
-                    dedupeKey: AITriageAutoPipeline.qualityJobDedupeKey(
-                        scopeId: scopeId, batchNonce: batchNonce)))
+                return try jobService.create(AITriageAutoPipeline.qualityJobParams(
+                    sessionId: scopeId, indexSequence: indexSequence))
             },
             // 生成/应用都在后台 actor 上（E4）；闭包本身是 @Sendable，不占主线程。
-            generateTriage: { scopeId in
+            generateTriage: { scopeId, indexSequence in
                 // E2：生成前检查人脸观测。缺观测只入队 face.analyze、**不等待**，
                 // 状态卡显示"待人脸分析"；本次建议仍按技术质量/审美信号照常生成。
                 let facePlan: AITriageFacePlan? = hasFaceObservations.map { probe in
@@ -263,10 +268,10 @@ enum AITriageImportTrigger {
                 if facePlan?.enqueueFaceAnalysis == true {
                     enqueueFaceAnalysis?(scopeId)
                 }
-                return try await worker.generate(sessionId: scopeId)
+                return try await worker.generate(sessionId: scopeId, indexSequence: indexSequence)
             },
-            applyTriage: { input in
-                try await worker.apply(input)
+            applyTriage: { input, indexSequence in
+                try await worker.apply(input, indexSequence: indexSequence)
             },
             autoApplyEnabled: { settings.bool(.triageAutoApply) },
             triageEnabled: { settings.bool(.triageEnabled) },

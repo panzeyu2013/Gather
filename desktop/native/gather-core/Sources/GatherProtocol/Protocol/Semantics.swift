@@ -182,42 +182,55 @@ public struct SemanticKeywordPlan: Codable, Equatable, Sendable {
     }
 }
 
-/// 写回/撤销输入。`remove == false` 追加缺失关键词；`true` 撤销同一批
-///（移除 root 子树下的关键词，不改其它来源的关键词）。
+/// The verified changes to one physical metadata target in a semantic writeback batch.
+public struct SemanticKeywordChange: Codable, Equatable, Sendable {
+    public var photoId: String
+    public var targetPath: String
+    public var keywords: [String]
+
+    public init(photoId: String, targetPath: String, keywords: [String]) {
+        self.photoId = photoId
+        self.targetPath = targetPath
+        self.keywords = keywords
+    }
+}
+
+/// Add missing keywords or undo the changes recorded for the original batch.
 public struct SemanticKeywordApplyInput: Codable, Equatable, Sendable {
     public var sessionId: String
     public var photoIds: [String]?
     public var root: String
     public var maxLabelsPerPhoto: Int
     public var remove: Bool
+    public var changes: [SemanticKeywordChange]?
 
     public init(
         sessionId: String,
         photoIds: [String]? = nil,
         root: String = SemanticKeywordPath.scene,
         maxLabelsPerPhoto: Int = SemanticKeywordPath.maxLabelsPerPhoto,
-        remove: Bool = false
+        remove: Bool = false,
+        changes: [SemanticKeywordChange]? = nil
     ) {
         self.sessionId = sessionId
         self.photoIds = photoIds
         self.root = root
         self.maxLabelsPerPhoto = maxLabelsPerPhoto
         self.remove = remove
+        self.changes = changes
     }
 }
 
 public struct SemanticKeywordApplyResult: Codable, Equatable, Sendable {
     public var sessionId: String
     public var appliedPhotos: Int
-    /// 本批**实际写到**的照片 id（E2）：UI 保存后作为撤销 scope 回传，
-    /// 让"撤销本批"只清本批写过的照片，而不是整个会话的 root 子树。
     public var appliedPhotoIds: [String]
     public var skippedPhotos: Int
     public var keywordsAdded: Int
     public var keywordsRemoved: Int
-    /// 批次标识（审计/日志；undo 用 photoIds + root 即可复现同一批）。
     public var batchId: String
     public var failedPhotoIds: [String]
+    public var changes: [SemanticKeywordChange]?
 
     public init(
         sessionId: String,
@@ -227,7 +240,8 @@ public struct SemanticKeywordApplyResult: Codable, Equatable, Sendable {
         keywordsAdded: Int,
         keywordsRemoved: Int,
         batchId: String,
-        failedPhotoIds: [String] = []
+        failedPhotoIds: [String] = [],
+        changes: [SemanticKeywordChange]? = nil
     ) {
         self.sessionId = sessionId
         self.appliedPhotos = appliedPhotos
@@ -237,6 +251,7 @@ public struct SemanticKeywordApplyResult: Codable, Equatable, Sendable {
         self.keywordsRemoved = keywordsRemoved
         self.batchId = batchId
         self.failedPhotoIds = failedPhotoIds
+        self.changes = changes
     }
 }
 

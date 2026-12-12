@@ -370,6 +370,12 @@ private let retentionPolicy = MetadataRetentionPolicy(
     try fileManager.setAttributes(
         [.modificationDate: aged], ofItemAtPath: referenced.backupPath)
 
+    let unknown = try seedRetentionDelivery(fixture, photoId: "p2", confirm: true)
+    // A legacy crash left an actual backup that was never referenced by the delivery record.
+    _ = try fixture.db.prepare("UPDATE deliveries SET backup_path = '' WHERE xmp_path = ?")
+        .run([.text(unknown.xmpPath)])
+    try fileManager.setAttributes([.modificationDate: aged], ofItemAtPath: unknown.backupPath)
+
     // P1-3 之后：孤儿清理受 isEnabled 约束（保留期=0 不得偷偷删），所以这里必须是 true。
     let result = await fixture.retention.run(policy: MetadataRetentionPolicy(
         retentionDays: 7,
@@ -381,6 +387,7 @@ private let retentionPolicy = MetadataRetentionPolicy(
     #expect(fileManager.fileExists(atPath: plain))
     #expect(fileManager.fileExists(atPath: fresh))
     #expect(fileManager.fileExists(atPath: referenced.backupPath))
+    #expect(fileManager.fileExists(atPath: unknown.backupPath))
 }
 
 // MARK: - 8. 存量收编

@@ -21,8 +21,9 @@ extension GalleryViewModel {
         eventRefreshTask?.cancel()
         eventRefreshTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled else { return }
-            await self?.refreshOnEvent()
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshOnEvent()
+            if !Task.isCancelled { self.eventRefreshTask = nil }
         }
     }
 
@@ -31,12 +32,17 @@ extension GalleryViewModel {
     /// P15：不重置页码——从首页重新拉取直至重新覆盖原已加载数量，网格与
     /// 滚动位置就地更新（页面保持 loaded，全程不闪 loading），不再回卷首页。
     func refreshOnEvent() async {
+        guard !isShutdown, !Task.isCancelled else { return }
         do {
-            session = try await provider.getSession(sessionId)
+            let latest = try await provider.getSession(sessionId)
+            guard !isShutdown, !Task.isCancelled else { return }
+            session = latest
         } catch {
+            guard !isShutdown, !Task.isCancelled else { return }
             actionError = CommandError(error)
         }
         await refreshWorkspaceStatus()
+        guard !isShutdown, !Task.isCancelled else { return }
         let targetCount = loadedPhotos.count
         // 审计 2 P1-2：事件刷新此前完全在代数协议之外——它整份替换 pages/pageCursors，
         // 与 reload / 切变体 / 在途取页并发时互相覆盖（旧快照覆盖新数据集、游标链跳跃），
@@ -50,9 +56,11 @@ extension GalleryViewModel {
         fetchTask?.cancel()
         var nextPages: [[GalleryPhotoData]] = []
         var nextCursors: [Int64?] = []
+        var startPhotoId = windowStartPhotoId
+        var loadedCount = 0
         do {
             var cursor: Int64?
-            repeat {
+            while true {
                 // P1（D5 接缝）：facet/规则/4 档/搜索串走服务端 criteria 时，
                 // 事件刷新必须用**同一条** WHERE 重取；旧实现固定走 provider 的
                 // 无 criteria 分页，任何领域事件（挑片/写回/库变更）都会把筛过的网格
@@ -60,13 +68,15 @@ extension GalleryViewModel {
                 // 会直接表现为"滤镜在刷新后消失"。
                 let limit = searchActive ? Self.chainFetchLimit : Self.pageSize
                 let result: (rows: [GalleryPhotoData], cursor: Int64?)
-                if let criteria = activeCriteria, let photoAPI {
+                let anchor = cursor == nil ? startPhotoId : nil
+                if let photoAPI, activeCriteria != nil || anchor != nil {
                     let page = try await photoAPI.page(try PhotoPageQuery(
                         sessionId: sessionId,
                         limit: limit,
                         afterFirstRowid: cursor,
                         expandVariants: committedExpandVariants,
-                        criteria: criteria))
+                        criteria: activeCriteria,
+                        startAtPhotoId: anchor))
                     result = (page.rows.map(GalleryPhotoData.init), page.cursor)
                 } else {
                     result = try await provider.photoPage(
@@ -76,21 +86,22 @@ extension GalleryViewModel {
                         expandVariants: committedExpandVariants
                     )
                 }
-                guard generation == fetchGeneration else {
-                    actionError = nil
-                    return
+                try Task.checkCancellation()
+                guard !isShutdown, generation == fetchGeneration else { return }
+                if anchor != nil, result.rows.isEmpty {
+                    // The target was removed or stopped matching; restore the ordinary first page.
+                    startPhotoId = nil
+                    continue
                 }
                 nextPages.append(result.rows)
                 nextCursors.append(result.cursor)
                 cursor = result.cursor
-                // 逐页让出主线程（可取消），避免大深度重取一帧卡死。
-                try Task.checkCancellation()
-            } while cursor != nil && nextPages.reduce(0, { $0 + $1.count }) < targetCount
-            guard generation == fetchGeneration else {
-                actionError = nil
-                return
+                loadedCount += result.rows.count
+                guard cursor != nil, loadedCount < targetCount else { break }
             }
+            guard !isShutdown, generation == fetchGeneration else { return }
             pages = nextPages
+            windowStartPhotoId = startPhotoId
             pagesGeneration += 1
             invalidateDerivedCaches()
             pageCursors = nextCursors
@@ -106,13 +117,15 @@ extension GalleryViewModel {
             return
         } catch {
             // 重取失败：保留旧网格（就地语义），仅提示错误。
-            guard generation == fetchGeneration else { return }
+            guard !isShutdown, !Task.isCancelled, generation == fetchGeneration else { return }
             actionError = CommandError(error)
         }
         // 搜索/筛选态链式拉满保证过滤结果的全局完整性（对齐 commitSearch）。
         if searchActive {
             await chainFetchIfActive()
         }
-        if phase == .loading { phase = .loaded }
+        if !isShutdown, !Task.isCancelled, generation == fetchGeneration, phase == .loading {
+            phase = .loaded
+        }
     }
 }

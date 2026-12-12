@@ -12,6 +12,7 @@ public struct QualityAnalysisInsert: Equatable, Sendable {
     public let warningsJson: String
     public let fingerprint: String
     public let updatedAt: String
+    public let source: PhotoAnalysisSource?
 
     public init(
         photoId: String,
@@ -19,7 +20,8 @@ public struct QualityAnalysisInsert: Equatable, Sendable {
         resultJson: String,
         warningsJson: String,
         fingerprint: String,
-        updatedAt: String
+        updatedAt: String,
+        source: PhotoAnalysisSource? = nil
     ) {
         self.photoId = photoId
         self.assetFileId = assetFileId
@@ -27,6 +29,7 @@ public struct QualityAnalysisInsert: Equatable, Sendable {
         self.warningsJson = warningsJson
         self.fingerprint = fingerprint
         self.updatedAt = updatedAt
+        self.source = source
     }
 }
 
@@ -69,24 +72,27 @@ public final class QualityRepo {
         self.connection = connection
     }
 
-    /// 全部结果单事务串行提交（旧实现同一语句复用 + 事务）。
+    /// Publish current inputs together. Return false if the catalog superseded any input.
+    @discardableResult
     public func insertResults(
         _ inserts: [QualityAnalysisInsert],
         modelId: String,
         modelVersion: String
-    ) throws {
-        guard !inserts.isEmpty else { return }
+    ) throws -> Bool {
+        guard !inserts.isEmpty else { return true }
         let statement = try connection.prepare("""
             INSERT OR REPLACE INTO asset_analysis (
               photo_id, asset_file_id, analysis_type, result_json, warnings_json,
               model_id, model_version, input_fingerprint, created_at, updated_at
-            ) VALUES (?, ?, 'technical_quality', ?, ?, ?, ?, ?, ?, ?)
+            )
+            SELECT p.id, p.asset_file_id, 'technical_quality', ?, ?, ?, ?, ?, ?, ?
+            FROM photos p WHERE p.id = ? AND p.asset_file_id = ?
+              AND \(PhotoAnalysisSource.currentPredicate)
           """)
-        try connection.transaction {
+        return try connection.transaction {
+            var accepted = 0
             for insert in inserts {
-                _ = try statement.run([
-                    .text(insert.photoId),
-                    .text(insert.assetFileId),
+                accepted += try statement.run([
                     .text(insert.resultJson),
                     .text(insert.warningsJson),
                     .text(modelId),
@@ -94,8 +100,11 @@ public final class QualityRepo {
                     .text(insert.fingerprint),
                     .text(insert.updatedAt),
                     .text(insert.updatedAt),
-                ])
+                    .text(insert.photoId),
+                    .text(insert.assetFileId),
+                ] + PhotoAnalysisSource.bindings(insert.source))
             }
+            return accepted == inserts.count
         }
     }
 
@@ -173,16 +182,34 @@ public final class QualityRepo {
 
     /// 最新 similarity_results 的组成员（无结果 → nil）。
     public func latestSimilarityGroups(sessionId: String) throws -> [Int: [String]]? {
+        try latestSimilarityGroups(sessionId: sessionId, requiredIds: nil)
+    }
+
+    public func latestSimilarityGroups(sessionId: String, photoIds: Set<String>) throws -> [Int: [String]]? {
+        try latestSimilarityGroups(sessionId: sessionId, requiredIds: photoIds)
+    }
+
+    private func latestSimilarityGroups(sessionId: String, requiredIds: Set<String>?) throws -> [Int: [String]]? {
         let latest = try connection.prepare(
             "SELECT id FROM similarity_results WHERE session_id = ? ORDER BY id DESC LIMIT 1"
         ).get([.text(sessionId)])
         guard let latest, let resultId = latest[0].intValue else { return nil }
+        var params: [DBValue] = []
+        let source: String
+        if let requiredIds {
+            let ids = String(decoding: try RepoJSONCoding.encoder.encode(requiredIds), as: UTF8.self)
+            params.append(.text(ids))
+            source = "json_each(?) selected CROSS JOIN similarity_result_members m ON m.photo_id = selected.value"
+        } else {
+            source = "similarity_result_members m"
+        }
+        params += [.text(sessionId), .int(resultId)]
         let rows = try connection.prepare("""
-            SELECT group_index, photo_id
-            FROM similarity_result_members
-            WHERE session_id = ? AND result_id = ?
-            ORDER BY group_index, photo_id
-          """).query([.text(sessionId), .int(resultId)])
+            SELECT m.group_index, m.photo_id
+            FROM \(source)
+            WHERE m.session_id = ? AND m.result_id = ?
+            ORDER BY m.group_index, m.photo_id
+          """).query(params)
         var groups: [Int: [String]] = [:]
         for row in rows {
             groups[Int(row[0].intValue ?? 0), default: []].append(row[1].textValue ?? "")

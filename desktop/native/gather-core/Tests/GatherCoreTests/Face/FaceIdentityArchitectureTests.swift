@@ -27,6 +27,10 @@ struct FaceIdentityArchitectureTests {
             thresholds: ["A": 0.65, "B": 0.9], margin: 0.01) == .ambiguous)
         #expect(FaceIdentityPolicy.decide(scores: ["A": 0.8, "B": 0.6],
             thresholds: [:]) == .accepted(personId: "A", score: 0.8))
+        #expect(FaceIdentityPolicy.decide(scores: ["B": 0.8, "A": 0.8, "C": .infinity],
+            thresholds: [:], margin: 0) == .accepted(personId: "A", score: 0.8))
+        #expect(FaceIdentityPolicy.decide(scores: ["B": 0.8, "A": 0.8],
+            thresholds: ["A": 0.9], margin: 0) == .unknown)
     }
 
     @Test func modelSpacesWithEqualDimensionsCannotMatch() throws {
@@ -46,6 +50,13 @@ struct FaceIdentityArchitectureTests {
         #expect(try people.getAllEmbeddings(modelSpace: "model-A:weights-1").count == 1)
         #expect(try people.getAllEmbeddings(modelSpace: "model-A:weights-2").isEmpty)
         #expect(try people.getAllEmbeddings(modelSpace: "model-B:weights-1").isEmpty)
+        let legacy = FaceKwService.faceEmbeddingSpace("model-A:weights-1", directPixels: false)
+        let pixels = FaceKwService.faceEmbeddingSpace("model-A:weights-1", directPixels: true)
+        #expect(legacy == "model-A:weights-1")
+        #expect(pixels != "\(legacy)|source-pixels-v1")
+        #expect(FaceIdentityPolicy.modelSpace(analysisSignature: "{\"embeddingSpec\":\"\(pixels)\"}") != legacy)
+        #expect(try people.getAllEmbeddings(modelSpace: pixels).isEmpty,
+                "The old JPEG-derived person embedding must not become a direct-pixel reference")
     }
 
     @Test func correctionsSurviveObservationReplacementAndCanBeExplicitlyOverridden() throws {

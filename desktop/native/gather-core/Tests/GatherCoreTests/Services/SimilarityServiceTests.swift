@@ -138,8 +138,9 @@ struct SimilarityParameterTests {
         }
         let rows: [Candidate] = [
             Candidate(id: "jpeg", assetId: "asset", filename: "A001.JPG"),
-            Candidate(id: "raw", assetId: "asset", filename: "A001.NEF"),
             Candidate(id: "standalone", assetId: nil, filename: "A002.JPG"),
+            Candidate(id: "raw", assetId: "asset", filename: "A001.NEF"),
+            Candidate(id: "another-raw", assetId: "asset", filename: "A001.DNG"),
         ]
 
         let collapsed = PhotoAssets.collapse(rows)

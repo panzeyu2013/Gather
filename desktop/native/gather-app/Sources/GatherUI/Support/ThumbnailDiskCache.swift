@@ -9,6 +9,8 @@
 // 基准不会被上一次运行的缓存污染。
 
 import Foundation
+import CoreFoundation
+import Darwin
 // Cut 3 / 3b-3：缓存键的 SHA-256 用系统 CryptoKit（GatherPersistence 的
 // SHA256 属于下层 target，GatherUI 不得 import）；摘要算法与 hex 输出一致。
 import CryptoKit
@@ -31,6 +33,7 @@ private final class ThumbnailDiskCacheState: @unchecked Sendable {
 
 public enum ThumbnailDiskCache {
     private static let state = ThumbnailDiskCacheState()
+    private static let hexDigits = Array("0123456789abcdef".utf8)
 
     /// 由 App 启动时打开（测试默认关闭，避免跨用例污染）。
     public static var isEnabled: Bool {
@@ -93,26 +96,51 @@ public enum ThumbnailDiskCache {
 
     /// 缓存键 = 模式 + 解码尺寸 + 路径 + 源文件 mtime/size（一次 stat，远低于解码成本）。
     static func key(path: String, size: Int, preview: Bool) -> String? {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
-              let fileSize = (attributes[.size] as? NSNumber)?.int64Value,
-              let mtime = attributes[.modificationDate] as? Date else { return nil }
-        return "\(preview ? "preview" : "thumb"):\(size):\(path):\(Int64(mtime.timeIntervalSince1970 * 1000)):\(fileSize)"
+        guard let file = fileStatus(at: path) else { return nil }
+        let milliseconds = Int64(modifiedAt(file).timeIntervalSince1970 * 1000)
+        return "\(preview ? "preview" : "thumb"):\(size):\(path):\(milliseconds):\(file.st_size)"
+    }
+
+    private static func fileStatus(at path: String) -> stat? {
+        // Use Foundation's filesystem spelling for Unicode paths on non-APFS volumes.
+        withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(PATH_MAX)) { buffer in
+            guard let bytes = buffer.baseAddress,
+                  CFStringGetFileSystemRepresentation(path as CFString, bytes, buffer.count)
+            else { return nil }
+            var file = stat()
+            return lstat(bytes, &file) == 0 ? file : nil
+        }
+    }
+
+    private static func modifiedAt(_ file: stat) -> Date {
+        // Foundation builds the old cache key from a date referenced to 2001.
+        // Keeping that conversion order preserves rounding at millisecond boundaries.
+        let time = file.st_mtimespec
+        let seconds = Double(time.tv_sec) - Date.timeIntervalBetween1970AndReferenceDate
+        return Date(timeIntervalSinceReferenceDate: seconds + Double(time.tv_nsec) / 1e9)
     }
 
     static func entryURL(path: String, size: Int, preview: Bool) -> URL? {
         guard isEnabled, let key = key(path: path, size: size, preview: preview),
               let directory = directory() else { return nil }
-        let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-        return directory.appendingPathComponent("\(digest).jpg")
+        let digest = SHA256.hash(data: Data(key.utf8))
+        var name: [UInt8] = []
+        name.reserveCapacity(SHA256Digest.byteCount * 2 + 4)
+        for byte in digest {
+            name.append(hexDigits[Int(byte >> 4)])
+            name.append(hexDigits[Int(byte & 0x0f)])
+        }
+        name.append(contentsOf: ".jpg".utf8)
+        return directory.appendingPathComponent(String(decoding: name, as: UTF8.self))
     }
 
     /// Prefetch only needs to know whether the file is present. The viewer reads
     /// and touches it when it actually uses the cached JPEG.
     static func contains(path: String, size: Int, preview: Bool) -> Bool {
         guard let url = entryURL(path: path, size: size, preview: preview),
-              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+              let file = fileStatus(at: url.path)
         else { return false }
-        return values.isRegularFile == true && (values.fileSize ?? 0) > 0
+        return (file.st_mode & S_IFMT) == S_IFREG && file.st_size > 0
     }
 
     /// 命中时 mtime 触碰的节流窗口（round-4 性能）。
@@ -141,17 +169,13 @@ public enum ThumbnailDiskCache {
     /// 真正的冷缓存，1h 粒度足够；且窗口内不写保证了读路径不产生元数据写。
     private static func touchIfStale(_ url: URL) {
         let now = Date()
-        var lastModified: Date?
-        do {
-            lastModified = try FileManager.default
-                .attributesOfItem(atPath: url.path)[.modificationDate] as? Date
-        } catch {
-            lastModified = nil
+        let path = url.path
+        if let file = fileStatus(at: path), now.timeIntervalSince(modifiedAt(file)) < touchInterval {
+            return
         }
-        if let lastModified, now.timeIntervalSince(lastModified) < touchInterval { return }
         do {
             try FileManager.default.setAttributes(
-                [.modificationDate: now], ofItemAtPath: url.path)
+                [.modificationDate: now], ofItemAtPath: path)
         } catch {
             // mtime 触碰失败不影响读取（与旧实现一致：只影响 LRU 精度）。
         }

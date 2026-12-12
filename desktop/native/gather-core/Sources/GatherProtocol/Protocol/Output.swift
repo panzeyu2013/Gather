@@ -215,6 +215,9 @@ public struct OutputRecipeResume: Codable, Equatable, Sendable {
     public var destinations: [String: String]
     public var completedPhotoIds: [String]
     public var sidecarVersions: [String: String]
+    /// SHA-256 of the published image, keyed by photo ID. Older checkpoints have no proof.
+    public var fileDigests: [String: String]?
+    public var publicationID: String?
     /// 配方参数 + 范围 + **源内容摘要**的指纹：参数或源片变了都不能复用旧完成清单。
     /// 不含 artifacts（联系表/画廊不影响成片）。
     public var recipeFingerprint: String
@@ -223,11 +226,15 @@ public struct OutputRecipeResume: Codable, Equatable, Sendable {
         destinations: [String: String] = [:],
         completedPhotoIds: [String] = [],
         sidecarVersions: [String: String] = [:],
-        recipeFingerprint: String = ""
+        recipeFingerprint: String = "",
+        fileDigests: [String: String]? = nil,
+        publicationID: String? = nil
     ) {
         self.destinations = destinations
         self.completedPhotoIds = completedPhotoIds
         self.sidecarVersions = sidecarVersions
+        self.fileDigests = fileDigests
+        self.publicationID = publicationID
         self.recipeFingerprint = recipeFingerprint
     }
 }

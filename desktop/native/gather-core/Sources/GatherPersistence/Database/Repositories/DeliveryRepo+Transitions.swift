@@ -129,7 +129,31 @@ extension DeliveryRepo {
         return changed == 1
     }
 
-    /// writing → written：落盘成功，记录基线指纹 / 基线快照 / 备份路径。
+    /// Record the first pre-write snapshot under the same lease that authorizes the write.
+    /// An empty path means the provider observed no original target.
+    public func prepareBackup(
+        xmpPath: String,
+        revision: Int64,
+        leaseOwner: String,
+        backupPath: String
+    ) throws -> Bool {
+        guard !leaseOwner.isEmpty else {
+            throw DeliveryRepoError.invalidArgument("prepareBackup requires a lease owner")
+        }
+        let path = try normalizedPath(xmpPath)
+        let now = nowISOString()
+        return try connection.prepare("""
+            UPDATE deliveries
+            SET backup_path = ?, original_target_absent = ?, heartbeat_at = ?, updated_at = ?
+            WHERE xmp_path = ? AND revision = ? AND status = 'writing' AND lease_owner = ?
+              AND backup_path = '' AND original_target_absent = 0
+            """).run([
+                .text(backupPath), .int(backupPath.isEmpty ? 1 : 0), .text(now), .text(now),
+                .text(path), .int(revision), .text(leaseOwner),
+            ]) == 1
+    }
+
+    /// writing → written：落盘成功，记录基线指纹 / 基线快照。
     ///
     /// P1-2：写入口必须带 leaseOwner。CAS 同时匹配 revision、状态集合与
     /// `lease_owner`；owner 不匹配（租约被接管/被新输入重开/已收敛）时抛
@@ -145,7 +169,7 @@ extension DeliveryRepo {
         leaseOwner: String = "",
         baseFingerprint: String,
         baseValues: JSONValue,
-        backupPath: String
+        backupPath: String? = nil
     ) throws -> DeliveryRow? {
         try leaseAwareTransition(
             xmpPath: xmpPath,
@@ -155,7 +179,7 @@ extension DeliveryRepo {
             assignments: [
                 "base_fingerprint = ?",
                 "base_values_json = ?",
-                "backup_path = ?",
+                "backup_path = COALESCE(?, backup_path)",
                 "lease_owner = ''",
                 "heartbeat_at = ''",
                 "error_message = ''",
@@ -163,7 +187,7 @@ extension DeliveryRepo {
             values: [
                 .text(baseFingerprint),
                 .text(try JSONValue.stringify(baseValues)),
-                .text(backupPath),
+                backupPath.map(DBValue.text) ?? .null,
             ]
         )
     }
@@ -178,7 +202,7 @@ extension DeliveryRepo {
         leaseOwner: String,
         baseFingerprint: String,
         baseValues: JSONValue,
-        backupPath: String,
+        backupPath: String? = nil,
         timestamp: String
     ) throws -> DeliveryRow? {
         try connection.transaction {

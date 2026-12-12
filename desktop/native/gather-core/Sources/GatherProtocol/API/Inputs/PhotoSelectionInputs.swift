@@ -14,17 +14,24 @@ public struct PhotoSelectionQuery: Decodable, Sendable, Equatable {
     public let search: String?
     public let filter: PhotoSelectionFilter
     public let limit: Int?
+    public let criteria: FilterGroup?
+    /// A value uses the gallery's asset membership. Nil preserves the legacy selection.
+    public let expandVariants: Bool?
 
     public init(
         sessionId: String,
         search: String? = nil,
         filter: PhotoSelectionFilter = .all,
-        limit: Int? = nil
+        limit: Int? = nil,
+        criteria: FilterGroup? = nil,
+        expandVariants: Bool? = nil
     ) throws {
         self.sessionId = try APIValidation.nonBlank(sessionId, field: "sessionId", maxLength: 128)
         let trimmed = search?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.search = trimmed.isEmpty ? nil : trimmed
         self.filter = filter
+        self.criteria = criteria
+        self.expandVariants = expandVariants
         if let limit {
             self.limit = try APIValidation.integerInRange(limit, field: "limit", 1...20_000)
         } else {
@@ -38,12 +45,14 @@ public struct PhotoSelectionQuery: Decodable, Sendable, Equatable {
             sessionId: try container.decode(String.self, forKey: .sessionId),
             search: try container.decodeIfPresent(String.self, forKey: .search),
             filter: try container.decodeIfPresent(PhotoSelectionFilter.self, forKey: .filter) ?? .all,
-            limit: try container.decodeIfPresent(Int.self, forKey: .limit)
+            limit: try container.decodeIfPresent(Int.self, forKey: .limit),
+            criteria: try container.decodeIfPresent(FilterGroup.self, forKey: .criteria),
+            expandVariants: try container.decodeIfPresent(Bool.self, forKey: .expandVariants)
         )
     }
 
     private enum CodingKeys: String, CodingKey {
-        case sessionId, search, filter, limit
+        case sessionId, search, filter, limit, criteria, expandVariants
     }
 }
 

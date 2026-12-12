@@ -28,6 +28,10 @@ struct SemanticKeywordWritebackTests {
         return "[" + objects.joined(separator: ",") + "]"
     }
 
+    private struct FlushState {
+        var shouldFail = false
+    }
+
     @Test("apply 返回本批 appliedPhotoIds；undo 只清本批；再次 apply 恢复（E2）")
     func applyUndoApply() async throws {
         let db = try makeTestDB()
@@ -55,6 +59,7 @@ struct SemanticKeywordWritebackTests {
 
         let xmp = RecordingXMPProvider()
         let mutations = RecordingMetadataMutation()
+        let flushState = LockedBox(FlushState())
         let paths = ["p1": pathA, "p2": pathB]
         let photoRepo = PhotoRepo(connection: db)
         let metadata = MetadataService(
@@ -62,13 +67,26 @@ struct SemanticKeywordWritebackTests {
             mutations: mutations,
             flushPending: { _ in
                 let entries = mutations.drainKeywordDeltas()
+                if flushState.lock.withLock({ flushState.shouldFail }) {
+                    return WritebackResult(
+                        totalAffected: entries.count, written: 0, failed: entries.count,
+                        skipped: 0, errors: ["injected write failure"], failedItems: [], report: "",
+                        keywordReceipts: [])
+                }
+                var receipts: [WritebackKeywordReceipt] = []
                 for entry in entries {
                     guard let path = paths[entry.photoId] else { continue }
+                    let before = Set(xmp.attributes(path).keywords ?? [])
                     xmp.applyDelta(photoPath: path, added: entry.added, removed: entry.removed)
+                    let after = Set(xmp.attributes(path).keywords ?? [])
+                    receipts.append(WritebackKeywordReceipt(
+                        photoId: entry.photoId, xmpPath: TSPath.xmpSidecarPath(path),
+                        added: after.subtracting(before).sorted(), removed: before.subtracting(after).sorted(),
+                        revision: 1))
                 }
                 return WritebackResult(
                     totalAffected: entries.count, written: entries.count, failed: 0,
-                    skipped: 0, errors: [], failedItems: [], report: "")
+                    skipped: 0, errors: [], failedItems: [], report: "", keywordReceipts: receipts)
             })
         let keywords = KeywordRepo(connection: db)
         let indexSync = KeywordIndexSync(index: keywords, metadata: cache)
@@ -87,7 +105,8 @@ struct SemanticKeywordWritebackTests {
         // ② 只撤销本批中的 p1（模拟 UI 收到 appliedPhotoIds 后回传）：
         //    p2 的关键词必须保留，不能把整个会话的场景子树清空。
         let undo = try await service.apply(SemanticKeywordApplyInput(
-            sessionId: sessionId, photoIds: ["p1"], remove: true))
+            sessionId: sessionId, photoIds: ["p1"], remove: true,
+            changes: first.changes?.filter { $0.photoId == "p1" }))
         #expect(undo.appliedPhotos == 1)
         #expect(undo.appliedPhotoIds == ["p1"])
         #expect(undo.keywordsRemoved == 1)
@@ -106,5 +125,36 @@ struct SemanticKeywordWritebackTests {
         #expect(try keywords.photoKeywordPaths(photoId: "p1") == ["AI|场景|beach"])
         let planFinal = try service.plan(SemanticKeywordPlanInput(sessionId: sessionId))
         #expect(planFinal.totalAdditions == 0)
+
+        try semantics.upsert([PhotoSemanticsInsert(
+            photoId: "p1", sessionId: sessionId,
+            labelsJson: labelsJSON([("sunset", 0.9)]), feature: nil, featureDim: 0,
+            modelVersion: "test", computedAt: "2026-01-02T00:00:00Z")])
+        flushState.lock.withLock { flushState.shouldFail = true }
+        let failed = try await service.apply(SemanticKeywordApplyInput(sessionId: sessionId))
+        #expect(failed.failedPhotoIds == ["p1"])
+        #expect(failed.appliedPhotoIds.isEmpty)
+        #expect(failed.changes?.isEmpty == true)
+        flushState.lock.withLock { flushState.shouldFail = false }
+
+        let third = try await service.apply(SemanticKeywordApplyInput(sessionId: sessionId))
+        #expect(third.changes?.flatMap(\.keywords) == ["AI|场景|sunset"])
+        await #expect(throws: SemanticKeywordError.invalidUndo) {
+            try await service.apply(SemanticKeywordApplyInput(
+                sessionId: sessionId, photoIds: ["p1"], remove: true))
+        }
+        let undoThird = try await service.apply(SemanticKeywordApplyInput(
+            sessionId: sessionId, photoIds: ["p1"], remove: true, changes: third.changes))
+        #expect(undoThird.keywordsRemoved == 1)
+        #expect(try keywords.photoKeywordPaths(photoId: "p1") == ["AI|场景|beach"])
+        #expect(xmp.attributes(pathA).keywords == ["AI|场景|beach"])
+
+        _ = try db.prepare("UPDATE photos SET archived_at = '2026-01-03' WHERE id = 'p1'").run()
+        #expect(try semantics.indexedPhotoIds(sessionId: sessionId, modelVersion: "test") == ["p2"])
+        let afterArchive = try service.plan(SemanticKeywordPlanInput(sessionId: sessionId))
+        #expect(afterArchive.items.map(\.photoId) == ["p2"])
+        let archivedWrite = try await service.apply(SemanticKeywordApplyInput(sessionId: sessionId))
+        #expect(archivedWrite.appliedPhotos == 0)
+        #expect(xmp.attributes(pathA).keywords == ["AI|场景|beach"])
     }
 }

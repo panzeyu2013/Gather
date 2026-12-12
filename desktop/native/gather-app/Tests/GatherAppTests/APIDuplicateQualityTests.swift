@@ -195,6 +195,7 @@ struct APIDuplicateTests {
     @Test("scan：活跃 job 同参数复用（单飞去重），只建一条 job")
     func scanDedupesActiveJob() async throws {
         let gate = AsyncGate()
+        defer { gate.release() }
         let expected = DuplicateScanResult(
             exactGroups: [], visualGroups: [], totalDuplicates: 1
         )
@@ -211,19 +212,9 @@ struct APIDuplicateTests {
         // 闭包连带捕获测试夹具。
         let api = fixture.duplicateAPI
         let first = Task { try await api.scan(input) }
-        try await waitForJob(fixture.jobService, type: .duplicateScan)
-
-        // 第二个 scan 必须走 jobService 的活跃 job 复用（阻塞在 waitForResult），
-        // 而不是新建 job；该内部状态不可直接观测，故用有界负向窗口：门放行前
-        // 第二个 scan 不得终态（完成即说明它没进入复用等待，用例明确失败）。
-        let secondFinished = LockedFlag()
-        let second = Task {
-            defer { secondFinished.set() }
-            return try await api.scan(input)
-        }
-        #expect(
-            !(await waitUntilCondition(timeout: 0.5) { secondFinished.isSet }),
-            "第二个 scan 不得在门放行前终态（应复用既有活跃 job 并阻塞等待）")
+        let job = try await waitForJob(fixture.jobService, type: .duplicateScan)
+        let second = Task { try await api.scan(input) }
+        try await requireSharedJobWaiters(fixture.jobService, jobId: job.id)
         gate.release()
 
         let firstResult = try await first.value

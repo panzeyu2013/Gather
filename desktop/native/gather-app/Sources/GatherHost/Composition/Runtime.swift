@@ -37,7 +37,8 @@ enum CompositionRuntime {
             imagePreloadService: core.imagePreloadService,
             exportService: core.exportService,
             outputService: core.outputService,
-            sessionService: core.sessionService
+            sessionService: core.sessionService,
+            ingestCatalogPath: core.db.storagePath
         )
         return AppRuntime(
             db: core.db,

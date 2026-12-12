@@ -3,7 +3,7 @@
 //
 // 为什么需要这组测试：V1 一次成型、没有迁移链兜底，任何「少一列 / 少一索引 /
 // 少一外键」都只会在运行期以静默错列（SELECT * 按位置取值）的形式暴露（draft §8 R1）。
-// 因此这里把 57 / 461 / 87 / 84 / user_version=1 五个数字、57 张表的逐表列数、
+// 因此这里把 57 / 462 / 87 / 84 / user_version=1 五个数字、57 张表的逐表列数、
 // CHECK 与 FK 的拒绝路径、CASCADE / SET NULL / RESTRICT 的删除语义全部钉成回归。
 //
 // 用户数据 FK（D-025）：role_bindings.cluster_id、person_photos.photo_id / session_id 是
@@ -49,7 +49,7 @@ private let schemaCurrentColumnCounts: [SchemaCurrentTableSpec] = [
     SchemaCurrentTableSpec(table: "assets", columns: 4),
     SchemaCurrentTableSpec(table: "culling_decisions", columns: 11),
     SchemaCurrentTableSpec(table: "culling_history", columns: 5),
-    SchemaCurrentTableSpec(table: "deliveries", columns: 15),
+    SchemaCurrentTableSpec(table: "deliveries", columns: 16),
     SchemaCurrentTableSpec(table: "delivery_intents", columns: 8),
     SchemaCurrentTableSpec(table: "delivery_items", columns: 11),
     SchemaCurrentTableSpec(table: "delivery_sessions", columns: 4),
@@ -471,7 +471,7 @@ struct SchemaCurrentTests {
 
     // MARK: 建库与总量
 
-    @Test("exec(SchemaCurrent.createSQL) 成功：57 张表 / 461 列")
+    @Test("exec(SchemaCurrent.createSQL) 成功：57 张表 / 462 列")
     func appliesSchema() throws {
         let db = try makeSchemaCurrentDatabase()
         defer { db.close() }
@@ -485,7 +485,7 @@ struct SchemaCurrentTests {
         for table in tables {
             columns += try db.prepare("PRAGMA table_info(\(table))").query([]).count
         }
-        #expect(columns == 461, "列数漂移：期望 461，实际 \(columns)")
+        #expect(columns == 462, "列数漂移：期望 462，实际 \(columns)")
     }
 
     @Test("索引 87 个（含 8 个 UNIQUE）")

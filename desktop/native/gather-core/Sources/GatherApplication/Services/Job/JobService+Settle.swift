@@ -43,20 +43,11 @@ extension JobService {
         let result: JobResultValue = try await withCheckedThrowingContinuation { continuation in
             let waiter = Waiter(continuation)
             // 「检查已完成结果」与「注册 waiter」同一临界区，避免完成竞态挂死。
-            if let completed = registerWaiterOrTakeCompletedResult(jobId: jobId, waiter: waiter) {
+            if let completed = registerWaiterOrTakeCompletedResult(jobId: jobId, waiter: waiter, timeout: timeout) {
                 if let error = completed.error {
                     continuation.resume(throwing: error)
                 } else {
                     continuation.resume(returning: JobResultValue(value: completed.value))
-                }
-                return
-            }
-            Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(timeout))
-                guard let self else { return }
-                let removed = self.removeWaiter(jobId: jobId, waiter: waiter)
-                if removed {
-                    continuation.resume(throwing: JobServiceError.waitForResultTimeout(jobId))
                 }
             }
         }
@@ -69,16 +60,22 @@ extension JobService {
         return completedResults[jobId]
     }
 
-    private func registerWaiterOrTakeCompletedResult(jobId: String, waiter: Waiter) -> CompletedResult? {
+    private func registerWaiterOrTakeCompletedResult(
+        jobId: String, waiter: Waiter, timeout: Int64
+    ) -> CompletedResult? {
         lock.lock()
-        if let completed = completedResults[jobId] {
-            lock.unlock()
-            return completed
+        defer { lock.unlock() }
+        if let completed = completedResults[jobId] { return completed }
+        waiter.timeoutTask = Task { [weak self, weak waiter] in
+            do {
+                try await Task.sleep(for: .milliseconds(timeout))
+            } catch {
+                return
+            }
+            guard let self, let waiter, self.removeWaiter(jobId: jobId, waiter: waiter) else { return }
+            waiter.continuation.resume(throwing: JobServiceError.waitForResultTimeout(jobId))
         }
-        var waiters = resultWaiters[jobId] ?? []
-        waiters.append(waiter)
-        resultWaiters[jobId] = waiters
-        lock.unlock()
+        resultWaiters[jobId, default: []].append(waiter)
         return nil
     }
 
@@ -288,6 +285,7 @@ extension JobService {
         let waiters = resultWaiters.removeValue(forKey: id) ?? []
         lock.unlock()
         for waiter in waiters {
+            waiter.timeoutTask?.cancel()
             if let error {
                 waiter.continuation.resume(throwing: error)
             } else {

@@ -199,9 +199,27 @@ struct FaceDualTrackTests {
         #expect(try harness.clusters().map { $0.members?.count } == [2])
         _ = try await harness.analyze()
         #expect(harness.systemCalls == 1)
+        #expect(try await harness.service.analyze(
+            sessionId: harness.session, detectorPath: "", encoderPath: "", minPts: 3).status == "done")
+        #expect(harness.systemCalls == 1)
+        #expect(try harness.clusters().map { $0.members?.count } == [1, 1])
         try await harness.service.recluster(sessionId: harness.session, eps: 0.9, minPts: 3)
         #expect(harness.systemCalls == 1)
         #expect(try harness.clusters().map { $0.members?.count } == [1, 1])
+    }
+
+    @Test("System analysis clears observations for a missing photo without an analysis state")
+    func systemClearsMissingLegacyObservation() async throws {
+        let harness = try Fixture()
+        defer { try? FileManager.default.removeItem(atPath: harness.directory) }
+        #expect(try await harness.analyze().status == "done")
+        try harness.faces.deleteAnalysisStateByPhoto(sessionId: harness.session, photoId: "one")
+        try FileManager.default.removeItem(atPath: harness.paths[0])
+
+        #expect(try await harness.analyze().status == "done")
+        #expect(harness.systemCalls == 2)
+        #expect(try harness.faces.getObservations(harness.session).map(\.photoId) == ["two"])
+        #expect(try harness.clusters().map { $0.members?.count } == [1])
     }
 
     @Test("Automatic fallback replaces the whole model space and preserves confirmed identity")

@@ -68,9 +68,21 @@ public protocol MetadataMutationPort: Sendable {
         owned: [String: Set<MetadataMutationSource>],
         existingKeywords: [String]?
     ) async throws -> MetadataMutationResult?
+
+    func queueScopedKeywordDelta(
+        photo: PhotoLookupRow, expectedTarget: String, added: [String], removed: [String],
+        owned: [String: Set<MetadataMutationSource>], existingKeywords: [String]?
+    ) async throws -> WritebackKeywordReceipt?
 }
 
 public extension MetadataMutationPort {
+    func queueScopedKeywordDelta(
+        photo: PhotoLookupRow, expectedTarget: String, added: [String], removed: [String],
+        owned: [String: Set<MetadataMutationSource>], existingKeywords: [String]?
+    ) async throws -> WritebackKeywordReceipt? {
+        throw MetadataMutationError.unsupportedField("scoped_keywords_delta")
+    }
+
     func queuePhotoValues(
         sessionId: String,
         photoId: String,
@@ -195,7 +207,9 @@ public final class MetadataMutationService: MetadataMutationPort {
         photoId: String,
         values: [String: JSONValue],
         keywordsMode: MetadataKeywordWriteMode,
-        extraAttributes: [String: JSONValue] = [:]
+        extraAttributes: [String: JSONValue] = [:],
+        expectedTarget: String? = nil,
+        requireVisiblePhoto: PhotoLookupRow? = nil
     ) throws -> MetadataMutationResult {
         let resolved = try assetResolver.resolve(sessionId: sessionId, photoId: photoId)
         // 可写字段名集合的唯一真相源是 MetadataField（契约层枚举）；
@@ -211,6 +225,9 @@ public final class MetadataMutationService: MetadataMutationPort {
         }
         // 写目标是解析后的物理文件：sidecar = <photo>.xmp；内嵌 = 照片自身。
         let xmpPath = TSPath.normalize(target.path(resolved.filepath))
+        if let expectedTarget, xmpPath != expectedTarget {
+            throw GatherError.invalidParameter(field: "xmpPath", reason: "semantic keyword target changed")
+        }
         var attributes: [String: JSONValue] = [:]
         if let rating = values["rating"] { attributes["rating"] = rating }
         if let label = values["label"] { attributes["label"] = label }
@@ -260,7 +277,8 @@ public final class MetadataMutationService: MetadataMutationPort {
             sessionId: sessionId,
             attributes: attributes,
             keywords: keywords,
-            baseFingerprint: base
+            baseFingerprint: base,
+            requireVisiblePhoto: requireVisiblePhoto
         )
         // 落一条可审计的写目标类型；内嵌模式下 xmp_path 就是照片路径。
         if target.kind(resolved.filepath) == .embedded {
@@ -288,9 +306,37 @@ public final class MetadataMutationService: MetadataMutationPort {
         owned: [String: Set<MetadataMutationSource>],
         existingKeywords: [String]? = nil
     ) async throws -> MetadataMutationResult? {
+        try await enqueueDelta(
+            sessionId: sessionId, photoId: photoId, added: added, removed: removed,
+            owned: owned, existingKeywords: existingKeywords
+        )?.result
+    }
+
+    public func queueScopedKeywordDelta(
+        photo: PhotoLookupRow, expectedTarget: String, added: [String], removed: [String],
+        owned: [String: Set<MetadataMutationSource>], existingKeywords: [String]?
+    ) async throws -> WritebackKeywordReceipt? {
+        guard let queued = try await enqueueDelta(
+            sessionId: photo.sessionId, photoId: photo.id, added: added, removed: removed,
+            owned: owned, existingKeywords: existingKeywords,
+            expectedTarget: expectedTarget, requireVisiblePhoto: photo
+        ) else { return nil }
+        return WritebackKeywordReceipt(
+            photoId: photo.id, xmpPath: queued.result.xmpPath, added: queued.added,
+            removed: queued.removed, revision: queued.result.revision)
+    }
+
+    private func enqueueDelta(
+        sessionId: String, photoId: String, added: [String], removed: [String],
+        owned: [String: Set<MetadataMutationSource>], existingKeywords: [String]?,
+        expectedTarget: String? = nil, requireVisiblePhoto: PhotoLookupRow? = nil
+    ) async throws -> (result: MetadataMutationResult, added: [String], removed: [String])? {
         let resolved = try assetResolver.resolve(sessionId: sessionId, photoId: photoId)
         // 写目标是解析后的物理文件：sidecar = <photo>.xmp；内嵌 = 照片自身。
         let xmpPath = TSPath.normalize(target.path(resolved.filepath))
+        if let expectedTarget, xmpPath != expectedTarget {
+            throw GatherError.invalidParameter(field: "xmpPath", reason: "semantic keyword target changed")
+        }
         return try await chain.run(path: xmpPath) {
             let diskKeywords: [String]
             if let existingKeywords {
@@ -343,11 +389,13 @@ public final class MetadataMutationService: MetadataMutationPort {
                 .filter { !removedKeys.contains(KeywordNormalizer.fold($0)) }
             let cumulativeRemoved = KeywordNormalizer.unique(priorRemoved + plan.removed)
                 .filter { !addedKeys.contains(KeywordNormalizer.fold($0)) }
-            return try self.enqueueKeywordDelta(
+            let result = try self.enqueueKeywordDelta(
                 sessionId: sessionId,
                 photoId: pendingItem?.photoId ?? photoId,
                 plan: plan,
-                added: cumulativeAdded, removed: cumulativeRemoved)
+                added: cumulativeAdded, removed: cumulativeRemoved,
+                expectedTarget: expectedTarget, requireVisiblePhoto: requireVisiblePhoto)
+            return (result, plan.added, plan.removed)
         }
     }
 
@@ -358,7 +406,9 @@ public final class MetadataMutationService: MetadataMutationPort {
         photoId: String,
         plan: KeywordPlan,
         added: [String],
-        removed: [String]
+        removed: [String],
+        expectedTarget: String?,
+        requireVisiblePhoto: PhotoLookupRow?
     ) throws -> MetadataMutationResult {
         try enqueue(
             sessionId: sessionId,
@@ -368,7 +418,9 @@ public final class MetadataMutationService: MetadataMutationPort {
             extraAttributes: [
                 "keywords_added": .array(added.map { JSONValue.string($0) }),
                 "keywords_remove": .array(removed.map { JSONValue.string($0) }),
-            ]
+            ],
+            expectedTarget: expectedTarget,
+            requireVisiblePhoto: requireVisiblePhoto
         )
     }
 

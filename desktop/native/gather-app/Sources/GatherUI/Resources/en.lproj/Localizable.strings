@@ -1484,6 +1484,8 @@
 "数据库版本不受支持或已损坏。请将 ~/Library/Application Support/Gather/gather.sqlite 及 -wal/-shm 移走备份后重试。" = "The database is unsupported or damaged. Move ~/Library/Application Support/Gather/gather.sqlite and its -wal/-shm files aside as a backup, then try again.";
 "本次导出没有产生任何文件，请在导出结果中查看失败原因。" = "This export produced no files at all. See the export result for the failure details.";
 "源文件不存在" = "Source file is missing";
+"目标成片已存在但内容无法核验。请检查该文件后重试。" = "The destination image already exists and could not be verified. Check the file and try again.";
+"原片或导出范围已变化。请核对来源后重新导出。" = "The source files or export scope changed. Check the sources and start a new export.";
 "源文件不可读（权限或所在卷离线）" = "Source file is unreadable (permissions or the volume is offline)";
 "分组参数已变更，上面的分组来自旧参数；请重新聚类。" = "The grouping settings changed; the groups above were computed with the previous settings. Please recluster.";
 "目标照片在已加载范围之外，请用搜索缩小范围后再试。" = "The photo is beyond the loaded range; narrow the search and try again.";
@@ -1828,6 +1830,11 @@
 "只移动、不删除；文件可在会话目录的 _rejects 中找回。" = "Files are moved, never deleted; you can find them in the session's _rejects folder.";
 "移出" = "Move";
 "摄取到当前会话" = "Ingest into Current Session";
+"移动导入" = "Move on import";
+"移动源文件？" = "Move the source files?";
+"移动并登记" = "Move and register";
+"校验并登记后移除源文件。中断后可在任务中心按原计划续跑。" = "Source files are removed after verification and registration. Resume the original plan from the Jobs panel if interrupted.";
+"在任务中心重试可沿用原计划。" = "Retry from the Jobs panel to use the original plan.";
 "来源" = "Source";
 "目标文件夹" = "Destination Folder";
 "重命名模板" = "Rename Template";
@@ -2392,10 +2399,13 @@
 "可写回 %lld 个关键词 / %lld 张照片（已存在的不重复写）" = "%lld keywords over %lld photos (existing ones skipped)";
 "写回关键词…" = "Write Keywords…";
 "撤销本批…" = "Undo This Batch…";
-"写回是幂等的：同一张照片重复写不会重复加词；撤销只移除 AI 场景子树。" = "Writeback is idempotent: re-running never duplicates keywords; undo only removes the AI scene subtree.";
+"重复写回会保留已有关键词。撤销只移除上一批实际新增的词。" = "Existing keywords stay in place. Undo removes only the keywords added by the last batch.";
 "确认写回场景关键词？" = "Write scene keywords?";
 "确认撤销" = "Undo";
-"只移除 AI 场景标签这一棵子树下的关键词，不动人工/人脸/相似度来源的关键词。" = "Removes only keywords under the AI scene subtree; manual/face/similarity keywords are untouched.";
+"只撤销本批实际新增的场景关键词。" = "Remove only the scene keywords added by this batch.";
+"当前范围内未找到这张照片。请检查筛选条件后重试。" = "This photo is outside the current view. Check your filters and try again.";
+"回到挑片列表开头" = "Back to start";
+"回到图库开头" = "Back to gallery start";
 "会把场景标签写成层级关键词并进入交付链（XMP）。可整批撤销。" = "Writes scene tags as hierarchical keywords into the delivery chain (XMP). Can be undone as a batch.";
 "场景标签…" = "Scene Tags…";
 "按场景标签检索照片，或把 Vision 场景标签写成关键词" = "Search photos by scene tags, or write Vision scene tags as keywords";
@@ -2405,6 +2415,7 @@
 "没有需要新增的关键词（已全部写过，幂等）" = "Nothing to add - all keywords are already present (idempotent)";
 "将新增 %lld 个关键词，覆盖 %lld 张照片" = "Will add %lld keywords across %lld photos";
 "已撤销 %lld 个场景关键词" = "Removed %lld scene keywords";
+"已撤销 %lld 个场景关键词（%lld 张失败）" = "Removed %lld scene keywords (%lld photos failed)";
 "已写回 %lld 个关键词（%lld 张）" = "Wrote %lld keywords (%lld photos)";
 "已写回 %lld 个关键词（%lld 张，%lld 张失败）" = "Wrote %lld keywords (%lld photos, %lld failed)";
 

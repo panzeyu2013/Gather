@@ -2,8 +2,7 @@
 // 模型级初审的编排面（ModelReviewService.analyze）：缓存复用、失败不落库、
 // 分批进度、照片子集、取消与空会话。
 //
-// 刻意不触达 Vision：previewProvider 注入「直接抛错 / 命中缓存」两条路径，
-// 失败行在解码前返回，真实人脸/审美推理仍只在手动 opt-in 的 GATHER_MODEL_TESTS 覆盖。
+// 预览使用注入的失败结果或合成图片。真实人脸/审美数值由手动 opt-in 的 GATHER_MODEL_TESTS 覆盖。
 
 import Foundation
 import Testing
@@ -80,7 +79,36 @@ struct ModelReviewAnalysisTests {
         #expect(fixture.previewCalls.lock.withLock { fixture.previewCalls.count } == 2)
     }
 
-    @Test("指纹相同命中缓存：不重复解码；force 强制重算")
+    @Test("rejects obsolete model results after a same-asset reindex during preview")
+    func reindexDuringPreviewCannotRestoreOldModelReview() async throws {
+        let fixture = try makeFixture(photoIds: ["p1"])
+        defer { fixture.db.close() }
+        let db = fixture.db
+        let photoRepo = PhotoRepo(connection: db)
+        let png = try #require(Data(base64Encoded:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="))
+        try replaceIndexedAnalysisFixture(db, assetFileId: "af-p1", checksum: "original", mtimeMs: 100, dimension: 1)
+        let service = ModelReviewService(photoRepo: photoRepo, modelReviewRepo: fixture.repo,
+            faceBoxes: { _, _ in [] }, previewProvider: { _, _ in
+                try replaceIndexedAnalysisFixture(db, assetFileId: "af-p1", checksum: "replacement", mtimeMs: 200, dimension: 1)
+                return png
+            })
+
+        await #expect(throws: DBError.self) { try await service.analyze(sessionId: "s1") }
+        #expect(try fixture.repo.latest(photoIds: ["p1"]).isEmpty)
+        let current = try #require(photoRepo.getBySessionProjection(sessionId: "s1").first)
+        #expect(current.assetFileId == "af-p1")
+        #expect(current.checksum == "replacement")
+
+        let fresh = ModelReviewService(photoRepo: photoRepo, modelReviewRepo: fixture.repo,
+            faceBoxes: { _, _ in [] }, previewProvider: { _, _ in png })
+        let refreshed = try await fresh.analyze(sessionId: "s1")
+        #expect(refreshed.first?.status == .succeeded)
+        #expect(try fixture.repo.latest(photoIds: ["p1"])["p1"]?.fingerprint
+            == ModelReviewService.fingerprint(faces: [], dimensions: (1, 1), contentKey: "replacement"))
+    }
+
+    @Test("指纹相同命中缓存：不重复解码或落库；force 强制重算")
     func cachedResultIsReusedUnlessForced() async throws {
         let fixture = try makeFixture(photoIds: ["p1"])
         defer { fixture.db.close() }
@@ -99,18 +127,19 @@ struct ModelReviewAnalysisTests {
                 warningsJson: "[]", fingerprint: fingerprint,
                 updatedAt: "2026-01-01T00:00:00.000Z")],
             modelId: ModelReviewService.modelId, modelVersion: ModelReviewService.modelVersion)
+        let writesBeforeCacheHit = try #require(fixture.db.prepare("SELECT total_changes()").get([])?[0].intValue)
 
         let reused = try await fixture.service.analyze(sessionId: "s1")
         #expect(reused.count == 1)
         #expect(reused[0].status == .succeeded)
         #expect(reused[0].eyesOpenScore == 0.8)
         #expect(fixture.previewCalls.lock.withLock { fixture.previewCalls.count } == 0)
+        #expect(try fixture.db.prepare("SELECT total_changes()").get([])?[0].intValue == writesBeforeCacheHit)
 
         let forced = try await fixture.service.analyze(sessionId: "s1", force: true)
         #expect(forced[0].status == .failed, "force 必须跳过缓存重新解码")
         #expect(fixture.previewCalls.lock.withLock { fixture.previewCalls.count } == 1)
-        // 失败结果不覆盖已成功的缓存行；缓存命中会被重新落库（键序可能不同），
-        // 按值比较而不是比较 JSON 文本。
+        // 失败的强制重算仍应保留缓存中的成功结果。
         let stored = try #require(fixture.repo.latest(photoIds: ["p1"])["p1"]?.json)
         let decoded = try JSONDecoder().decode(ModelReviewResult.self, from: Data(stored.utf8))
         #expect(decoded == cached)

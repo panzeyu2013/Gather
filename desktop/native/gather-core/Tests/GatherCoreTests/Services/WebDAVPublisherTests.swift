@@ -182,6 +182,43 @@ struct WebDAVPublisherTests {
         }
     }
 
+    @Test("发布白名单保留精确路径、目录边界、Unicode 和严格下载规则")
+    func indexedPublishPrefixes() {
+        let paths = [
+            "exact.jpg", "other.jpg", "foo/thumbs/1.jpg", "foobar/thumbs/1.jpg",
+            "foo/large/1.jpg", "foo/index.html", "café/thumbs/2.jpg", "foo/\u{301}mark.html",
+        ]
+        let files = paths.map { WebDAVPublisher.LocalFile(local: $0, relative: $0) }
+        let prefixes = ["/foo/", "exact.jpg", "/cafe\u{301}//", "///"]
+        let normalized = prefixes.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
+        let expected = paths.filter { path in
+            normalized.contains { path == $0 || path.hasPrefix($0 + "/") }
+        }
+        let unrestricted = WebDAVPublisher.filesForPublishing(
+            files, includePrefixes: prefixes, strict: false, allowDownload: false)
+        #expect(unrestricted.map(\.relative) == expected)
+        let strict = WebDAVPublisher.filesForPublishing(
+            files, includePrefixes: prefixes, strict: true, allowDownload: false)
+        #expect(strict.map(\.relative) == expected.filter { !WebDAVPublisher.requiresDownload($0) })
+        #expect(!strict.map(\.relative).contains("foobar/thumbs/1.jpg"))
+    }
+
+    @Test("发布枚举排除解析后在所选目录之外的链接")
+    func collectFilesExcludesExternalLinks() throws {
+        let local = try makeTree()
+        let outside = try makeTree()
+        defer {
+            try? FileManager.default.removeItem(atPath: local)
+            try? FileManager.default.removeItem(atPath: outside)
+        }
+        let link = URL(fileURLWithPath: local).appendingPathComponent("external.jpg")
+        let target = URL(fileURLWithPath: outside).appendingPathComponent("thumbs/0001.jpg")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let files = try WebDAVPublisher.collectFiles(at: local)
+        #expect(files.map(\.relative) == ["index.html", "thumbs/0001.jpg"])
+        #expect(!files.map(\.local).contains(link.path))
+    }
+
     @Test("strict 发布：share.json 写失败即中止，不再上传校样/画廊（Wave4a-C1 fail-closed）")
     func shareManifestFailureAbortsUpload() async throws {
         let local = try makeTree()
@@ -274,7 +311,6 @@ struct WebDAVPublisherTests {
             to: URL(fileURLWithPath: local).appendingPathComponent("index.html"))
         let probe = FakeHeadProbe([
             WebDAVRemoteMetadata(status: 200, contentLength: 1),
-            WebDAVRemoteMetadata(status: 200, contentLength: 1),
         ])
         let transport = FakeWebDAVTransport([])
         let result = try await WebDAVPublisher(
@@ -283,6 +319,8 @@ struct WebDAVPublisherTests {
         #expect(result.isSuccess)
         #expect(result.uploaded == 1)
         #expect(result.skipped == 1)
+        let probed = await probe.urls
+        #expect(probed.map(\.path) == ["/dav/client/Wedding/thumbs/0001.jpg"])
         let requests = await transport.requests
         let puts = requests.filter { $0.method == .put }
         #expect(puts.count == 1)

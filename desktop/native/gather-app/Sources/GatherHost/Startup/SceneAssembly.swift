@@ -248,7 +248,13 @@ extension AppBootstrap {
         let reloadAcks = SessionReloadAckRepo(connection: runtime.db)
         let captureOneBridge = CaptureOneBridge(prepareReload: { sessionId in
             let batch = try reloadAcks.prepare(sessionId: sessionId)
-            return CaptureOneReloadPlan(targets: batch.photos) {
+            let targets = batch.photos
+            let bindingKey = CaptureOneHandoffDocument.bindingKey(sessionId: sessionId)
+            let documentBinding = UserDefaults.standard.string(forKey: bindingKey)
+            return CaptureOneReloadPlan(targets: targets, documentBinding: documentBinding) {
+                if !targets.isEmpty, UserDefaults.standard.string(forKey: bindingKey) != documentBinding {
+                    throw CaptureOneBridge.reloadContextChanged
+                }
                 guard try reloadAcks.acknowledge(batch) else {
                     throw CaptureOneBridgeError.scriptFailed(
                         "Delivery changed while Capture One was reloading. Reload the current batch.")

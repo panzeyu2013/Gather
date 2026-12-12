@@ -211,6 +211,30 @@ struct SemanticIndexSearchTests {
         #expect(outcome.hits.isEmpty)
     }
 
+    @Test("压缩向量检索保留旧行、Float 位模式和同分顺序")
+    func rankedCompressedVectorsMatchExpandedCosine() throws {
+        let store = FakeSemanticsStore()
+        let query: [Float] = [0.25, 0.75, 0x1p-24]
+        let vector: [Float] = [0.375, 0.625, 0x1p-24]
+        let label = SemanticLabel(label: "舞台", confidence: 0.8)
+        store.rows["seed"] = row(photoId: "seed", vector: query)
+        store.rows["b"] = row(photoId: "b", vector: vector, labels: [label])
+        var legacy = SemanticFeatureCodec.encode(vector)
+        legacy.append(0xff)
+        store.rows["a"] = PhotoSemanticsRow(
+            photoId: "a", sessionId: "s1", labelsJson: SemanticIndex.encodeLabels([label]),
+            feature: legacy, featureDim: 0, modelVersion: ImageSemanticsExtractor.modelVersion, computedAt: "t")
+        store.rows["wrongDim"] = row(photoId: "wrongDim", vector: [1])
+        store.rows["invalid"] = row(photoId: "invalid", vector: [.nan, 1, 1])
+
+        let result = try SemanticIndex(store: store).similar(to: "seed", sessionId: "s1", limit: 1)
+        #expect(result.scanned == 4)
+        #expect(result.skipped == 1)
+        #expect(result.hits.map(\.photoId) == ["a"])
+        #expect(result.hits.first?.labels == [label])
+        #expect(result.hits.first?.similarity?.bitPattern == SemanticIndex.cosine(query, vector).bitPattern)
+    }
+
     @Test("没有向量时给出原因而不是抛错")
     func unavailableReason() throws {
         let store = FakeSemanticsStore()
@@ -250,6 +274,42 @@ struct SemanticIndexSearchTests {
         let empty = try index.search(sessionId: "s1", labels: ["  "], limit: 10)
         #expect(empty.hits.isEmpty)
         #expect(empty.unavailableReason != nil)
+    }
+
+    @Test("标签排序、重复命中、Unicode 和 Jaccard 下限")
+    func ranksLabelsWithoutLosingLegacyMatches() throws {
+        let store = FakeSemanticsStore()
+        let vector = SemanticFeatureCodec.encode([1, 0, 0])
+        let labels = [
+            ("a", [SemanticLabel(label: "LEMON_YELLOW", confidence: 0.2),
+                   SemanticLabel(label: "Portrait", confidence: 0.9),
+                   SemanticLabel(label: "lemon yellow", confidence: 0.6)]),
+            ("b", [SemanticLabel(label: "lemon_yellow", confidence: 0.95)]),
+            ("c", [SemanticLabel(label: "Cafe\u{0301}_terrace", confidence: 0.9)])
+        ]
+        let inserts = try labels.map { id, labels in
+            PhotoSemanticsInsert(
+                photoId: id, sessionId: "s1",
+                labelsJson: String(decoding: try JSONEncoder().encode(labels), as: UTF8.self),
+                feature: vector, featureDim: 3, modelVersion: ImageSemanticsExtractor.modelVersion, computedAt: "t")
+        }
+        try store.upsert(inserts + [
+            PhotoSemanticsInsert(
+                photoId: "d", sessionId: "s1", labelsJson: "[{\"label\":\"lemon yellow\",\"confidence\":false}]",
+                feature: vector, featureDim: 3, modelVersion: ImageSemanticsExtractor.modelVersion, computedAt: "t")
+        ])
+        let index = SemanticIndex(store: store)
+        let result = try index.search(sessionId: "s1", labels: [" LEMON yellow "], limit: 1)
+        let hit = try #require(result.hits.first)
+        #expect(hit.photoId == "a")
+        #expect(hit.labels.map(\.label) == ["Portrait", "lemon yellow", "LEMON_YELLOW"])
+        #expect(hit.matchedLabels == ["lemon yellow", "LEMON_YELLOW"])
+        #expect(result.scanned == 4)
+        #expect(result.skipped == 0)
+        #expect(try index.search(sessionId: "s1", labels: ["lemon yellow"], minJaccard: 0.75)
+            .hits.map(\.photoId) == ["b"])
+        #expect(try index.search(sessionId: "s1", labels: ["CAFÉ"]).hits.map(\.photoId) == ["c"])
+        #expect(try index.search(sessionId: "s1", labels: ["lemon yellow"], minJaccard: .nan).hits.isEmpty)
     }
 
     @Test("场景分组：标签 Jaccard 与 embedding 两条依据")

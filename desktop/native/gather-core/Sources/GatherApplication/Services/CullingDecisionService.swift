@@ -72,6 +72,7 @@ public final class CullingDecisionService {
     /// 任何 filt/sort/scope 变化都会换 key；mutation 后的 reset 也走 cursor=nil 重算。
     static let pageTotalTTLSeconds: TimeInterval = 30
     static let pageTotalCacheMax = 16
+    let pageTotalCacheLock = NSLock()
     var pageTotalCache: [String: (total: Int, at: Date)] = [:]
 
     /// TS: culling.ipc.ts 的 limit 校验区间。

@@ -32,14 +32,17 @@ public final class IngestService: @unchecked Sendable {
         self.exif = exif
     }
 
-    /// 目标是否在根目录内：**解析 symlink 后**再做前缀比较（计划与 execute 前各查一次，
-    /// 防止计划后有人在目的地里建 symlink 把写入带出根目录）。
+    /// Resolve existing ancestors on both sides before comparing a possibly
+    /// unwritten output with its root.
     static func isWithin(_ path: String, root: String) -> Bool {
-        // 目的地可能有 symlink 子目录：解析后再做前缀比较，避免写到根外。
-        let target = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
-        let base = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
-        guard !base.isEmpty else { return false }
-        return target.hasPrefix(base + "/")
+        guard !root.isEmpty else { return false }
+        do {
+            let target = try MoveJournal.canonicalPath(path)
+            let base = try MoveJournal.canonicalPath(root)
+            return target != base && target.hasPrefix(base == "/" ? base : base + "/")
+        } catch {
+            return false
+        }
     }
 
     public enum IngestError: Error, Equatable, CustomStringConvertible, CodedError {

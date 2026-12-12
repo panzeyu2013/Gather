@@ -8,11 +8,16 @@ public struct PhotoLookupRow: Equatable, Sendable {
     public let id: String
     public let sessionId: String
     public let filepath: String
+    public let archivedAt: String?
+    public let status: String
 
-    public init(id: String, sessionId: String, filepath: String) {
+    public init(id: String, sessionId: String, filepath: String,
+                archivedAt: String? = nil, status: String = "") {
         self.id = id
         self.sessionId = sessionId
         self.filepath = filepath
+        self.archivedAt = archivedAt
+        self.status = status
     }
 }
 
@@ -62,9 +67,8 @@ public struct PhotoReportRow: Equatable, Sendable {
 /// #6 S4 前置：加 Sendable——MetadataAttributeWriter 是 Sendable 结构体。
 /// 唯一实现 PhotoRepo 只有 connection 一个存储属性（DBConnection 已是 @unchecked Sendable），
 /// 因此可以隐式满足，不需要新增 @unchecked 标注。
-public protocol PhotoRepository: Sendable {
+public protocol PhotoRepository: PhotoReadStore, Sendable {
     func getBySession(sessionId: String) throws -> [PhotoRow]
-    func getBySessionProjection(sessionId: String) throws -> [PhotoProjectionRow]
     /// 物理行分页。默认 **visibleOnly = true**（面向用户的列表必须过滤归档件）；
     /// 只有"按行做数据维护"的路径（checksum 回填：归档件也要补校验和）才传 false。
     func getBySessionPage(
@@ -91,6 +95,8 @@ public protocol PhotoRepository: Sendable {
     func countByStatus(sessionId: String, status: String) throws -> Int
     /// MetadataService：分块 IN 查询（800/块）。
     func getLookupByIds(_ photoIds: [String]) throws -> [PhotoLookupRow]
+    /// 索引扫描后的路径与状态核对，保留会话的导入顺序。
+    func getBySessionLookup(sessionId: String) throws -> [PhotoLookupRow]
     /// ExportService.session_summary 报告。
     func reportRows(sessionId: String) throws -> [PhotoReportRow]
     /// Wave2（task-15）：跨会话导入去重 —— 全库已知校验和的照片指纹。
@@ -99,6 +105,13 @@ public protocol PhotoRepository: Sendable {
 }
 
 public extension PhotoRepository {
+    func getBySessionLookup(sessionId: String) throws -> [PhotoLookupRow] {
+        try getBySessionProjection(sessionId: sessionId).map {
+            PhotoLookupRow(id: $0.id, sessionId: $0.sessionId, filepath: $0.filepath,
+                           archivedAt: $0.archivedAt, status: $0.status)
+        }
+    }
+
     func getBySessionPage(sessionId: String) throws -> [PhotoPageRow] {
         try getBySessionPage(sessionId: sessionId, afterRowId: nil, limit: 200, visibleOnly: true)
     }

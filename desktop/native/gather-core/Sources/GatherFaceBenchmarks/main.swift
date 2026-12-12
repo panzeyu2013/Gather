@@ -130,21 +130,20 @@ func run() async throws {
     guard !photos.isEmpty else { throw NSError(domain: "Benchmark", code: 4, userInfo: [NSLocalizedDescriptionKey: "No supported photos found"]) }
     let sfaceModel = try FaceEmbeddingModelFactory.make(modelPath: "", modelVersion: "")
     let oldModel = VisionFeaturePrintEmbedder()
+    let buffers = FaceVisionBuffers()
     var baseline: [Sample] = [], sface: [Sample] = [], runs: [PhotoRun] = [], failures: [String] = []
     for (index, input) in photos.enumerated() {
         let (relative, photo) = input
         autoreleasepool {
             do {
                 let started = Date()
-                let preview = try RAWDecoder.getPreview(path: photo.path, maxDimension: 2048)
+                let input = try FaceInferenceInput.decodeOrientedPixels(path: photo.path, maxDimension: 2048)
                 let decoded = Date()
-                guard let source = CGImageSourceCreateWithData(preview.buffer as CFData, nil),
-                      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw NSError(domain: "Benchmark", code: 5) }
                 let oldStart = Date()
-                let old = try FaceEncoder.encodeFacesDetailed(in: image, embedder: oldModel)
+                let old = try input.encodeFaces(embedder: oldModel, buffers: buffers)
                 let oldTime = Date().timeIntervalSince(oldStart)
                 let newStart = Date()
-                let new = try FaceEncoder.encodeFacesDetailed(in: image, embedder: sfaceModel)
+                let new = try input.encodeFaces(embedder: sfaceModel, buffers: buffers)
                 let newTime = Date().timeIntervalSince(newStart)
                 for face in old.faces {
                     baseline.append(Sample(id: baseline.count, photo: relative, bbox: face.bbox,
@@ -156,11 +155,13 @@ func run() async throws {
                     sface.append(Sample(id: id, photo: relative, bbox: face.bbox,
                         quality: face.quality, aligned: face.aligned, embedding: face.embedding,
                         detectionSource: face.detectionSource))
-                    let b = face.bbox
-                    let rectangle = CGRect(x: b[0] * Double(image.width), y: b[1] * Double(image.height),
-                        width: b[2] * Double(image.width), height: b[3] * Double(image.height)).integral
-                    if let crop = image.cropping(to: rectangle) {
-                        try writeJPEG(crop, to: output.appendingPathComponent("faces/\(id).jpg"))
+                    if case .orientedPixels(let image, _) = input {
+                        let b = face.bbox
+                        let rectangle = CGRect(x: b[0] * Double(image.width), y: b[1] * Double(image.height),
+                            width: b[2] * Double(image.width), height: b[3] * Double(image.height)).integral
+                        if let crop = image.cropping(to: rectangle) {
+                            try writeJPEG(crop, to: output.appendingPathComponent("faces/\(id).jpg"))
+                        }
                     }
                 }
                 runs.append(PhotoRun(photo: relative, decodeSeconds: decoded.timeIntervalSince(started),
@@ -297,12 +298,13 @@ func runFusionBenchmark(
     var samples: [Sample] = []
     var failedPhotos: [String] = []
     var failures = 0
+    let buffers = FaceVisionBuffers()
     for asset in assets {
         do {
             try autoreleasepool {
-                let preview = try RAWDecoder.getPreview(path: asset.path, maxDimension: 2048)
-                let result = try FaceEncoder.encodeFacesDetailed(
-                    in: preview.buffer, embedder: embedder, systemFaces: hints[asset.photoId] ?? [])
+                let input = try FaceInferenceInput.decodeOrientedPixels(path: asset.path, maxDimension: 2048)
+                let result = try input.encodeFaces(
+                    embedder: embedder, systemFaces: hints[asset.photoId] ?? [], buffers: buffers)
                 failures += result.encodeFailures
                 for face in result.faces {
                     samples.append(Sample(

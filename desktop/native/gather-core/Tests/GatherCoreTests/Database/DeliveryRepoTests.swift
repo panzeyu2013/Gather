@@ -915,7 +915,7 @@ struct DeliveryRepoTests {
         let deliveryColumns = [
             "updated_at", "status", "id", "revision", "target_kind", "xmp_path", "photo_path",
             "base_fingerprint", "base_values_json", "backup_path", "error_message",
-            "attempt_count", "lease_owner", "heartbeat_at", "created_at",
+            "attempt_count", "lease_owner", "heartbeat_at", "created_at", "original_target_absent",
         ]
         let deliveryRow = try #require(try db.prepare(
             "SELECT " + deliveryColumns.joined(separator: ", ") + " FROM deliveries WHERE xmp_path = ?"

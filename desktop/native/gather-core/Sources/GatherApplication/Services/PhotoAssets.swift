@@ -21,18 +21,21 @@ public enum PhotoAssets {
     /// 每组合并：key = asset_id ?? "photo:<id>"，组内优先 RAW 变体，否则首项。
     /// 保留 photos 的导入顺序（各组按首次出现顺序）。
     public static func collapse<T: PhotoAssetCandidate>(_ photos: [T]) -> [T] {
-        var groups: [String: [T]] = [:]
-        var order: [String] = []
+        var positions: [String: Int] = [:]
+        var representatives: [T] = []
         for photo in photos {
             let key = photo.assetId ?? "photo:\(photo.id)"
-            if groups[key] == nil { order.append(key) }
-            groups[key, default: []].append(photo)
+            if let position = positions[key] {
+                if rawExtensions.contains(extensionName(of: photo.filename)),
+                   !rawExtensions.contains(extensionName(of: representatives[position].filename)) {
+                    representatives[position] = photo
+                }
+            } else {
+                positions[key] = representatives.count
+                representatives.append(photo)
+            }
         }
-        return order.compactMap { key in
-            guard let variants = groups[key] else { return nil }
-            return variants.first(where: { rawExtensions.contains(extensionName(of: $0.filename)) })
-                ?? variants.first
-        }
+        return representatives
     }
 }
 

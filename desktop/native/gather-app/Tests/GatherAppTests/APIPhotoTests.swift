@@ -161,6 +161,79 @@ struct APIPhotoTests {
         }
     }
 
+    @Test("图库可直接定位旧分页范围之外的折叠变体，继续分页并保留当前查询")
+    @MainActor func gallerySeekFindsFilteredVariantBeyondOldLimit() async throws {
+        let fixture = try PhotoAPIFixture()
+        let session = try fixture.makeSession()
+        _ = try fixture.db.prepare("""
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 10501)
+            INSERT INTO photos (id, session_id, filepath, filename, archived_at, created_at, updated_at)
+            SELECT 'p' || i, ?, '/p' || i || '.jpg',
+                   CASE WHEN i = 10501 THEN 'outside.jpg' ELSE 'wanted' || i || '.jpg' END,
+                   CASE WHEN i = 10299 THEN '2026-01-01' END, '2026-01-01', '2026-01-01'
+            FROM n
+            """).run([.text(session)])
+        _ = try fixture.db.exec("""
+            INSERT INTO assets (id, created_at, updated_at) VALUES ('seek-pair', '2026-01-01', '2026-01-01');
+            INSERT INTO asset_files (id, normalized_path, filename, created_at, updated_at)
+            VALUES ('seek-raw-file', '/seek.nef', 'seek.nef', '2026-01-01', '2026-01-01');
+            INSERT INTO asset_members (asset_id, file_id, member_role) VALUES ('seek-pair', 'seek-raw-file', 'raw');
+            UPDATE photos SET asset_id = 'seek-pair' WHERE id = 'p10300';
+            """)
+        _ = try fixture.db.prepare("""
+            INSERT INTO photos (id, session_id, filepath, filename, asset_id, asset_file_id, created_at, updated_at)
+            VALUES ('seek-raw', ?, '/seek.nef', 'seek.nef', 'seek-pair', 'seek-raw-file', '2026-01-01', '2026-01-01')
+            """).run([.text(session)])
+        let criteria = FilterGroup(logic: .and, conditions: [
+            .rule(FilterRule(field: "filename", operator: .startsWith, value: .string("wanted"))),
+        ])
+        let collapsedPage = try await fixture.photoAPI.page(PhotoPageQuery(
+            sessionId: session, limit: 1, criteria: criteria, startAtPhotoId: "p10300"))
+        #expect(collapsedPage.rows.map(\.id) == ["seek-raw"])
+        #expect(collapsedPage.rows.first?.variants?.contains { $0.photoId == "p10300" } == true)
+        let reverse = try await fixture.photoAPI.page(PhotoPageQuery(
+            sessionId: session, limit: 2, sortOrder: "desc", startAtPhotoId: "p10300"))
+        let reverseContinuation = try await fixture.photoAPI.page(PhotoPageQuery(
+            sessionId: session, limit: 1, afterFirstRowid: reverse.cursor, sortOrder: "desc"))
+        #expect(reverse.rows.map(\.id) == ["seek-raw", "p10298"])
+        #expect(reverseContinuation.rows.map(\.id) == ["p10297"])
+
+        let vm = GalleryViewModel(
+            sessionId: session, provider: EmptyGalleryProvider(), job: LiveJobAPI(jobService: fixture.jobService),
+            photo: fixture.photoAPI)
+        vm.rules = criteria
+        await vm.reload()
+        let activeCriteria = vm.activeCriteria
+        #expect(vm.loadedPhotos.first?.id == "p1")
+        vm.stackFolds = StackFoldIndex(folds: [
+            StackFold(stackId: "stack", coverPhotoId: "p10301", photoIds: ["p10300", "p10301"]),
+        ])
+        let outcome = await vm.locatePendingPhoto(photoId: "missing-id", photoPath: "/p10300.jpg")
+        #expect(outcome == .found)
+        #expect(vm.windowStartPhotoId == "p10300")
+        #expect(vm.expandVariants)
+        #expect(vm.activeCriteria == activeCriteria)
+        #expect(vm.filteredPhotoIdSet.contains("p10300"))
+        #expect(!vm.filteredPhotoIdSet.contains("p10301"))
+        #expect(!vm.loadedPhotoIdSet.contains("p1"))
+        #expect(vm.loadedPhotos.count == 201)
+
+        await vm.loadMoreIfNeeded()
+        #expect(vm.loadedPhotoIdSet.contains("p10500"))
+        #expect(vm.loadedPhotoIdSet.count == vm.loadedPhotos.count)
+        for id in ["p10299", "p10501"] {
+            let excluded = await vm.locatePendingPhoto(photoId: id, photoPath: nil)
+            #expect(excluded == .notFound)
+            #expect(vm.windowStartPhotoId == "p10300")
+        }
+        await vm.refreshOnEvent()
+        #expect(vm.windowStartPhotoId == "p10300")
+        #expect(vm.filteredPhotoIdSet.contains("p10300"))
+        await vm.reload()
+        #expect(vm.windowStartPhotoId == nil)
+        #expect(vm.loadedPhotos.first?.id == "p1")
+    }
+
     @Test("photo.search / suggestions：全局投影与 total")
     func photoSearchAndSuggestions() async throws {
         let fixture = try PhotoAPIFixture()
@@ -183,6 +256,19 @@ struct APIPhotoTests {
         )
         #expect(scoped.photos.count == 2)
         #expect(scoped.total == 2)
+
+        let second = try await fixture.photoAPI.search(
+            try PhotoQuery(criteria: criteria, sessionId: sessionId, sortBy: "filename",
+                           sortOrder: "asc", limit: 1, offset: 1)
+        )
+        #expect(second.photos.map(\.filename) == ["b.png"])
+        #expect(second.total == 2)
+
+        let pastEnd = try await fixture.photoAPI.search(
+            try PhotoQuery(criteria: criteria, sessionId: sessionId, limit: 1, offset: 2)
+        )
+        #expect(pastEnd.photos.isEmpty)
+        #expect(pastEnd.total == 2)
 
         let suggestions = try await fixture.photoAPI.suggestions(
             try PhotoSuggestionQuery(sessionId: sessionId, keyword: "Ca")
@@ -429,5 +515,75 @@ struct APIPhotoTests {
         let offline = try await fixture.photoAPI.select(
             PhotoSelectionQuery(sessionId: sessionId, filter: .offline, limit: 10))
         #expect(offline.ids.count == 1)
+
+        let full = try await fixture.photoAPI.select(PhotoSelectionQuery(sessionId: sessionId, limit: 2))
+        let limited = try await fixture.photoAPI.select(PhotoSelectionQuery(sessionId: sessionId, limit: 1))
+        #expect(full.ids == byName.ids + offline.ids)
+        #expect(!full.truncated)
+        #expect(limited.ids == byName.ids)
+        #expect(limited.idsHash == byName.idsHash)
+        #expect(limited.truncated)
+    }
+
+    @Test("图库筛选后全选使用 20,000 张上限并排除归档")
+    func gallerySelectionUsesSelectionLimit() async throws {
+        let fixture = try PhotoAPIFixture()
+        let session = try fixture.makeSession()
+        _ = try fixture.db.prepare("""
+            WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 20003)
+            INSERT INTO photos (id, session_id, filepath, filename, archived_at, created_at, updated_at)
+            SELECT 'p' || n, ?, '/p' || n || '.jpg',
+                   CASE WHEN n <= 20002 THEN 'wanted' ELSE 'other' END || n || '.jpg',
+                   CASE WHEN n = 2 THEN '2026-01-01' END, '2026-01-01', '2026-01-01'
+            FROM seq
+            """).run([.text(session)])
+        let criteria = FilterGroup(logic: .and, conditions: [
+            .rule(FilterRule(field: "filename", operator: .startsWith, value: .string("wanted"))),
+        ])
+        let first = try await fixture.photoAPI.select(PhotoSelectionQuery(
+            sessionId: session, limit: 501, criteria: criteria, expandVariants: false))
+        #expect(first.ids.count == 501)
+        #expect(first.truncated)
+
+        let input = try PhotoSelectionQuery(sessionId: session, criteria: criteria, expandVariants: false)
+        let capped = try await fixture.photoAPI.select(input)
+        #expect(capped.ids.count == 20_000)
+        #expect(capped.ids.last == "p20001")
+        #expect(!capped.ids.contains("p2"))
+        #expect(capped.truncated)
+        _ = try fixture.db.prepare("UPDATE photos SET archived_at = '2026-01-02' WHERE id = 'p20002'").run([])
+        let exact = try await fixture.photoAPI.select(input)
+        #expect(exact.ids == capped.ids)
+        #expect(exact.idsHash == capped.idsHash)
+        #expect(!exact.truncated)
+    }
+
+    @Test("图库全选与网格一致，匹配 JPEG 时使用可见 RAW 代表或展开变体")
+    func gallerySelectionFollowsVisibleVariants() async throws {
+        let fixture = try PhotoAPIFixture()
+        let session = try fixture.makeSession()
+        _ = try fixture.db.exec("""
+            INSERT INTO assets (id, created_at, updated_at) VALUES ('pair', '2026-01-01', '2026-01-01');
+            INSERT INTO asset_files (id, normalized_path, filename, created_at, updated_at)
+            VALUES ('raw-file', '/raw.nef', 'raw.nef', '2026-01-01', '2026-01-01');
+            INSERT INTO asset_members (asset_id, file_id, member_role) VALUES ('pair', 'raw-file', 'raw');
+            """)
+        _ = try fixture.db.prepare("""
+            INSERT INTO photos (id, session_id, filepath, filename, asset_id, asset_file_id, created_at, updated_at)
+            VALUES ('jpg', ?, '/selected.jpg', 'selected.jpg', 'pair', NULL, '2026-01-01', '2026-01-01'),
+                   ('raw', ?, '/raw.nef', 'raw.nef', 'pair', 'raw-file', '2026-01-01', '2026-01-01')
+            """).run([.text(session), .text(session)])
+        let criteria = FilterGroup(logic: .and, conditions: [
+            .rule(FilterRule(field: "filename", operator: .eq, value: .string("selected.jpg"))),
+        ])
+        for (expand, expected) in [(false, ["raw"]), (true, ["jpg", "raw"])] {
+            let grid = try await fixture.photoAPI.page(PhotoPageQuery(
+                sessionId: session, expandVariants: expand, criteria: criteria))
+            let selection = try await fixture.photoAPI.select(PhotoSelectionQuery(
+                sessionId: session, criteria: criteria, expandVariants: expand))
+            #expect(grid.rows.map(\.id) == expected)
+            #expect(selection.ids == expected)
+            #expect(!selection.truncated)
+        }
     }
 }

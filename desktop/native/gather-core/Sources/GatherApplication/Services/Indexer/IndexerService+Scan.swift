@@ -29,16 +29,16 @@ extension IndexerService {
             context: context).result
     }
 
-    /// Returns canonical paths for a complete explicit scan so the workflow can
-    /// refresh just those photos. A nil set retains the session-wide refresh.
+    /// A complete explicit scan returns coverage for the metadata stage.
+    /// Nil retains the session-wide refresh for a full or incomplete scan.
     func scanSession(
         sessionId: String,
         scope: MetadataScanScope,
         context: JobRunContext?
-    ) async throws -> (result: IndexScanResult, metadataPaths: Set<String>?) {
+    ) async throws -> (result: IndexScanResult, coverage: IndexMetadataCoverage?) {
         let session = try self.sessionRepo.get(id: sessionId)
         guard let session else { throw IndexerServiceError.sessionNotFound }
-        var existing = try self.photoRepo.getBySessionProjection(sessionId: sessionId)
+        let photos = try self.photoRepo.getBySessionProjection(sessionId: sessionId)
         let requestedPaths: [String]?
         switch scope {
         case .directory:
@@ -46,7 +46,7 @@ extension IndexerService {
         case .paths(let paths):
             requestedPaths = paths
         case .workspace:
-            requestedPaths = session.sourcePath.isEmpty ? existing.map(\.filepath) : nil
+            requestedPaths = session.sourcePath.isEmpty ? photos.map(\.filepath) : nil
         }
         // 扫描范围由调用方显式指定：
         //   requestedPaths == nil → 目录作用域：以 session.source_path 为根递归全树。
@@ -71,7 +71,7 @@ extension IndexerService {
             // source_path 为空（单文件/跨目录导入）时无法证明缓存根与会话照片
             // 不相交：宁可不清扫，也绝不能 DELETE 库行。
             guard let sessionRoot else { return false }
-            let overlaps = ScanPath.isWithin(candidate: sessionRoot, root: cacheRoot)
+            let overlaps = Self.isWithinCanonicalPath(sessionRoot, root: cacheRoot)
             if overlaps {
                 GatherLogger.log(
                     "metadata.scan: ignore unsafe cache root \(cacheRoot) (contains session root)",
@@ -83,30 +83,28 @@ extension IndexerService {
         /// 首见者即最早导入的行，与迁移的「保留 rowid 最小者」一致）；重复键单独
         /// 收集、随后显式上报。绝不会像旧实现那样用
         /// Dictionary(uniqueKeysWithValues:) 在脏数据上 trap。
-        func reduceByNormalizedPath(_ photos: [PhotoProjectionRow]) -> (
-            byPath: [String: PhotoProjectionRow], duplicates: Set<String>
+        func reduceByNormalizedPath(_ photos: [(photo: PhotoProjectionRow, path: String)]) -> (
+            byPath: [String: Int], duplicates: Set<String>
         ) {
-            var byPath: [String: PhotoProjectionRow] = [:]
+            var byPath: [String: Int] = [:]
+            byPath.reserveCapacity(photos.count)
             var duplicates: Set<String> = []
-            for photo in photos {
-                let key = ScanPath.canonical(photo.filepath)
-                if byPath[key] == nil {
-                    byPath[key] = photo
-                } else {
-                    duplicates.insert(key)
-                }
+            for (index, row) in photos.enumerated() {
+                guard let first = byPath.updateValue(index, forKey: row.path) else { continue }
+                byPath[row.path] = first
+                duplicates.insert(row.path)
             }
             return (byPath, duplicates)
         }
 
+        var existing = photos.map { (photo: $0, path: ScanPath.canonical($0.filepath)) }
         var (existingByPath, duplicatePathKeys) = reduceByNormalizedPath(existing)
         // 生成缓存目录内的存量照片（缓存清扫）：事务内删除照片行 + 孤儿资产行。
-        // 复用上一步的归一化键做归属判断，避免逐照片二次 realpath。
-        let generatedCachePhotos = existingByPath
-            .filter { entry in
-                excludedRoots.contains { ScanPath.isWithin(candidate: entry.key, root: $0) }
+        let generatedCachePhotos: [PhotoProjectionRow] = excludedRoots.isEmpty ? [] :
+            existingByPath.values.compactMap { index in
+                let row = existing[index]
+                return excludedRoots.contains { Self.isWithinCanonicalPath(row.path, root: $0) } ? row.photo : nil
             }
-            .map { $0.value }
         if !generatedCachePhotos.isEmpty {
             let photoIds = generatedCachePhotos.map(\.id)
             let fileIds = generatedCachePhotos.compactMap(\.assetFileId)
@@ -122,17 +120,14 @@ extension IndexerService {
                 try self.indexer.pruneOrphanAssets(fileIds: fileIds)
             }
             let removedIds = Set(photoIds)
-            existing = existing.filter { !removedIds.contains($0.id) }
+            existing.removeAll { removedIds.contains($0.photo.id) }
             (existingByPath, duplicatePathKeys) = reduceByNormalizedPath(existing)
         }
-        var fileStats: [String: (id: String, fileSize: Int64, fileMtimeMs: Double, checksum: String)] = [:]
-        for row in try self.indexer.fileStats(sessionId: sessionId) {
-            fileStats[row.id] = (
-                id: row.id,
-                fileSize: row.fileSize,
-                fileMtimeMs: row.fileMtimeMs,
-                checksum: row.checksum
-            )
+        func indexedFileStats(assetFileIds: Set<String>? = nil) throws -> [String: AssetFileStatRow] {
+            let rows = try assetFileIds.map {
+                try self.indexer.fileStats(sessionId: sessionId, assetFileIds: $0)
+            } ?? self.indexer.fileStats(sessionId: sessionId)
+            return Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         }
 
         var discoveredSet = Set<String>()
@@ -161,18 +156,19 @@ extension IndexerService {
         var missing: [PhotoProjectionRow] = []
 
         /// TS: scanBatch —— 一批文件的 stat/尺寸/checksum（并发 4）+ 单事务提交。
-        let scanBatch: ([String]) async throws -> Void = { filepaths in
-            // batchAsync 的 worker 子任务（@Sendable）只读下面两个映射；它们在本
+        let scanBatch: ([ScanFile], [String: AssetFileStatRow]) async throws -> Void = { files, fileStats in
+            // batchAsync 的 worker 子任务（@Sendable）只读下面的快照；它们在本
             // 批次入口冻结为局部 let（构造后已无写者），避免并发闭包捕获 var。
             let existingByPathSnapshot = existingByPath
-            let fileStatsSnapshot = fileStats
+            let existingSnapshot = existing
             try context?.throwIfCancelled()
             // 懒校验模式：新/变文件只记尺寸，checksum 交给后台 checksum.backfill。
             // 方言保持原样（!= "false"，不是 == "1"）：存量库里的 "0"/"true"/"false"
             // 都会走这条判断，归一化属于独立决策（会翻存量语义），本轮不动。
             let lazyChecksum = self.settings.string(.lazyChecksum).lowercased() != "false"
-            let results = try await batchAsync(filepaths, concurrency: Self.scanBatchConcurrency) { filepath -> BatchOutcome in
-                let normalized = ScanPath.canonical(filepath)
+            let results = try await batchAsync(files, concurrency: Self.scanBatchConcurrency) { file -> BatchOutcome in
+                let filepath = file.path
+                let normalized = file.normalized
                 // stat 先行：目录列举与 stat 之间消失的文件不得进入 discoveredSet，
                 // 否则末段永远不会把它对账为 missing（ghost photo）。
                 let source: FileStat
@@ -181,7 +177,7 @@ extension IndexerService {
                 } catch {
                     return BatchOutcome(normalized: normalized, item: .missing)
                 }
-                guard let photo = existingByPathSnapshot[normalized] else {
+                guard let photoIndex = existingByPathSnapshot[normalized] else {
                     do {
                         let dimensions = try self.getDimensions(filepath)
                         let checksum = lazyChecksum ? "" : try self.fileHasher(filepath)
@@ -194,7 +190,8 @@ extension IndexerService {
                         return BatchOutcome(normalized: normalized, item: .failed(filepath: filepath))
                     }
                 }
-                let indexed = photo.assetFileId.flatMap { fileStatsSnapshot[$0] }
+                let photo = existingSnapshot[photoIndex].photo
+                let indexed = photo.assetFileId.flatMap { fileStats[$0] }
                 // 仅当基线证明文件确实变化才算 content-changed：无 asset_files
                 // 行时用照片自身的索引 stat（checksum_file_size/mtime）作基线，
                 // 否则每次重扫都 bump index_seq（TS 注释原话）。
@@ -378,7 +375,7 @@ extension IndexerService {
                 // 展开（符号链接目录不进入递归，与全树遍历同一规则）；文件条目
                 // 按受支持扩展名过滤；缺失/不支持的条目只登记覆盖集，留给末段
                 // 对账为 missing / 直接忽略。
-                var candidates: [String] = []
+                var candidates: [ScanFile] = []
                 // 显式集合的入口规则（与 nil 分支同一错误语义）：
                 //   ① 每个条目都做禁根校验 —— 混合选择「目录 + 文件」时用户同样
                 //      可能把 home 或 / 传进来，绝不允许照递归；
@@ -413,7 +410,7 @@ extension IndexerService {
                 var queue = scanRoots
                 while let filepath = queue.popLast() {
                     guard requestedCoverage.insert(filepath).inserted else { continue }
-                    if excludedRoots.contains(where: { ScanPath.isWithin(candidate: filepath, root: $0) }) { continue }
+                    if excludedRoots.contains(where: { Self.isWithinCanonicalPath(filepath, root: $0) }) { continue }
                     if ScanPath.isDirectory(filepath) {
                         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: filepath) else {
                             readAllRequestedDirectories = false
@@ -433,17 +430,23 @@ extension IndexerService {
                     // stat 失败（列举与 stat 之间消失）不得进入 discoveredSet，
                     // 否则末段永远不会把它对账为 missing（ghost photo）。
                     if (try? self.stat(filepath))?.isFile == true {
-                        candidates.append(filepath)
+                        candidates.append(ScanFile(path: filepath, normalized: filepath))
                         discovered += 1
                     }
                 }
-                if !candidates.isEmpty { try await scanBatch(candidates) }
+                if !candidates.isEmpty {
+                    let assetFileIds = Set(candidates.compactMap { file in
+                        existingByPath[file.normalized].flatMap { existing[$0].photo.assetFileId }
+                    })
+                    try await scanBatch(candidates, indexedFileStats(assetFileIds: assetFileIds))
+                }
             } else {
+                let fileStats = try indexedFileStats()
                 // 生产者/消费者：walk 经有界通道流式产出，scanBatch 按 32 个一批消费。
                 let channel = WalkChannel(capacity: Self.walkChannelCapacity)
                 let producer = Task {
                     await Self.traverse(
-                        directory: ScanPath.canonical(session.sourcePath),
+                        directory: sessionRoot ?? ScanPath.canonical(session.sourcePath),
                         isRoot: true,
                         excludedRoots: excludedRoots,
                         rejectsRoot: rejectsRoot,
@@ -456,7 +459,7 @@ extension IndexerService {
                 // 消费者提前退出（错误/取消）时解除阻塞中的生产者（TS walk 的
                 // finally close 语义）。
                 defer { channel.close() }
-                var pending: [String] = []
+                var pending: [ScanFile] = []
                 var keepGoing = true
                 while keepGoing {
                     let event: WalkEvent
@@ -471,28 +474,39 @@ extension IndexerService {
                         keepGoing = false
                     case .unreadableDirectory(let directory):
                         failed.append(directory)
-                    case .file(let filepath):
+                    case .file(let file):
                         try context?.throwIfCancelled()
                         discovered += 1
                         context?.updateProgress(JobProgressUpdate(
                             current: discovered, total: 0, phase: "index.scanning"
                         ))
-                        pending.append(filepath)
+                        pending.append(file)
                         if pending.count >= Self.scanBatchFiles {
-                            try await scanBatch(pending)
+                            try await scanBatch(pending, fileStats)
                             pending.removeAll(keepingCapacity: true)
                         }
                     }
                 }
-                if !pending.isEmpty { try await scanBatch(pending) }
+                if !pending.isEmpty { try await scanBatch(pending, fileStats) }
             }
 
             // 扫描期间可能有并发写者改 photos.filepath（淘汰移出）。existing 快照
             // 是旧路径，若直接 markMissing 会把已移走的行判成 missing 且此后不再
             // 对账（新路径在 _rejects 被排除）。按 id 重读当前路径再判。
+            // For a small explicit scope, seek covered rows in import order.
+            // A duplicate path may name several rows, so reconcile it from the full snapshot.
+            let scopeRows = if requestedPaths != nil, duplicatePathKeys.isEmpty,
+                               requestedCoverage.count < existing.count {
+                requestedCoverage.lazy
+                    .filter { !discoveredSet.contains($0) }
+                    .compactMap { existingByPath[$0] }
+                    .sorted()
+                    .map { existing[$0] }
+            } else {
+                existing
+            }
             var missingCandidates: [(photo: PhotoProjectionRow, normalized: String)] = []
-            for photo in existing {
-                let normalized = ScanPath.canonical(photo.filepath)
+            for (photo, normalized) in scopeRows {
                 // 全树扫描覆盖每条存量路径；显式集合只覆盖展开后的并集——
                 // 集合外的照片不属于本次扫描范围，不得误标 missing。
                 guard requestedPaths == nil || requestedCoverage.contains(normalized),
@@ -500,14 +514,14 @@ extension IndexerService {
                 // 淘汰件被移到 _rejects（已在库中改过 filepath）：全树扫描不遍历该目录，
                 // 绝不能因此把它们判成 missing/offline。
                 let inRejects = rejectsRoot.map {
-                    ScanPath.isWithin(candidate: normalized, root: $0)
+                    Self.isWithinCanonicalPath(normalized, root: $0)
                 } ?? false
                 if !inRejects { missingCandidates.append((photo, normalized)) }
             }
             if !missingCandidates.isEmpty {
                 var currentPaths: [String: String] = [:]
-                if let rows = try? self.photoRepo.getBySessionProjection(sessionId: sessionId) {
-                    for row in rows { currentPaths[row.id] = row.filepath }
+                if let rows = try? self.photoRepo.getLookupByIds(missingCandidates.map { $0.photo.id }) {
+                    for row in rows where row.sessionId == sessionId { currentPaths[row.id] = row.filepath }
                 }
                 for candidate in missingCandidates {
                     let photo = candidate.photo
@@ -559,7 +573,9 @@ extension IndexerService {
             // truncated workspace retains the existing session-wide refresh.
             if case .paths(let paths) = scope,
                paths.isEmpty || (session.truncatedImport == 0 && readAllRequestedDirectories && failed.isEmpty) {
-                return (result, requestedCoverage)
+                let knownPaths = requestedCoverage.isEmpty ? [:] : Dictionary(
+                    existing.lazy.map { ($0.photo.filepath, $0.path) }, uniquingKeysWith: { first, _ in first })
+                return (result, IndexMetadataCoverage(paths: requestedCoverage, knownPaths: knownPaths))
             }
             return (result, nil)
         } catch {
@@ -579,6 +595,11 @@ extension IndexerService {
     }
 
     // ─────────────────────────── 遍历 ───────────────────────────
+
+    /// Both arguments have already passed ScanPath.canonical.
+    private static func isWithinCanonicalPath(_ path: String, root: String) -> Bool {
+        root == "/" || path == root || path.hasPrefix(root + "/")
+    }
 
     /// Roots have already been canonicalized. Walk slash boundaries so a sibling
     /// such as "shoot-2" is independent of "shoot".
@@ -618,15 +639,16 @@ extension IndexerService {
             // 淘汰移动的落地目录：不是工作区照片，重扫不得把它们再登记回来。
             // 只跳过会话根下那一个，用户自有同名目录照常扫描。
             let full = directory + "/" + name
-            if let rejectsRoot, ScanPath.canonical(full) == rejectsRoot { continue }
-            if excludedRoots.contains(where: { ScanPath.isWithin(candidate: full, root: $0) }) { continue }
+            let normalized = ScanPath.canonical(full)
+            if normalized == rejectsRoot { continue }
+            if excludedRoots.contains(where: { isWithinCanonicalPath(normalized, root: $0) }) { continue }
             if ScanPath.isDirectory(full) {
                 await traverse(
                     directory: full, isRoot: false, excludedRoots: excludedRoots,
                     rejectsRoot: rejectsRoot, channel: channel,
                     onUnsupported: onUnsupported)
             } else if PhotoFileTypes.isSupported(TSPath.extname(name)) {
-                await channel.push(.file(full))
+                await channel.push(.file(ScanFile(path: full, normalized: normalized)))
             } else if let onUnsupported {
                 // Wave5（F4）：不支持的扩展名不再直接丢弃——交给统计（日志汇总）。
                 onUnsupported(full)
@@ -636,6 +658,16 @@ extension IndexerService {
 }
 
 // MARK: - 扫描载荷类型
+
+struct IndexMetadataCoverage: Sendable {
+    let paths: Set<String>
+    let knownPaths: [String: String]
+}
+
+private struct ScanFile: Sendable {
+    let path: String
+    let normalized: String
+}
 
 /// 待入库新照片（TS scanBatch 的 newEntries 元素）。
 private struct NewEntry {
@@ -667,7 +699,7 @@ private enum BatchItem {
 
 /// 遍历事件（TS BoundedChannel 的元素 + onUnreadableDirectory 回调合流）。
 private enum WalkEvent {
-    case file(String)
+    case file(ScanFile)
     case unreadableDirectory(String)
     case done
 }

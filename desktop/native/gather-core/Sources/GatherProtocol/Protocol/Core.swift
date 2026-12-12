@@ -242,6 +242,8 @@ public enum GatherErrorCode: String, Codable, CaseIterable, Equatable, Sendable 
     case EXPORT_WATERMARK_FONT_SIZE_INVALID
     case EXPORT_XMP_CONFLICT
     case EXPORT_PATH_INVALID
+    case EXPORT_DESTINATION_CHANGED
+    case EXPORT_SOURCE_CHANGED
     case EXPORT_SCOPE_UNSUPPORTED
     /// 本次交付零成功且存在失败项（审查 D02）：全失败不得被记成交付完成。
     case EXPORT_ALL_FAILED
@@ -563,6 +565,22 @@ public struct WritebackItem: Codable, Equatable, Sendable {
     }
 }
 
+public struct WritebackKeywordReceipt: Codable, Equatable, Sendable {
+    public var photoId: String
+    public var xmpPath: String
+    public var added: [String]
+    public var removed: [String]
+    public var revision: Int?
+
+    public init(photoId: String, xmpPath: String, added: [String], removed: [String], revision: Int? = nil) {
+        self.photoId = photoId
+        self.xmpPath = xmpPath
+        self.added = added
+        self.removed = removed
+        self.revision = revision
+    }
+}
+
 // TS: WritebackResult（core.ts:85-93）
 public struct WritebackResult: Codable, Equatable, Sendable {
     public var totalAffected: Int
@@ -572,6 +590,8 @@ public struct WritebackResult: Codable, Equatable, Sendable {
     public var errors: [String]
     public var failedItems: [WritebackItem]
     public var report: String
+    /// Actual per-target delta from the committed write, when the writer can prove it.
+    public var keywordReceipts: [WritebackKeywordReceipt]?
 
     public init(
         totalAffected: Int,
@@ -580,7 +600,8 @@ public struct WritebackResult: Codable, Equatable, Sendable {
         skipped: Int,
         errors: [String],
         failedItems: [WritebackItem],
-        report: String
+        report: String,
+        keywordReceipts: [WritebackKeywordReceipt]? = nil
     ) {
         self.totalAffected = totalAffected
         self.written = written
@@ -589,6 +610,7 @@ public struct WritebackResult: Codable, Equatable, Sendable {
         self.errors = errors
         self.failedItems = failedItems
         self.report = report
+        self.keywordReceipts = keywordReceipts
     }
 }
 

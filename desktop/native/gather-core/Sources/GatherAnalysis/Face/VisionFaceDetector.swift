@@ -22,13 +22,13 @@ enum VisionFaceDetector {
     /// scenes when the full image misses them or yields a small-face detection.
     static func detect(
         image: CGImage, confidence: Double, nmsThreshold: Double, limit: Int,
-        systemFaces: [SystemFace] = []
+        systemFaces: [SystemFace], handler: VNImageRequestHandler,
+        makeTileHandler: (CGImage) -> VNImageRequestHandler
     ) throws -> [VisionFaceDetection] {
-        guard limit > 0 else { return [] }
         try Task.checkCancellation()
         let width = CGFloat(image.width)
         let height = CGFloat(image.height)
-        var candidates = try observations(in: image)
+        var candidates = try observations(using: handler)
             .filter { Double($0.confidence) >= confidence }
             .map { VisionFaceDetection(image: image, observation: $0, sourceBox: $0.boundingBox) }
 
@@ -43,7 +43,9 @@ enum VisionFaceDetector {
                     try Task.checkCancellation()
                     let region = CGRect(x: x, y: y, width: tileWidth, height: tileHeight)
                     guard let tile = image.cropping(to: region),
-                          let faces = try? observations(in: tile) else { continue }
+                          let faces = (try? autoreleasepool {
+                              try observations(using: makeTileHandler(tile))
+                          }) else { continue }
                     for face in faces where Double(face.confidence) >= confidence {
                         let box = face.boundingBox
                         // Skip results cut by an interior tile edge. The overlap usually
@@ -79,11 +81,12 @@ enum VisionFaceDetector {
             selected.append(candidate)
             if selected.count == limit { break }
         }
-        return try mergeSystemDetections(systemFaces, with: selected, in: image, limit: limit)
+        return try mergeSystemDetections(systemFaces, with: selected, in: image, limit: limit, handler: handler)
     }
 
     private static func mergeSystemDetections(
-        _ systemFaces: [SystemFace], with vision: [VisionFaceDetection], in image: CGImage, limit: Int
+        _ systemFaces: [SystemFace], with vision: [VisionFaceDetection], in image: CGImage, limit: Int,
+        handler: VNImageRequestHandler
     ) throws -> [VisionFaceDetection] {
         let systemBoxes = systemFaces.compactMap { face -> CGRect? in
             let box = face.bounds
@@ -111,7 +114,6 @@ enum VisionFaceDetector {
         request.revision = VNDetectFaceLandmarksRequest.currentRevision
         let seeds = extra.map { VNFaceObservation(requestRevision: request.revision, boundingBox: $0) }
         request.inputFaceObservations = seeds
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
         let refined = (try? handler.perform([request])) != nil ? request.results ?? [] : []
         try Task.checkCancellation()
         for (index, box) in extra.enumerated() {
@@ -165,11 +167,11 @@ enum VisionFaceDetector {
         return intersection.width * intersection.height >= 0.85 * smallerArea ? iou : nil
     }
 
-    private static func observations(in image: CGImage) throws -> [VNFaceObservation] {
+    private static func observations(using handler: VNImageRequestHandler) throws -> [VNFaceObservation] {
         let request = VNDetectFaceLandmarksRequest()
         request.revision = VNDetectFaceLandmarksRequest.currentRevision
         do {
-            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+            try handler.perform([request])
         } catch {
             throw FaceEncoderError.visionRequestFailed(error.localizedDescription)
         }

@@ -88,11 +88,14 @@ private func makeJob(
     sessionId: String = "s1",
     createdAt: String = "2026-11-11T00:00:00Z"
 ) -> AnalysisJobData {
-    AnalysisJobData(
+    let quality = type == .qualityScore
+        ? AITriageAutoPipeline.qualityJobParams(sessionId: sessionId, indexSequence: 0) : nil
+    return AnalysisJobData(
         id: id, type: type, scopeType: "session", scopeId: sessionId,
-        dedupeKey: "\(type.rawValue):\(id)", status: status, priority: 0,
+        dedupeKey: quality?.dedupeKey ?? "\(type.rawValue):\(id)", status: status, priority: 0,
         progressCurrent: 0, progressTotal: 0, progressMessage: "",
-        inputFingerprint: "", modelId: "", modelVersion: "", checkpoint: [:],
+        inputFingerprint: quality?.inputFingerprint ?? "", modelId: "", modelVersion: "",
+        checkpoint: quality?.checkpoint ?? [:],
         attemptCount: 0, leaseOwner: "", heartbeatAt: "",
         errorCode: "", errorMessage: "",
         createdAt: createdAt, startedAt: "", finishedAt: "", updatedAt: createdAt)
@@ -112,22 +115,24 @@ private func makePipeline(
     enqueueFails: Bool = false,
     summary: TriageSummary = makeSummary(),
     maxPolls: Int = 10,
-    groupOutcome: AITriageGroupArtifactsOutcome = .alreadyReady
+    groupOutcome: AITriageGroupArtifactsOutcome = .alreadyReady,
+    indexSequence: @escaping @Sendable (String) throws -> Int = { _ in 0 }
 ) -> AITriageAutoPipeline {
     let deps = AITriageAutoPipeline.Dependencies(
         listJobs: { feed.current },
-        enqueueQualityJob: { sessionId in
+        indexSequence: indexSequence,
+        enqueueQualityJob: { sessionId, _ in
             feed.recordEnqueue(sessionId)
             if enqueueFails {
                 throw GatherError.invalidParameter(field: "job", reason: "injected enqueue failure")
             }
             return makeJob(id: "q1", type: .qualityScore, status: .queued)
         },
-        generateTriage: { sessionId in
+        generateTriage: { sessionId, _ in
             feed.recordGenerate(sessionId)
             return summary
         },
-        applyTriage: { input in
+        applyTriage: { input, _ in
             feed.recordApply(input)
             return TriageApplyResult(appliedPhotos: 2)
         },
@@ -258,8 +263,9 @@ struct AITriageAutoPipelineTests {
         let jobs = [makeJob(id: "q1", type: .qualityScore, status: .running)]
         #expect(AITriageAutoPipeline.scanState(jobs, sessionId: "s1") == .ready)
         #expect(AITriageAutoPipeline.scanState(jobs, sessionId: "other") == .ready)
-        #expect(AITriageAutoPipeline.activeQualityJob(jobs, sessionId: "s1")?.id == "q1")
-        #expect(AITriageAutoPipeline.activeQualityJob(jobs, sessionId: "other") == nil)
+        #expect(AITriageAutoPipeline.activeQualityJob(jobs, sessionId: "s1", indexSequence: 0)?.id == "q1")
+        #expect(AITriageAutoPipeline.activeQualityJob(jobs, sessionId: "other", indexSequence: 0) == nil)
+        #expect(AITriageAutoPipeline.activeQualityJob(jobs, sessionId: "s1", indexSequence: 1) == nil)
     }
 
     @Test("质量 job 超时 → 只停止等待、不取消 job（Wave5 batch2）")
@@ -293,16 +299,31 @@ struct AITriageAutoPipelineTests {
         #expect(loggedEnqueueFailure)
     }
 
-    @Test("quality dedupeKey 按导入批次唯一，避免继承旧 checkpoint（Wave4b）")
-    func qualityDedupeKeyPerBatch() {
-        let base = "quality.score:s1:auto-import-triage"
-        #expect(AITriageAutoPipeline.qualityJobDedupeKey(scopeId: "s1", batchNonce: "") == base)
-        let a = AITriageAutoPipeline.qualityJobDedupeKey(scopeId: "s1", batchNonce: "batch-a")
-        let b = AITriageAutoPipeline.qualityJobDedupeKey(scopeId: "s1", batchNonce: "batch-b")
-        #expect(a.hasPrefix(base + ":"))
-        #expect(a != b, "不同导入批次不能共用 dedupeKey（否则 create 会继承旧 photoIds）")
-        #expect(AITriageAutoPipeline.qualityJobDedupeKey(
-            scopeId: "s1", batchNonce: "batch-a") == a, "同一批次内稳定")
+    @Test("Only a complete quality job for the current catalog revision can be reused")
+    func qualityJobsIdentifyCatalogRevisionAndScope() {
+        let a = AITriageAutoPipeline.qualityJobParams(sessionId: "s1", indexSequence: 1)
+        let b = AITriageAutoPipeline.qualityJobParams(sessionId: "s1", indexSequence: 2)
+        #expect(a.dedupeKey != b.dedupeKey)
+        #expect(a.checkpoint?["expectedQualityIndex"]?.numberValue == 1)
+        #expect(a.checkpoint?["photoIds"] == nil)
+        var partial = makeJob(id: "partial", type: .qualityScore, status: .running)
+        partial.dedupeKey = "quality.score:s1:partial"
+        partial.checkpoint = ["photoIds": .array([.string("p1")])]
+        #expect(AITriageAutoPipeline.activeQualityJob([partial], sessionId: "s1", indexSequence: 0) == nil)
+    }
+
+    @Test("Catalog changes during quality prevent recommendations and automatic application")
+    func catalogChangesWhileWaiting() async {
+        let feed = FakeJobFeed([
+            [makeJob(id: "q1", type: .qualityScore, status: .running)],
+            [makeJob(id: "q1", type: .qualityScore, status: .succeeded)],
+        ])
+        let outcome = await makePipeline(feed: feed, autoApply: true, indexSequence: { _ in
+            feed.current.first?.status == .succeeded ? 1 : 0
+        }).run(sessionId: "s1")
+        #expect(outcome.reason == AITriageStopReason.catalogChanged)
+        #expect(feed.generated.isEmpty)
+        #expect(feed.applied.isEmpty)
     }
 
     @Test("reason 字符串集中：quality 取消/中断统一成 quality-<status>")

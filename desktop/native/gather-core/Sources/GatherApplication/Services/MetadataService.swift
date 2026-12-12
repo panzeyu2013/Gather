@@ -161,7 +161,8 @@ public final class MetadataService: @unchecked Sendable {
             flushPending: flushPending,
             retryFlush: retryFlush,
             origins: origins,
-            assetResolver: assetResolver)
+            assetResolver: assetResolver,
+            writeTarget: writeTarget)
     }
 
     // MARK: - TS 顶层函数
@@ -435,5 +436,12 @@ public final class MetadataService: @unchecked Sendable {
 
     public func retryKeywordWriteback(sessionId: String) async throws -> WritebackResult {
         try await keywordWriter.retryKeywordWriteback(sessionId: sessionId)
+    }
+
+    func applySemanticKeywordDelta(
+        photoIds: [String], added: [String], removed: [String], expectedTargets: [String: String]
+    ) async throws -> (changes: [SemanticKeywordChange], failed: [String]) {
+        try await keywordWriter.applySemanticKeywordDelta(
+            photoIds: photoIds, added: added, removed: removed, expectedTargets: expectedTargets)
     }
 }

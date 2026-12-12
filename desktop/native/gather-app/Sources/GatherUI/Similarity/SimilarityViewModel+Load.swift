@@ -117,13 +117,16 @@ extension SimilarityViewModel {
                 return
             }
             do {
-                if let result = try await similarity.result(SimilarityResultQuery(sessionId: sessionId)) {
+                let response = try await similarity.result(SimilarityResultQuery(sessionId: sessionId))
+                guard !Task.isCancelled else { return }
+                if let result = response {
                     adoptResult(result, syncThreshold: true)
                     phase = .result
                     stopResultPolling()
                     return
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 // 结果轮询失败：置 error 态（同 load() 语义，TS useQuery error →
                 // 全页错误块）。Cut 4 / 4c-3：页级错误只写 phase.error。
                 let failure = CommandError(error)
@@ -141,6 +144,7 @@ extension SimilarityViewModel {
         while !Task.isCancelled {
             do {
                 let jobs = try await listSimilarityJobs()
+                guard !Task.isCancelled else { return }
                 failedRounds = 0
                 if let job = Self.activeSimilarityJob(from: jobs) {
                     idleRounds = 0
@@ -167,6 +171,7 @@ extension SimilarityViewModel {
                     }
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 // 查询失败：不计入空闲轮数，仅连续失败轮数累计。
                 idleRounds = 0
                 failedRounds += 1
@@ -190,7 +195,7 @@ extension SimilarityViewModel {
 
     /// jobs.list 的唯一入口（B-4/D-1：轮询不需要 checkpoint 大字段）。
     private func listSimilarityJobs() async throws -> [AnalysisJobData] {
-        try await jobs.list(JobListFilter(includeCheckpoint: false)).filter {
+        try await jobs.list(JobListFilter(includeCheckpoint: false, scopeId: sessionId)).filter {
             $0.type == .similarityAnalyze && $0.scopeType == "session" && $0.scopeId == sessionId
         }
     }

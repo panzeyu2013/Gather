@@ -8,23 +8,32 @@ import Foundation
 import SwiftUI
 import GatherProtocol
 
+enum SemanticHitLocation: Equatable, Sendable {
+    case located
+    case outsideScope
+    case beyondLoadedPages
+    case failed
+}
+
 struct SemanticSearchSheet: View {
     @State private var model: SemanticSearchSheetModel
     @State private var pendingWriteback: SemanticSearchSheetModel.WritebackAction?
+    @State private var locationTask: Task<Void, Never>?
+    @State private var locationFailure: SemanticHitLocation?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.languageStore) private var languageStore
     private var l10n: L10n { languageStore?.l10n ?? L10n(language: .zhCN) }
     /// 命中照片的可读名（E5）：调用方注入（挑片页用 page.assets 的 filename）。
     private let nameFor: (String) -> String
     /// 命中照片的跳转（E5）：点击即选中并定位到该照片，回得到网格。
-    private let onSelect: (String) -> Void
+    private let onSelect: @MainActor (String) async -> SemanticHitLocation
 
     init(
         api: any PhotoAPI,
         sessionId: String,
         seedPhotoIds: [String],
         nameFor: @escaping (String) -> String = { $0 },
-        onSelect: @escaping (String) -> Void = { _ in }
+        onSelect: @escaping @MainActor (String) async -> SemanticHitLocation
     ) {
         _model = State(initialValue: SemanticSearchSheetModel(
             api: api, sessionId: sessionId, seedPhotoIds: seedPhotoIds))
@@ -52,6 +61,7 @@ struct SemanticSearchSheet: View {
                 await model.loadSimilar(l10n: l10n)
             }
         }
+        .onDisappear { locationTask?.cancel() }
         .gatherDestructiveConfirm(
             pending: $pendingWriteback,
             title: l10n("确认写回场景关键词？"),
@@ -64,7 +74,7 @@ struct SemanticSearchSheet: View {
                     let scope = l10n.format(
                         "本次撤销范围：上一次写回实际改动的 %lld 张照片。",
                         Int64(model.lastWriteScopePhotoIds.count))
-                    return l10n("只移除 AI 场景标签这一棵子树下的关键词，不动人工/人脸/相似度来源的关键词。")
+                    return l10n("只撤销本批实际新增的场景关键词。")
                         + "\n" + scope
                 }
                 return l10n("会把场景标签写成层级关键词并进入交付链（XMP）。可整批撤销。")
@@ -91,7 +101,7 @@ struct SemanticSearchSheet: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            if model.isBusy {
+            if model.isBusy || locationTask != nil {
                 ProgressView().controlSize(.small)
             }
         }
@@ -149,7 +159,17 @@ struct SemanticSearchSheet: View {
 
     @ViewBuilder
     private var noticeLine: some View {
-        if let error = model.error {
+        if let locationFailure {
+            let message: String = switch locationFailure {
+            case .outsideScope: l10n("当前范围内未找到这张照片。请检查筛选条件后重试。")
+            case .beyondLoadedPages: l10n("目标照片在已加载范围之外，请用搜索缩小范围后再试。")
+            case .failed: l10n("定位照片时中断，请重试。")
+            case .located: ""
+            }
+            Text(message)
+                .font(GatherFont.secondary)
+                .foregroundStyle(GatherTheme.warningText)
+        } else if let error = model.error {
             Text(APIErrorPresentation.message(for: error, with: l10n))
                 .font(GatherFont.secondary)
                 .foregroundStyle(GatherTheme.errorText)
@@ -176,9 +196,7 @@ struct SemanticSearchSheet: View {
                 LazyVStack(alignment: .leading, spacing: GatherMetrics.Space.xs) {
                     ForEach(model.hits, id: \.photoId) { hit in
                         Button {
-                            // E5：点结果 = 选中并定位这张照片，然后关闭面板回网格。
-                            onSelect(hit.photoId)
-                            dismiss()
+                            locate(hit.photoId)
                         } label: {
                             HStack(spacing: GatherMetrics.Space.s) {
                                 VStack(alignment: .leading, spacing: GatherMetrics.Space.xxs) {
@@ -212,12 +230,28 @@ struct SemanticSearchSheet: View {
                             }
                             .contentShape(Rectangle())
                         }
+                        .disabled(locationTask != nil)
                         .buttonStyle(.plain)
                         .padding(.vertical, GatherMetrics.Space.xxs)
                     }
                 }
             }
             .frame(minHeight: 160, maxHeight: 300)
+        }
+    }
+
+    private func locate(_ photoId: String) {
+        guard locationTask == nil else { return }
+        locationFailure = nil
+        locationTask = Task { @MainActor in
+            defer { locationTask = nil }
+            let result = await onSelect(photoId)
+            guard !Task.isCancelled else { return }
+            if case .located = result {
+                dismiss()
+            } else {
+                locationFailure = result
+            }
         }
     }
 
@@ -255,7 +289,7 @@ struct SemanticSearchSheet: View {
                 .font(GatherFont.secondary)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(l10n("写回是幂等的：同一张照片重复写不会重复加词；撤销只移除 AI 场景子树。"))
+            Text(l10n("重复写回会保留已有关键词。撤销只移除上一批实际新增的词。"))
                 .font(GatherFont.secondary)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

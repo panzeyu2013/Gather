@@ -43,7 +43,7 @@ extension CullingViewModel {
             currentIndex: currentLoadedIndex,
             newLimit: clamped)
         guard let reloadLimit = plan.reloadLimit else { return }
-        await loadPage(reset: true, initialLimit: reloadLimit)
+        await loadPage(reset: true, initialLimit: reloadLimit, preserveWindowStart: true)
         // Wave5 batch4：页大小变化会重取页；客户端投影在服务端新页上重放。
         await refreshClientProjectionAfterReload()
     }
@@ -53,6 +53,57 @@ extension CullingViewModel {
     var currentLoadedIndex: Int? {
         guard let currentPhotoId else { return nil }
         return pageIndex(ofPhotoId: currentPhotoId)
+    }
+
+    func locateSemanticHit(_ photoId: String) async -> SemanticHitLocation {
+        guard !Task.isCancelled, !isLoading else { return .failed }
+        if let loaded = pageAsset(forPhotoId: photoId) ?? page?.assets.first(where: {
+            $0.photo.variants?.contains(where: { $0.photoId == photoId }) == true
+        }) {
+            selectSemanticResult(loaded.photo.id)
+            return .located
+        }
+        guard !isClientProjectionActive else { return .outsideScope }
+        let scope = currentAPIScope
+        let generation = loadGeneration
+        let selection = selectionVersion
+        let sort = sortMode
+        let filters = scope == .filtered ? filtersForCurrentState() : nil
+        let group = scope == .similarityGroup && !selectedSimilarityGroupId.isEmpty
+            ? selectedSimilarityGroupId : nil
+        do {
+            let query = try CullingPageQuery(
+                sessionId: sessionId, scope: scope, filters: filters, groupId: group,
+                sort: sort, limit: pageLimit, startAtPhotoId: photoId)
+            let window = try await cullingAPI.page(query)
+            guard !Task.isCancelled, generation == loadGeneration, selection == selectionVersion,
+                  !isClientProjectionActive, scope == currentAPIScope, sort == sortMode else { return .failed }
+            guard let representative = window.startRepresentativeId,
+                  window.assets.contains(where: { $0.photo.id == representative }) else { return .outsideScope }
+            refreshTask?.cancel()
+            pageVersion &+= 1
+            loadedPhotoIds = Set(window.assets.map(\.photo.id))
+            hostPreloadedPaths.removeAll(keepingCapacity: true)
+            gridWindowStartPhotoId = photoId
+            page = window
+            loadMoreFailed = false
+            errorMessage = nil
+            selectSemanticResult(representative)
+            return .located
+        } catch {
+            return .failed
+        }
+    }
+
+    private func selectSemanticResult(_ representative: String) {
+        gridClick(representative, modifiers: [])
+        gridScrollRequest &+= 1
+    }
+
+    func returnToGridStart() async {
+        selectedPhotoIds.removeAll()
+        invalidateSelectionSnapshot()
+        await loadPage(reset: true)
     }
 
     /// 首屏加载前静默设置页大小（不触发第二次请求）。

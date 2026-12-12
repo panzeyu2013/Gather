@@ -28,6 +28,11 @@ extension GalleryViewModel {
             }
         } else {
             stopIndexStatusPolling()
+            if let eventRefreshTask {
+                eventRefreshTask.cancel()
+                self.eventRefreshTask = nil
+                deferredRefreshWhileHidden = true
+            }
         }
     }
 
@@ -41,8 +46,7 @@ extension GalleryViewModel {
         // 让 shutdown 前发起的 workspace.status 响应失效（即使代次校验通过，
         // 回调也不得写已关闭的 VM）。
         statusRequestID += 1
-        statusPollTask?.cancel()
-        statusPollTask = nil
+        stopIndexStatusPolling()
         debounceTask?.cancel()
         debounceTask = nil
         fetchTask?.cancel()

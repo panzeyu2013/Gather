@@ -21,13 +21,16 @@ public protocol DeliveryWriting: Sendable {
     func renewWriting(
         xmpPath: String, revision: Int64, leaseOwner: String, heartbeatAt: String?
     ) throws -> Bool
+    func prepareBackup(
+        xmpPath: String, revision: Int64, leaseOwner: String, backupPath: String
+    ) throws -> Bool
     func markWritten(
         xmpPath: String, revision: Int64, leaseOwner: String,
-        baseFingerprint: String, baseValues: JSONValue, backupPath: String
+        baseFingerprint: String, baseValues: JSONValue, backupPath: String?
     ) throws -> DeliveryRow?
     func markWrittenAndClearReloadAcks(
         xmpPath: String, revision: Int64, leaseOwner: String,
-        baseFingerprint: String, baseValues: JSONValue, backupPath: String,
+        baseFingerprint: String, baseValues: JSONValue, backupPath: String?,
         timestamp: String
     ) throws -> DeliveryRow?
     func markFailed(
@@ -61,7 +64,7 @@ public protocol DeliveryWriting: Sendable {
     func applyMetadataMutation(
         xmpPath: String, photoPath: String, photoId: String, sessionId: String,
         attributes: [String: JSONValue], keywords: [String]?,
-        baseFingerprint: String
+        baseFingerprint: String, requireVisiblePhoto: PhotoLookupRow?
     ) throws -> DeliveryRow
     func deleteOrphanDelivery(xmpPath: String, revision: Int64) throws -> Bool
     func resetConfirmations(xmpPath: String) throws -> Int

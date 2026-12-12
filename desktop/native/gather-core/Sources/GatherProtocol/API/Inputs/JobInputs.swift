@@ -117,15 +117,30 @@ extension JobCreateParams {
     /// ingest.run checkpoint 的请求键，必须与 Host 执行器读取的键一致。
     public static let ingestRunRequestKey = "request"
 
+    package static let ingestMoveJournalKey = "moveJournal"
+    package static let ingestMoveJournalUnplanned = "unplanned"
+    package static let ingestMoveJournalRequired = "required"
+
     /// 摄取 Job 的唯一构造入口：完整请求编码进 checkpoint，执行器按同一形状解码。
     /// P2：dedupeKey 带请求指纹；同会话换来源再摄取不得复用旧 job（否则返回
     /// 上一次请求的结果）。完全相同的请求仍复用活跃 job。
     public static func ingestRun(_ input: SessionIngestInput) throws -> JobCreateParams {
-        let data = try JSONEncoder().encode(input)
-        let json = String(decoding: data, as: UTF8.self)
+        let data = try JSONValueCoding.encoder.encode(input)
+        // A repeated move request must find the same job after a process restart.
+        let stableData = input.moveInsteadOfCopy
+            ? try JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: data), options: .sortedKeys)
+            : data
+        let json = String(decoding: stableData, as: UTF8.self)
         var fingerprint: UInt64 = 1_469_598_103_934_665_603
         for byte in json.utf8 {
             fingerprint = (fingerprint ^ UInt64(byte)) &* 1_099_511_628_211
+        }
+        var checkpoint: [String: JSONValue] = [
+            "operation": .string("ingest"),
+            ingestRunRequestKey: .string(json),
+        ]
+        if input.moveInsteadOfCopy {
+            checkpoint[ingestMoveJournalKey] = .string(ingestMoveJournalUnplanned)
         }
         // 复用 checksum.backfill 作为 Job 载体：analysis_jobs.type 的 CHECK 约束
         // 不含 ingest.run，且本设计明确不改 schema；执行器按 operation 分派。
@@ -134,10 +149,7 @@ extension JobCreateParams {
             scopeType: "session",
             scopeId: input.sessionId,
             dedupeKey: "ingest.run:\(input.sessionId):\(String(fingerprint, radix: 16))",
-            checkpoint: [
-                "operation": .string("ingest"),
-                ingestRunRequestKey: .string(json),
-            ]
+            checkpoint: checkpoint
         )
     }
 }
@@ -145,18 +157,21 @@ extension JobCreateParams {
 /// jobs.list 的过滤条件。
 public struct JobListFilter: Decodable, Sendable, Equatable {
     public let includeCheckpoint: Bool
+    public let scopeId: String?
 
-    public init(includeCheckpoint: Bool = true) {
+    public init(includeCheckpoint: Bool = true, scopeId: String? = nil) {
         self.includeCheckpoint = includeCheckpoint
+        self.scopeId = scopeId
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.includeCheckpoint = try container.decodeIfPresent(Bool.self, forKey: .includeCheckpoint) ?? true
+        self.scopeId = try container.decodeIfPresent(String.self, forKey: .scopeId)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case includeCheckpoint
+        case includeCheckpoint, scopeId
     }
 }
 

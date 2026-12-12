@@ -299,15 +299,19 @@ public struct CullingPage: Codable, Equatable, Sendable {
     public var assets: [CullingAsset]
     public var total: Int
     public var nextCursor: CullingPageCursor?
+    /// Current representative of the requested start photo, if it is in scope.
+    public var startRepresentativeId: String?
 
     public init(
         assets: [CullingAsset],
         total: Int,
-        nextCursor: CullingPageCursor? = nil
+        nextCursor: CullingPageCursor? = nil,
+        startRepresentativeId: String? = nil
     ) {
         self.assets = assets
         self.total = total
         self.nextCursor = nextCursor
+        self.startRepresentativeId = startRepresentativeId
     }
 }
 

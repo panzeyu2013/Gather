@@ -455,6 +455,24 @@ public final class KeywordRepo: Sendable {
             .query([.text(photoId)]).compactMap { $0[0].textValue }
     }
 
+    public func photoKeywordPaths(photoIds: [String]) throws -> [String: [String]] {
+        var paths: [String: [String]] = [:]
+        let statements = DBStatementCache()
+        for start in stride(from: 0, to: photoIds.count, by: 800) {
+            let ids = photoIds[start..<min(start + 800, photoIds.count)]
+            let placeholders = ids.map { _ in "?" }.joined(separator: ",")
+            let rows = try statements.statement(connection, """
+                SELECT photo_id, keyword_path FROM photo_keywords
+                WHERE photo_id IN (\(placeholders)) ORDER BY photo_id, keyword_path
+                """).query(ids.map(DBValue.text))
+            for row in rows {
+                guard let id = row[0].textValue, let path = row[1].textValue else { continue }
+                paths[id, default: []].append(path)
+            }
+        }
+        return paths
+    }
+
     /// 用一个照片的目标集合做 diff（增删），返回 (插入, 删除) 的路径。
     @discardableResult
     public func replacePhotoKeywords(

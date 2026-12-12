@@ -28,6 +28,7 @@ extension CullingViewModel {
         var reloadAckResolved = false
         var history: [CullingHistoryOperation]?
         var conflicts: [MetadataConflict]?
+        var conflictError: CommandError?
         var pageError: CommandError?
         var auxError: CommandError?
     }
@@ -40,6 +41,8 @@ extension CullingViewModel {
         refreshTask?.cancel()
         guard page != nil else { return }
         let version = pageVersion
+        conflictRefreshGeneration &+= 1
+        let conflictGeneration = conflictRefreshGeneration
         let api = cullingAPI
         let metadata = metadataAPI
         let sessionId = self.sessionId
@@ -57,7 +60,8 @@ extension CullingViewModel {
         let limit = needsPage
             ? Self.silentRefreshPageLimit(pageLimit: pageLimit, loadedCount: loaded)
             : nil
-        refreshTask = Task.detached { [api, metadata, sessionId, scope, filters, groupId, sort, limit, version] in
+        let windowStart = gridWindowStartPhotoId
+        refreshTask = Task.detached { [api, metadata, sessionId, scope, filters, groupId, sort, limit, version, windowStart] in
             let snapshot = await Self.fetchSnapshot(
                 api: api,
                 metadata: metadata,
@@ -66,20 +70,28 @@ extension CullingViewModel {
                 filters: filters,
                 groupId: groupId,
                 sort: sort,
-                limit: limit
+                limit: limit,
+                windowStart: windowStart
             )
             let cancelled = Task.isCancelled
             await MainActor.run {
                 guard !cancelled else { return }
-                self.applySnapshot(snapshot, version: version)
+                self.applySnapshot(snapshot, version: version, conflictGeneration: conflictGeneration)
             }
         }
     }
 
-    private func applySnapshot(_ snapshot: RefreshSnapshot, version: Int) {
+    private func applySnapshot(_ snapshot: RefreshSnapshot, version: Int, conflictGeneration: Int) {
+        guard !isShutdown else { return }
+        let hasLatestConflicts = conflictGeneration == conflictRefreshGeneration
+        if hasLatestConflicts, let conflicts = snapshot.conflicts { self.conflicts = conflicts }
+        let conflictError = hasLatestConflicts ? snapshot.conflictError : nil
+        // These are session-wide. A grid append does not invalidate them.
+        if let conflictError { lastSyncError = conflictError }
         guard version == pageVersion else { return }
-        lastSyncError = snapshot.auxError ?? snapshot.pageError
+        lastSyncError = snapshot.auxError ?? snapshot.pageError ?? conflictError
         if let page = snapshot.page {
+            if page.startRepresentativeId == nil { gridWindowStartPhotoId = nil }
             let ids = Set(page.assets.map(\.photo.id))
             loadedPhotoIds = ids
             // P0 / A1：不再按"当前页"裁剪选择集——跨页选择必须保留到提交时；
@@ -104,7 +116,6 @@ extension CullingViewModel {
         if let syncStatus = snapshot.syncStatus { applySyncStatus(syncStatus) }
         if snapshot.reloadAckResolved { reloadAcked = snapshot.reloadAckedAt != nil }
         if let history = snapshot.history { self.history = history }
-        if let conflicts = snapshot.conflicts { self.conflicts = conflicts }
     }
 
     nonisolated private static func fetchSnapshot(
@@ -115,20 +126,22 @@ extension CullingViewModel {
         filters: CullingFilters?,
         groupId: String,
         sort: CullingSort,
-        limit: Int?
+        limit: Int?,
+        windowStart: String?
     ) async -> RefreshSnapshot {
         var snapshot = RefreshSnapshot()
         if let limit {
             do {
-            let query = try CullingPageQuery(
-                sessionId: sessionId,
-                scope: scope,
-                filters: scope == .filtered ? filters : nil,
-                groupId: scope == .similarityGroup && !groupId.isEmpty ? groupId : nil,
-                sort: sort,
-                limit: limit
-            )
-                snapshot.page = try await api.page(query)
+                let query = try CullingPageQuery(
+                    sessionId: sessionId,
+                    scope: scope,
+                    filters: scope == .filtered ? filters : nil,
+                    groupId: scope == .similarityGroup && !groupId.isEmpty ? groupId : nil,
+                    sort: sort,
+                    limit: limit,
+                    startAtPhotoId: windowStart
+                )
+                snapshot.page = try await fetchPage(api, query: query)
             } catch {
                 snapshot.pageError = CommandError(error)
             }
@@ -168,7 +181,7 @@ extension CullingViewModel {
         do {
             snapshot.conflicts = try await metadata.conflicts(sessionId)
         } catch {
-            snapshot.auxError = snapshot.auxError ?? CommandError(error)
+            snapshot.conflictError = CommandError(error)
         }
         return snapshot
     }
@@ -186,12 +199,13 @@ extension CullingViewModel {
     ///   B2 用它做「切布局续页」：键集分页只有首页/下一页两种请求，要保住当前
     ///   照片只能把首页请求放大到覆盖它的整页（见 CullingPageContinuation）；
     ///   后续 loadMore 仍按 pageLimit 走。
-    func loadPage(reset: Bool, initialLimit: Int? = nil) async {
+    func loadPage(reset: Bool, initialLimit: Int? = nil, preserveWindowStart: Bool = false) async {
         guard !sessionId.isEmpty else {
             // 无会话 = 清空页；pageVersion 同样要前进（审计：这是唯一没有显式
             // bump 的 page 赋值路径），保证 currentAsset 索引与在途守卫一起失效。
             pageVersion += 1
             page = nil
+            gridWindowStartPhotoId = nil
             summary = nil
             return
         }
@@ -213,9 +227,10 @@ extension CullingViewModel {
                     ? selectedSimilarityGroupId : nil,
                 sort: sortMode,
                 cursor: cursor,
-                limit: reset ? (initialLimit ?? pageLimit) : pageLimit
+                limit: reset ? (initialLimit ?? pageLimit) : pageLimit,
+                startAtPhotoId: reset && preserveWindowStart ? gridWindowStartPhotoId : nil
             )
-            let nextPage = try await cullingAPI.page(query)
+            let nextPage = try await Self.fetchPage(cullingAPI, query: query)
             guard generation == loadGeneration else { return }
             let newIds = Set(nextPage.assets.map { $0.photo.id })
             pageVersion += 1
@@ -223,6 +238,7 @@ extension CullingViewModel {
                 // P0 / A1：整页刷新不再丢弃"不在当前页"的选择。筛选/scope/排序变化
                 // 都有显式 removeAll；这里保留跨页选择，提交时再按可见性收窄。
                 loadedPhotoIds = newIds
+                if nextPage.startRepresentativeId == nil { gridWindowStartPhotoId = nil }
                 page = nextPage
                 // 页集合整体换掉：宿主侧预取记录随之失效，新邻张才能重新预热。
                 hostPreloadedPaths.removeAll(keepingCapacity: true)
@@ -240,7 +256,7 @@ extension CullingViewModel {
                 )
                 loadedPhotoIds.formUnion(newIds)
             }
-            // 翻页只追加页数据；summary/groups/sync/history 不随页变化，
+            // 翻页只追加页数据；session-wide 辅助数据不随页变化，
             // 避免 20k 会话每 loadMore 都做 O(session) 查询。
             if reset {
                 let fetchedSummary = try await cullingAPI.summary(sessionId)
@@ -285,26 +301,9 @@ extension CullingViewModel {
                     history = []
                     lastSyncError = CommandError(error)
                 }
+                refreshConflictsAfterReset()
             }
-
-
-            // P2-8（审计 2）：detached 任务必须带版本守卫（同 refreshSilently 的惯例）。
-            // 连续改筛选会并发多个 conflicts 请求，旧请求后到会覆盖新列表；
-            // 旧请求失败还会把 conflicts 清空并写入过期的 lastSyncError。
-            let conflictsVersion = pageVersion
-            let metadata = metadataAPI
-            Task { @MainActor in
-                do {
-                    let fetched = try await metadata.conflicts(sessionId)
-                    guard conflictsVersion == pageVersion, generation == loadGeneration else { return }
-                    conflicts = fetched
-                } catch {
-                    guard conflictsVersion == pageVersion, generation == loadGeneration else { return }
-                    conflicts = []
-                    lastSyncError = CommandError(error)
-                }
-            }
-            if let page { logQualityFailures(page) }
+            logQualityFailures(nextPage)
             loadMoreFailed = false
             errorMessage = nil
             flushDeferredDomainRefresh()
@@ -322,6 +321,36 @@ extension CullingViewModel {
             await flushPendingCommit()
         }
     }
+
+    private func refreshConflictsAfterReset() {
+        conflictRefreshGeneration &+= 1
+        let generation = conflictRefreshGeneration
+        let metadata = metadataAPI
+        let sessionId = self.sessionId
+        Task { [weak self] in
+            do {
+                let fetched = try await metadata.conflicts(sessionId)
+                guard let self, !isShutdown, generation == conflictRefreshGeneration else { return }
+                conflicts = fetched
+            } catch {
+                guard let self, !isShutdown, generation == conflictRefreshGeneration else { return }
+                conflicts = []
+                lastSyncError = CommandError(error)
+            }
+        }
+    }
+
+    nonisolated private static func fetchPage(
+        _ api: any CullingAPI, query: CullingPageQuery
+    ) async throws -> CullingPage {
+        let page = try await api.page(query)
+        guard query.startAtPhotoId != nil, page.startRepresentativeId == nil else { return page }
+        try Task.checkCancellation()
+        return try await api.page(CullingPageQuery(
+            sessionId: query.sessionId, scope: query.scope, filters: query.filters,
+            groupId: query.groupId, sort: query.sort, limit: query.limit))
+    }
+
     func filtersForCurrentState() -> CullingFilters? {
         var filters = CullingFilters()
         var active = false

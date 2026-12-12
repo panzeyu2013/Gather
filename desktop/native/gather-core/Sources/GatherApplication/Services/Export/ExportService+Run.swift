@@ -1,6 +1,7 @@
 // desktop/native/gather-core/Sources/GatherApplication/Services/Export/ExportService+Run.swift
 // P1-4 收口：ExportService 按角色拆分（纯移动——方法体/错误/事务边界/顺序逐字未改）。
 // 角色：执行（安装回滚凭据、原图复制、ImageIO 转码、sidecar 覆盖、取消登记、进度回调）。
+import Darwin
 import Foundation
 import GatherAnalysis
 import GatherPersistence
@@ -13,88 +14,6 @@ import CoreText
 
 extension ExportService {
 
-    /// 一次「安装文件」的可回滚凭据（D1）。
-    ///
-    /// 覆盖既有文件前把旧文件复制到目标目录内的隐藏备份；提交时删除备份，
-    /// 回滚时用备份恢复（本次新建的文件则直接删除，不留半套产物）。
-    final class FileInstallToken {
-        let destination: URL
-        private var backup: URL?
-        private var sidecarDestination: URL?
-        private var sidecarBackup: URL?
-        init(destination: URL, backup: URL?, sidecarDestination: URL? = nil, sidecarBackup: URL? = nil) {
-            self.destination = destination
-            self.backup = backup
-            self.sidecarDestination = sidecarDestination
-            self.sidecarBackup = sidecarBackup
-        }
-
-        /// 写 sidecar 前留底：目标 sidecar 已存在才复制。
-        func backupSidecar() {
-            let sidecar = destination.deletingPathExtension().appendingPathExtension("xmp")
-            sidecarDestination = sidecar
-            guard FileManager.default.fileExists(atPath: sidecar.path) else { return }
-            let backupURL = sidecar.deletingLastPathComponent()
-                .appendingPathComponent(".\(sidecar.lastPathComponent).gather-prev-\(UUID().uuidString)")
-            try? FileManager.default.removeItem(at: backupURL)
-            if (try? FileManager.default.copyItem(at: sidecar, to: backupURL)) != nil {
-                sidecarBackup = backupURL
-            }
-        }
-
-        func commit() {
-            if let backup { try? FileManager.default.removeItem(at: backup) }
-            if let sidecarBackup { try? FileManager.default.removeItem(at: sidecarBackup) }
-            backup = nil
-            sidecarBackup = nil
-        }
-
-        func rollback() {
-            let fm = FileManager.default
-            if let backup {
-                try? fm.removeItem(at: destination)
-                try? fm.moveItem(at: backup, to: destination)
-            } else {
-                try? fm.removeItem(at: destination)
-            }
-            backup = nil
-            if let sidecarBackup, let sidecarDestination {
-                try? fm.removeItem(at: sidecarDestination)
-                try? fm.moveItem(at: sidecarBackup, to: sidecarDestination)
-            }
-            sidecarBackup = nil
-        }
-    }
-
-    /// 把文件安装到目标位置：目标已存在时用临时文件 + 原子替换，并返回回滚凭据。
-    private func installFile(from sourceURL: URL, to destinationURL: URL) throws -> FileInstallToken {
-        let fm = FileManager.default
-        let existed = fm.fileExists(atPath: destinationURL.path)
-        var backup: URL?
-        if existed {
-            let backupURL = destinationURL.deletingLastPathComponent()
-                .appendingPathComponent(".\(destinationURL.lastPathComponent).gather-prev-\(UUID().uuidString)")
-            try? fm.removeItem(at: backupURL)
-            try fm.copyItem(at: destinationURL, to: backupURL)
-            backup = backupURL
-        }
-        do {
-            if existed {
-                let temporary = destinationURL.deletingLastPathComponent()
-                    .appendingPathComponent(".\(destinationURL.lastPathComponent).gather-replace-\(UUID().uuidString)")
-                try fm.copyItem(at: sourceURL, to: temporary)
-                defer { try? fm.removeItem(at: temporary) }
-                _ = try fm.replaceItemAt(destinationURL, withItemAt: temporary)
-            } else {
-                try fm.copyItem(at: sourceURL, to: destinationURL)
-            }
-        } catch {
-            if let backup { try? fm.removeItem(at: backup) }
-            throw error
-        }
-        return FileInstallToken(destination: destinationURL, backup: backup)
-    }
-
     func sidecarExists(forSource path: String) -> Bool {
         let sidecar = URL(fileURLWithPath: path).deletingPathExtension().appendingPathExtension("xmp")
         return FileManager.default.fileExists(atPath: sidecar.path)
@@ -106,6 +25,7 @@ extension ExportService {
         runId: String? = nil,
         onProgress: ((NativeExportProgress) -> Void)? = nil,
         resume: NativeExportResumeState? = nil,
+        shouldCancel: () -> Bool = { false },
         /// 每张「本次交付可用」的产物（含续跑跳过但文件仍在的）回调：
         /// 调用方（整套交付）据此生成联系表/画廊/manifest，避免另建一份计划。
         onWritten: ((_ photoId: String, _ url: URL) -> Void)? = nil
@@ -119,105 +39,49 @@ extension ExportService {
 
         let photos = try filteredPhotos(sessionId: sessionId, options: options)
         let sessionName = try sessionRepo.get(id: sessionId)?.name ?? sessionId
-        let destination = URL(fileURLWithPath: options.destination).standardizedFileURL
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let requested = URL(fileURLWithPath: options.destination).standardizedFileURL
+        try FileManager.default.createDirectory(at: requested, withIntermediateDirectories: true)
+        let canonicalDestination = try MoveJournal.canonicalPath(requested.path)
+        let destination = URL(fileURLWithPath: canonicalDestination, isDirectory: true)
 
-        var state = resume ?? NativeExportResumeState()
-        // D09：执行消费与预览**同一份** buildPlan（命名/重名/sidecar 判定唯一实现）。
-        // 旧实现把命名循环写在 execute 里，preview 另抄一份 → 两处规则可能漂移
-        //（预览显示的名字与真正写出的名字不一致）。
-        let built = buildPlan(
-            photos: photos,
-            options: options,
-            sessionName: sessionName,
-            destination: destination,
-            resumedNames: state.destinations,
-            completedPhotoIds: state.completedPhotoIds,
-            onPlanned: { photoId, name in
-                state.destinations[photoId] = name
-                state.onPlanned?(photoId, name)
-            }
-        )
-        // 保持原语义：解析出的名字写回续跑状态（检查点据此持久化）。
-        for (photoId, name) in built.resolvedNames {
-            state.destinations[photoId] = name
-        }
-        let plans = built.items
+        let state = resume ?? NativeExportResumeState()
+        let plans = buildPlan(
+            photos: photos, options: options, sessionName: sessionName, destination: destination,
+            resumedNames: state.destinations, completedPhotoIds: state.completedPhotoIds,
+            inspectSources: false, onPlanned: state.onPlanned)
         state.onPlanReady?()
+        // Persist all names before opening the publication log or writing any photo.
+        try persistExportCheckpoint(state.persistCheckpoint)
+        let journal = try state.persistCheckpoint.map { _ in
+            try ExportPublicationJournal(destination: destination, runID: state.publicationID ?? runId)
+        }
 
         var exported = 0
         var failed = 0
         var skipped = 0
         var completed = 0
         var errors: [String] = []
-        // E-3：目标目录的 canonical 路径只解析一次（循环内是同一常量）。
-        let canonicalDestination = canonicalPath(destination.path)
 
         for plan in plans {
-            if isCancelled(runId) {
+            if shouldCancel() || isCancelled(runId) {
                 skipped += 1
                 continue
             }
-            if state.completedPhotoIds.contains(plan.photo.id),
-               FileManager.default.fileExists(atPath: plan.url.path),
-               shouldSkipCompleted(plan: plan, options: options, state: state) {
-                exported += 1
-                completed += 1
-                onWritten?(plan.photo.id, plan.url)
-                onProgress?(NativeExportProgress(
-                    sessionId: sessionId, current: completed, total: plans.count,
-                    fileName: plan.name, bytesWritten: 0, status: "done"))
-                continue
-            }
-
-            // D1（深审）：安装回滚凭据 —— 覆盖既有文件前先留底，后续任一步失败
-            // 都把旧照片/旧 sidecar 恢复回来（旧实现按 created 无条件删除目标，
-            // 会把用户此前的交付删掉）。
-            var installToken: FileInstallToken?
             do {
-                try assertDestinationPath(plan.url, canonicalRoot: canonicalDestination)
-                // Wave2：子目录规则要求逐文件建目录（旧实现只建顶层 destination）。
-                let outputDirectory = plan.url.deletingLastPathComponent()
-                try FileManager.default.createDirectory(
-                    at: outputDirectory, withIntermediateDirectories: true)
-                if options.format == .original {
-                    installToken = try installFile(from: URL(fileURLWithPath: plan.photo.filepath), to: plan.url)
-                } else {
-                    // 临时文件放在最终目录内（同卷 + 同目录原子替换），名字用裸文件名。
-                    let temporary = outputDirectory.appendingPathComponent(
-                        ".\(plan.fileName).gather-export-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
-                    )
-                    defer { try? FileManager.default.removeItem(at: temporary) }
-                    #if canImport(ObjectiveC)
-                    try autoreleasepool {
-                        try convert(source: plan.photo.filepath, destination: temporary, options: options)
-                    }
-                    #else
-                    try convert(source: plan.photo.filepath, destination: temporary, options: options)
-                    #endif
-                    installToken = try installFile(from: temporary, to: plan.url)
-                }
-                if options.includeXmp {
-                    installToken?.backupSidecar()
-                    try copyXMPIfPresent(sourcePath: plan.photo.filepath, destinationPath: plan.url.path)
-                }
-                let bytes = (try? FileManager.default.attributesOfItem(atPath: plan.url.path)[.size] as? NSNumber)
-                    .map { Int($0.int64Value) } ?? 0
-                // 整套产物（照片 + sidecar）都写成了才丢弃备份：完成检查点也在此之后写入。
-                installToken?.commit()
+                let delivery = try publish(
+                    plan, options: options, state: state, journal: journal,
+                    canonicalRoot: canonicalDestination)
+                if let digest = delivery.digest { state.onFileVerified?(plan.photo.id, digest) }
+                state.onCompleted?(plan.photo.id, sidecarVersion(forSource: plan.photo.filepath))
                 exported += 1
                 completed += 1
                 onWritten?(plan.photo.id, plan.url)
-                state.completedPhotoIds.insert(plan.photo.id)
-                state.onCompleted?(plan.photo.id, sidecarVersion(forSource: plan.photo.filepath))
                 onProgress?(NativeExportProgress(
                     sessionId: sessionId, current: completed, total: plans.count,
-                    fileName: plan.name, bytesWritten: bytes, status: "done"))
+                    fileName: plan.name, bytesWritten: delivery.bytesWritten, status: "done"))
             } catch ExportServiceError.cancelled {
                 skipped += 1
             } catch {
-                // D1：失败 = 本次没有完成；恢复覆盖前的旧文件（本次新建则删除半成品）。
-                installToken?.rollback()
                 // Wave2：图片水印的校验失败是 GatherError（EXPORT_PARAMS_INVALID +
                 // field/reason）——取码上屏（UI 会翻译），不要退化成 NSError 的英文散文。
                 let message: String
@@ -238,6 +102,11 @@ extension ExportService {
             }
         }
 
+        // If checkpointing fails, keep the log and report the error. The
+        // next attempt can still validate every path already published.
+        try persistExportCheckpoint(state.persistCheckpoint)
+        if failed == 0 { journal?.discard() }
+
         return ExportResult(
             totalFiles: plans.count,
             exported: exported,
@@ -249,20 +118,172 @@ extension ExportService {
 
     // MARK: - Files and image conversion
 
-    private func copyXMPIfPresent(sourcePath: String, destinationPath: String) throws {
-        let source = URL(fileURLWithPath: sourcePath).deletingPathExtension().appendingPathExtension("xmp")
-        guard FileManager.default.fileExists(atPath: source.path) else { return }
-        let destination = URL(fileURLWithPath: destinationPath).deletingPathExtension().appendingPathExtension("xmp")
-        if FileManager.default.fileExists(atPath: destination.path) {
-            let sourceData = try Data(contentsOf: source)
-            let destinationData = try Data(contentsOf: destination)
-            if sourceData == destinationData { return }
-            // 问题 1（第三轮审查）验收：XMP 更新必须形成**新交付** —— 目标 sidecar 内容
-            // 与源不同时覆盖（原子写），而不是抛冲突或静默跳过。
-            try sourceData.write(to: destination, options: .atomic)
+    private func persistExportCheckpoint(_ save: (() throws -> Void)?) throws {
+        do {
+            try save?()
+        } catch where error is CancellationError || error is JobCancelledError {
+            throw error
+        } catch {
+            throw ExportCheckpointError(cause: error)
+        }
+    }
+
+    private func publish(
+        _ plan: PlannedOutput, options: ExportOptions, state: NativeExportResumeState,
+        journal: ExportPublicationJournal?, canonicalRoot: String
+    ) throws -> (digest: String?, bytesWritten: Int) {
+        let files = FileManager.default
+        let output = plan.url
+        let directory = output.deletingLastPathComponent()
+        try assertDestinationPath(output, canonicalRoot: canonicalRoot)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let source = URL(fileURLWithPath: plan.photo.filepath).resolvingSymlinksInPath()
+        let stage = journal?.stagingURL(for: output, name: plan.name)
+            ?? directory.appendingPathComponent(".gather-export-\(UUID().uuidString).part")
+        let stagedVersion = try FileVersion.existing(at: stage.path)
+        defer { _ = unlink(stage.path) }
+        let preparedDigest = journal?.digest(photoId: plan.photo.id, name: plan.name)
+
+        if let existing = try FileVersion.existing(at: output.path) {
+            // A concurrent or unrelated export may occupy a planned path. We can
+            // adopt it only when this checkpoint reserved it and its bytes match.
+            guard state.destinations[plan.photo.id] == plan.name else {
+                throw ExportServiceError.destinationChanged
+            }
+            let recorded = preparedDigest ?? state.fileDigests[plan.photo.id]
+            if recorded == nil, stagedVersion != nil { try files.removeItem(at: stage) }
+            let expected = try recorded ?? expectedDigestForLegacy(source: source, stage: stage, options: options)
+            let actual = try digest(at: output, version: existing)
+            guard actual == expected else { throw ExportServiceError.destinationChanged }
+            if options.includeXmp {
+                try copyXMPIfPresent(sourcePath: plan.photo.filepath, output: output, canonicalRoot: canonicalRoot)
+            }
+            return (actual, 0)
+        }
+
+        let version: FileVersion
+        let proof: String?
+        if let stagedVersion, let preparedDigest,
+           try digest(at: stage, version: stagedVersion) == preparedDigest {
+            version = stagedVersion
+            proof = preparedDigest
+        } else {
+            if stagedVersion != nil { try files.removeItem(at: stage) }
+            try renderOutput(from: source, to: stage, options: options)
+            version = try FileVersion(stage.path)
+            proof = journal != nil || state.onFileVerified != nil
+                ? try digest(at: stage, version: version) : nil
+            if let journal, let proof {
+                let staged = try FileHandle(forReadingFrom: stage)
+                defer { try? staged.close() }
+                try staged.synchronize()
+                try journal.record(photoId: plan.photo.id, name: plan.name, digest: proof)
+            }
+        }
+        try assertDestinationPath(output, canonicalRoot: canonicalRoot)
+        // The temporary image is in the output directory. Exclusive rename is
+        // atomic and refuses to replace a file created since the preflight.
+        do {
+            try renameExclusively(stage.path, to: output.path)
+        } catch IngestService.IngestError.destinationExists(_) {
+            throw ExportServiceError.destinationChanged
+        }
+        do {
+            if options.includeXmp {
+                try copyXMPIfPresent(sourcePath: plan.photo.filepath, output: output, canonicalRoot: canonicalRoot)
+            }
+        } catch {
+            // An XMP failure can roll back our newly published photo. Do not
+            // delete an external replacement that appeared in the meantime.
+            if (try? FileVersion(output.path)) == version { _ = unlink(output.path) }
+            throw error
+        }
+        return (proof, Int(version.size))
+    }
+
+    private func renderOutput(from source: URL, to stage: URL, options: ExportOptions) throws {
+        let sourceVersion = try FileVersion(source.path)
+        if options.format == .original {
+            try FileManager.default.copyItem(at: source, to: stage)
+        } else {
+            #if canImport(ObjectiveC)
+            try autoreleasepool { try convert(source: source.path, destination: stage, options: options) }
+            #else
+            try convert(source: source.path, destination: stage, options: options)
+            #endif
+        }
+        guard try FileVersion(source.path) == sourceVersion else {
+            throw ExportServiceError.sourceChanged
+        }
+    }
+
+    private func expectedDigestForLegacy(source: URL, stage: URL, options: ExportOptions) throws -> String {
+        if options.format == .original { return try digest(at: source, version: FileVersion(source.path)) }
+        try renderOutput(from: source, to: stage, options: options)
+        return try digest(at: stage, version: FileVersion(stage.path))
+    }
+
+    private func digest(at url: URL, version: FileVersion) throws -> String {
+        let hash = try FileHasher.sha256File(url.path)
+        guard try FileVersion(url.path) == version else { throw ExportServiceError.destinationChanged }
+        return hash
+    }
+
+    private func copyXMPIfPresent(sourcePath: String, output: URL, canonicalRoot: String) throws {
+        let requested = sidecarURL(forSource: sourcePath)
+        guard FileManager.default.fileExists(atPath: requested.path) else { return }
+        let source = requested.resolvingSymlinksInPath()
+        guard let sourceVersion = try FileVersion.existing(at: source.path) else {
+            throw ExportServiceError.sourceChanged
+        }
+        let destination = output.deletingPathExtension().appendingPathExtension("xmp")
+        try assertDestinationPath(destination, canonicalRoot: canonicalRoot)
+        let data = try Data(contentsOf: source)
+        guard (try? FileVersion(source.path)) == sourceVersion else { throw ExportServiceError.sourceChanged }
+        if try Self.matchesExportSidecar(data, at: destination) { return }
+
+        let stage = destination.deletingLastPathComponent()
+            .appendingPathComponent(".gather-export-xmp-\(UUID().uuidString).part")
+        let descriptor = open(stage.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o666)
+        guard descriptor >= 0 else { throw fileError(errno, path: stage.path) }
+        defer { _ = unlink(stage.path) }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        try file.write(contentsOf: data)
+        try file.close()
+        try assertDestinationPath(destination, canonicalRoot: canonicalRoot)
+        try Self.installExportSidecar(stage, at: destination, matching: data)
+    }
+
+    /// Return false for an absent target and reject an existing target that cannot be reused.
+    static func matchesExportSidecar(_ expected: Data, at destination: URL) throws -> Bool {
+        do {
+            guard let version = try FileVersion.existing(at: destination.path) else { return false }
+            guard version.size == expected.count,
+                  try Data(contentsOf: destination) == expected,
+                  try FileVersion(destination.path) == version else {
+                throw ExportServiceError.xmpConflict
+            }
+            return true
+        } catch {
+            throw ExportServiceError.xmpConflict
+        }
+    }
+
+    /// Both jobs may observe an empty pathname. Use a filesystem-level exclusive
+    /// publish, then reuse only a byte-identical file if another job wins the race.
+    static func installExportSidecar(_ stage: URL, at destination: URL, matching data: Data) throws {
+        if renamex_np(stage.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return }
+        var failure = errno
+        if failure == ENOTSUP {
+            // Linking the staged regular file is also atomic and fails if the target exists.
+            if link(stage.path, destination.path) == 0 { return }
+            failure = errno
+        }
+        if failure == EEXIST {
+            guard try matchesExportSidecar(data, at: destination) else { throw ExportServiceError.xmpConflict }
             return
         }
-        try FileManager.default.copyItem(at: source, to: destination)
+        throw fileError(failure, path: destination.path)
     }
 
     private func convert(source: String, destination: URL, options: ExportOptions) throws {

@@ -11,49 +11,15 @@ extension GalleryViewModel {
             selectAll(filteredPhotos.map(\.id))
             return
         }
-        // P1 下一波：服务端 criteria（facet / 规则）无法经 PhotoSelectionQuery 表达
-        // （那套只有 4 档 + 搜索串），改用 filter.photos 的 criteria 查询取 id 集，
-        // 保证"全选筛选结果"与网格是同一批照片。
-        if let criteria = activeCriteria {
-            let generation = fetchGeneration
-            do {
-                let result = try await photoAPI.search(try PhotoQuery(
-                    criteria: criteria, sessionId: sessionId, limit: 20_000))
-                guard generation == fetchGeneration else { return }
-                selectedIds = Set(result.photos.map(\.photoId))
-                isScopeSelection = true
-                if result.total > result.photos.count {
-                    GatherToastCenter.shared.show(
-                        type: .info,
-                        message: String(
-                            format: GatherLocalization.l(
-                                "已选中前 %lld 张（超出单次上限，请缩小筛选范围）"),
-                            result.photos.count))
-                }
-            } catch {
-                guard generation == fetchGeneration else { return }
-                actionError = CommandError(error)
-            }
-            return
-        }
-        // 与网格一致：读已提交查询（不是 300ms 防抖中的草稿），并用代数
-        // 防止 await 期间换筛选/搜索后把旧 20k 回填到新视图。
+        // Reuse the grid's committed criteria and variant setting.
         let generation = fetchGeneration
-        let committedSearch = committedSearch.trimmingCharacters(in: .whitespaces)
-        let filter: PhotoSelectionFilter
-        switch committedFilter {
-        case .all: filter = .all
-        case .hasFace: filter = .hasFace
-        case .noFace: filter = .noFace
-        case .offline: filter = .offline
-        }
         do {
             let result = try await photoAPI.select(
                 PhotoSelectionQuery(
                     sessionId: sessionId,
-                    search: committedSearch.isEmpty ? nil : committedSearch,
-                    filter: filter,
-                    limit: 20_000))
+                    limit: 20_000,
+                    criteria: activeCriteria,
+                    expandVariants: committedExpandVariants))
             guard generation == fetchGeneration else { return }
             selectedIds = Set(result.ids)
             isScopeSelection = true

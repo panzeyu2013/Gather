@@ -18,6 +18,26 @@ import Testing
 @testable import GatherProtocol
 
 struct DeliveryFilePhaseTests {
+    @Test func legacyUnknownBackupPreventsSidecarRemoval() async throws {
+        let db = try DeliveryTestSupport.makeDB()
+        defer { db.close() }
+        let repo = DeliveryRepo(connection: db)
+        let fixture = try DeliveryTestSupport.makeSyncedDelivery(repo: repo, backupPath: "")
+        _ = try db.prepare("UPDATE deliveries SET original_target_absent = 0 WHERE id = ?")
+            .run([.int(fixture.id)])
+        let row = try #require(try repo.get(fixture.xmpPath))
+        let port = RecordingDeliveryFilePort(storage: [row.xmpPath: "legacy sidecar"])
+        let phase = DeliveryFilePhase(
+            deliveryRepo: repo, files: port, fileLock: XMPFileLock(), fingerprint: { _ in "fp-base" })
+
+        let outcome = await phase.run(
+            xmpPath: row.xmpPath, payload: DeliveryTestSupport.cleanupPayload(for: row))
+
+        #expect(outcome == .skipped(.invalidBackup(reason: "XMP_WRITEBACK_ORIGINAL_UNKNOWN")))
+        #expect(port.contents(row.xmpPath) == "legacy sidecar")
+        #expect(port.removedPathsSnapshot.isEmpty)
+    }
+
     private func makeFixture(
         fingerprint: @escaping DeliveryFingerprintProvider = { _ in "fp-base" }
     ) throws -> (

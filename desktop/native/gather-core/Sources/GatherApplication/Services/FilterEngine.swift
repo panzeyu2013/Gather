@@ -127,6 +127,16 @@ public final class FilterEngine {
         }
     }
 
+    public func searchGlobally(_ input: PhotoQuery) throws -> PhotoSearchResult {
+        try translated { try query.searchGlobally(input) }
+    }
+
+    public func selectGlobally(
+        criteria: FilterGroup, sessionId: String, limit: Int
+    ) throws -> (ids: [String], truncated: Bool) {
+        try translated { try query.selectGlobally(criteria: criteria, sessionId: sessionId, limit: limit) }
+    }
+
     /// 图库全选：一次 CTE 取代表行 id（最多 20k）。
     public func filterGloballyIDs(
         criteria: FilterGroup, sessionId: String, limit: Int = 20_000

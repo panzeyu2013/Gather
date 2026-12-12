@@ -142,15 +142,7 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
     }
 
     public func search(_ query: PhotoQuery) async throws -> PhotoSearchResult {
-        try mapFilterError {
-            try filterEngine.withReadSnapshot { engine in
-                let photos = try engine.filterGlobally(
-                    criteria: query.criteria, sortBy: query.sortBy, sortOrder: query.sortOrder,
-                    limit: query.page.limit, offset: query.page.offset, sessionId: query.sessionId)
-                let total = try engine.countGlobally(criteria: query.criteria, sessionId: query.sessionId)
-                return PhotoSearchResult(photos: photos, total: total)
-            }
-        }
+        try mapFilterError { try filterEngine.searchGlobally(query) }
     }
 
     public func select(_ query: PhotoSelectionQuery) async throws -> PhotoSelectionIds {
@@ -168,21 +160,20 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
         if let search = query.search, !search.isEmpty {
             conditions.append(.rule(FilterRule(field: "filename", operator: .contains, value: .string(search))))
         }
+        if let criteria = query.criteria { conditions.append(.group(criteria)) }
         let criteria = FilterGroup(logic: .and, conditions: conditions)
         let limit = query.limit ?? 20_000
-        // 一次 CTE 取代表行 id（旧实现按 500/页循环，20k=41 次全量扫描）。
-        let (ids, total) = try mapFilterError {
-            try filterEngine.withReadSnapshot { engine in
-                let ids = try engine.filterGloballyIDs(
-                    criteria: criteria, sessionId: query.sessionId, limit: limit)
-                let total = try engine.countGlobally(criteria: criteria, sessionId: query.sessionId)
-                return (ids, total)
+        let (ids, truncated) = try mapFilterError {
+            if let expandVariants = query.expandVariants {
+                return try photoRepo.gallerySelection(
+                    sessionId: query.sessionId, criteria: criteria, expandVariants: expandVariants, limit: limit)
             }
+            return try filterEngine.selectGlobally(criteria: criteria, sessionId: query.sessionId, limit: limit)
         }
         let digest = SHA256.hash(Data(ids.sorted().joined(separator: "\n").utf8))
             .map { String(format: "%02x", $0) }
             .joined()
-        return PhotoSelectionIds(ids: ids, idsHash: digest, truncated: total > ids.count)
+        return PhotoSelectionIds(ids: ids, idsHash: digest, truncated: truncated)
     }
 
     // MARK: - 保存查询（§3.7.3）
@@ -564,6 +555,8 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
     private func mapFilterError<T>(_ body: () throws -> T) throws -> T {
         do {
             return try body()
+        } catch let error as PhotoFilterQueryError {
+            throw Self.mappedFilterError(error)
         } catch FilterEngineError.fieldUnknown(let field) {
             throw GatherError(code: .FILTER_FIELD_UNKNOWN, params: ["field": field])
         } catch FilterEngineError.unsupportedOperatorForField(let field, let op) {

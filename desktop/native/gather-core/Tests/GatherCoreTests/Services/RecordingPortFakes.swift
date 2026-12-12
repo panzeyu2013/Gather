@@ -16,6 +16,7 @@
 import Foundation
 import GatherProtocol
 import GatherDelivery
+import GatherPersistence
 
 // MARK: - 通用注入错误
 
@@ -371,6 +372,19 @@ final class RecordingMetadataMutation: MetadataMutationPort, @unchecked Sendable
         onKeywordDelta?(added, removed)
         lock.withLock { deltasStorage.append((sessionId, photoId, added, removed)) }
         return Self.result(photoId: photoId, dirtyFields: [.keywords])
+    }
+
+    func queueScopedKeywordDelta(
+        photo: PhotoLookupRow, expectedTarget: String, added: [String], removed: [String],
+        owned: [String: Set<MetadataMutationSource>], existingKeywords: [String]?
+    ) async throws -> WritebackKeywordReceipt? {
+        guard let queued = try await queueKeywordDelta(
+            sessionId: photo.sessionId, photoId: photo.id, added: added, removed: removed,
+            owned: owned, existingKeywords: existingKeywords
+        ) else { return nil }
+        return WritebackKeywordReceipt(
+            photoId: photo.id, xmpPath: expectedTarget, added: added,
+            removed: removed, revision: queued.revision)
     }
 
     /// 取出并清空 queuePhotoValues 记录（photoId + values 元组，供旧 drain() 调用点）。

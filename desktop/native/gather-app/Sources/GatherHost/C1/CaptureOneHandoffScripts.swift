@@ -7,12 +7,12 @@ extension CaptureOneBridge {
     static func handoffDocumentsScript(appName: String) -> String {
         """
         \(escapedFieldHandler)
-        \(handoffPathHandler)
+        \(captureOnePathHandler)
         tell application "\(appName)"
           set gaOutput to "DOCUMENTS" & linefeed
           repeat with gaDocument in documents
             set gaID to id of gaDocument as text
-            set gaPath to my handoffPath(path of gaDocument)
+            set gaPath to my captureOnePath(path of gaDocument)
             set gaName to name of gaDocument as text
             set gaOutput to gaOutput & my escapeField(gaID) & tab & my escapeField(gaName) & tab & my escapeField(gaPath) & linefeed
           end repeat
@@ -25,7 +25,7 @@ extension CaptureOneBridge {
         let requested = paths.map(handoffPathCandidates).joined(separator: ", ")
         return """
         \(escapedFieldHandler)
-        \(handoffPathHandler)
+        \(captureOnePathHandler)
         tell application "\(appName)"
         \(handoffDocumentGuard(document))
           set gaOutput to "PREVIEW" & tab & my escapeField(gaCollectionID) & tab & my escapeField(name of gaCollection as text) & linefeed
@@ -80,7 +80,7 @@ extension CaptureOneBridge {
         }
         return """
         \(escapedFieldHandler)
-        \(handoffPathHandler)
+        \(captureOnePathHandler)
         tell application "\(appName)"
         \(handoffDocumentGuard(document))
           if gaCollectionID is not \(handoffLiteral(collectionID)) then return "ERROR" & tab & "collection"
@@ -118,7 +118,7 @@ extension CaptureOneBridge {
           considering case
             set gaDocuments to {}
             repeat with gaCandidate in (every document whose id is gaDocumentID)
-              if (id of gaCandidate as text) is gaDocumentID and (my handoffPath(path of gaCandidate)) is gaDocumentPath then
+              if (id of gaCandidate as text) is gaDocumentID and (my captureOnePath(path of gaCandidate)) is gaDocumentPath then
                 set end of gaDocuments to contents of gaCandidate
               end if
             end repeat
@@ -132,22 +132,8 @@ extension CaptureOneBridge {
         """
     }
 
-    private static let handoffPathHandler = """
-    on handoffPath(gaValue)
-      if gaValue is missing value then return ""
-      if class of gaValue is text then return gaValue
-      return POSIX path of gaValue
-    end handoffPath
-    """
-
     private static func handoffPathCandidates(_ path: String) -> String {
-        let canonical = ScanPath.canonical(path)
-        var paths = canonical == path ? [path] : [path, canonical]
-        if canonical.hasPrefix("/tmp/") || canonical.hasPrefix("/var/") {
-            let alias = "/private" + canonical
-            if !paths.contains(alias) { paths.append(alias) }
-        }
-        return "{\(paths.map(handoffLiteral).joined(separator: ", "))}"
+        "{\(captureOnePathSpellings(path).map(handoffLiteral).joined(separator: ", "))}"
     }
 
     // Reuse the common literal escaping. Encode line breaks as expressions so filenames

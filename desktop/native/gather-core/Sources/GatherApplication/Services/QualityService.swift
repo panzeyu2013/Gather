@@ -192,15 +192,12 @@ public final class QualityService: @unchecked Sendable {
     public func analyze(
         sessionId: String,
         photoIds: [String]? = nil,
-        context: JobRunContext? = nil
+        context: JobRunContext? = nil,
+        expectedIndexSequence: Int? = nil
     ) async throws -> [QualityResult] {
         // P2：分析输入与工作区可见性同口径（移出的照片不再参与评分与排名）。
-        let sessionPhotos = try photoRepo.getBySessionProjection(sessionId: sessionId)
-            .filter { PhotoVisibility.isVisible(archivedAt: $0.archivedAt) }
-        let requested = photoIds.map(Set.init)
-        let photos: [PhotoProjectionRow] = requested
-            .map { set in sessionPhotos.filter { set.contains($0.id) } }
-            ?? PhotoAssets.collapse(sessionPhotos)
+        let sessionPhotos = try visiblePhotos(sessionId: sessionId, photoIds: photoIds)
+        let photos = photoIds == nil ? PhotoAssets.collapse(sessionPhotos) : sessionPhotos
         // 批量预载：每照片一次 IN 查询替代逐照片缓存/人脸查询（TS 同款）。
         let cachedByPhoto = try getCachedBatch(photos)
         let facesByPhoto = try getFacesBatch(sessionId: sessionId, photos: photos)
@@ -218,6 +215,9 @@ public final class QualityService: @unchecked Sendable {
             var checkpoint: [String: JSONValue] = ["nextPhotoIndex": .number(Double(current))]
             if let photoIds {
                 checkpoint["photoIds"] = .array(photoIds.map { .string($0) })
+            }
+            if let expectedIndexSequence {
+                checkpoint["expectedQualityIndex"] = .number(Double(expectedIndexSequence))
             }
             context?.updateProgress(JobProgressUpdate(
                 current: current,
@@ -337,7 +337,8 @@ public final class QualityService: @unchecked Sendable {
                         resultJson: try self.encodeJSON(result),
                         warningsJson: try self.encodeJSON(result.warnings),
                         fingerprint: result.inputFingerprint,
-                        updatedAt: result.updatedAt
+                        updatedAt: result.updatedAt,
+                        source: .init(photo: photo)
                     )
                 }
             } catch {
@@ -363,7 +364,8 @@ public final class QualityService: @unchecked Sendable {
                         resultJson: try self.encodeJSON(result),
                         warningsJson: try self.encodeJSON(result.warnings),
                         fingerprint: "failed:\(photo.updatedAt)",
-                        updatedAt: failedAt
+                        updatedAt: failedAt,
+                        source: .init(photo: photo)
                     )
                 }
             }
@@ -377,28 +379,26 @@ public final class QualityService: @unchecked Sendable {
         if !photos.isEmpty { reportProgress(photos.count) }
 
         // 全部 INSERT 单事务串行提交（并行计算阶段不碰写）。
-        try qualityRepo.insertResults(
+        try context?.throwIfCancelled()
+        let inputsAreCurrent = try qualityRepo.insertResults(
             outcomes.compactMap(\.insert),
             modelId: Self.modelId,
             modelVersion: Self.modelVersion
         )
         // TS: culling 查找缓存失效（新结果已提交）。
         invalidateCullingLookup?(sessionId)
+        guard inputsAreCurrent else {
+            throw DBError.message("质检期间照片已变化，请重新运行质量分析")
+        }
 
         var results = outcomes.map(\.result)
-        let groups = try loadSimilarityGroups(sessionId: sessionId)
-        try applyRelativeRanks(sessionId: sessionId, results: &results, groups: groups)
+        try applyRelativeRanks(sessionId: sessionId, results: &results, scoped: photoIds != nil)
         return results
     }
 
     /// TS: get —— 每照片最新一条 technical_quality 结果（IN 分块 + latest-map）。
     public func get(sessionId: String, photoIds: [String]? = nil) throws -> [QualityResult] {
-        let projection = try photoRepo.getBySessionProjection(sessionId: sessionId)
-            .filter { PhotoVisibility.isVisible(archivedAt: $0.archivedAt) }
-        let sessionIds = Set(projection.map(\.id))
-        let ids: [String] = photoIds
-            .map { Array(Set($0)).filter { sessionIds.contains($0) } }
-            ?? Array(sessionIds)
+        let ids = try visiblePhotos(sessionId: sessionId, photoIds: photoIds).map(\.id)
         if ids.isEmpty { return [] }
         let rows = try qualityRepo.latestResults(photoIds: ids)
         var latest: [String: QualityResult] = [:]
@@ -415,12 +415,18 @@ public final class QualityService: @unchecked Sendable {
             latest[row.photoId] = result
         }
         var results = Array(latest.values)
-        let groups = try loadSimilarityGroups(sessionId: sessionId)
-        try applyRelativeRanks(sessionId: sessionId, results: &results, groups: groups)
+        try applyRelativeRanks(sessionId: sessionId, results: &results, scoped: photoIds != nil)
         return results
     }
 
     // MARK: - 内部
+
+    private func visiblePhotos(sessionId: String, photoIds: [String]?) throws -> [PhotoProjectionRow] {
+        let projection = try photoIds.map {
+            try photoRepo.getBySessionProjection(sessionId: sessionId, photoIds: Set($0))
+        } ?? photoRepo.getBySessionProjection(sessionId: sessionId)
+        return projection.filter { PhotoVisibility.isVisible(archivedAt: $0.archivedAt) }
+    }
 
     /// TS: getCachedBatch —— 每照片同一 model/version 的全部存储结果
     /// （updated_at DESC；指纹精确匹配在 stat 后做）。
@@ -465,24 +471,22 @@ public final class QualityService: @unchecked Sendable {
         return faces
     }
 
-    /// TS: loadSimilarityGroups —— 最新 similarity_results 的组成员一次读完。
-    private func loadSimilarityGroups(sessionId: String) throws -> [Int: [String]]? {
-        try qualityRepo.latestSimilarityGroups(sessionId: sessionId)
-    }
-
     /// TS: applyRelativeRanks —— 仅持久化相似组内的成功结果按 qualityScore 降序
     /// 排名（组内非本次结果的照片不占位）。
     private func applyRelativeRanks(
         sessionId: String,
         results: inout [QualityResult],
-        groups: [Int: [String]]?
+        scoped: Bool
     ) throws {
         let successful = Dictionary(
             uniqueKeysWithValues: results
                 .filter { $0.status == .succeeded }
                 .map { ($0.photoId, $0) }
         )
-        let memberGroups = try groups ?? loadSimilarityGroups(sessionId: sessionId)
+        guard !successful.isEmpty else { return }
+        let memberGroups = try scoped
+            ? qualityRepo.latestSimilarityGroups(sessionId: sessionId, photoIds: Set(successful.keys))
+            : qualityRepo.latestSimilarityGroups(sessionId: sessionId)
         guard let memberGroups else { return }
         // 位置索引只建一次（性能审计 2026-11-17）：旧实现在「组 × 组员」嵌套循环里
         // 对 results 逐条线性 firstIndex —— 相似组覆盖整会话时是 O(n²)。这里保留

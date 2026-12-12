@@ -198,6 +198,44 @@ extension CaptureOneBridge {
         return flags
     }
 
+    static var reloadContextChanged: CaptureOneBridgeError {
+        .scriptFailed("Capture One's document, collection or filters changed during metadata reload.")
+    }
+
+    static func parseDeliveredReloadReport(
+        _ output: String, expected: Int
+    ) throws -> (context: String, flags: [String]) {
+        let report = output.trimmingCharacters(in: .newlines)
+        switch report {
+        case "ERROR\tcontext": throw reloadContextChanged
+        case "ERROR\tvariants":
+            throw CaptureOneBridgeError.scriptFailed("Capture One's matching variants changed during metadata reload.")
+        default: break
+        }
+        let lines = report.split(separator: "\n", omittingEmptySubsequences: false)
+        let prefix = "RELOAD\t"
+        guard lines.count == expected + 2, lines.last == "END",
+              let header = lines.first, header.hasPrefix(prefix) else {
+            throw CaptureOneBridgeError.scriptFailed("Unexpected delivered-photo reload report.")
+        }
+        let context = header.dropFirst(prefix.count)
+        let identifiers = context.split(separator: "\t", omittingEmptySubsequences: false)
+        let flags = lines.dropFirst().dropLast()
+        guard identifiers.count >= 3, identifiers.prefix(3).allSatisfy({ !$0.isEmpty }),
+              flags.allSatisfy({ $0 == "0" || $0 == "1" || $0 == "2" }) else {
+            throw CaptureOneBridgeError.scriptFailed("Unexpected delivered-photo reload report.")
+        }
+        return (String(context), flags.map(String.init))
+    }
+
+    static func reloadDocumentIdentity(from context: String) -> String? {
+        let fields = context.split(separator: "\t", omittingEmptySubsequences: false)
+        guard fields.count >= 2 else { return nil }
+        return CaptureOneHandoffDocument(
+            scriptID: unescapeVariantField(String(fields[0])),
+            name: "", path: unescapeVariantField(String(fields[1]))).id
+    }
+
     /// 红标报告解析：行数 = 请求数、每行只能是 "0"/"1"/"2"；否则 nil（契约漂移）。
     static func parseRejectedColorTagReport(_ output: String, expected: Int) -> [String]? {
         parseVariantWritebackReport(output, expected: expected, allowedFlags: ["0", "1", "2"])

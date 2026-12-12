@@ -148,7 +148,7 @@ public final class PhotoRepo: Sendable {
         return "(\(clauses))"
     }
 
-    /// 资产组代表行的**唯一**排序规则：RAW 变体优先，其次最小 rowid
+    /// 资产组代表行规则：RAW 变体优先，其次最小 rowid
     /// （rowid = 导入顺序 ⇒ 展示顺序稳定）。asset 为空时短路文件名检查。
     ///
     /// 必须全仓共用：图库全局查询（FilterEngine.filterGlobally 的
@@ -157,6 +157,11 @@ public final class PhotoRepo: Sendable {
     /// 元数据），且筛选计数与页内容会互相矛盾。
     public static func preferredRowOrderSQL(alias: String) -> String {
         "\(rawPreferenceSQL(alias: alias)) DESC, \(alias).rowid"
+    }
+
+    /// 同一规则的 GROUP BY 形式，在匹配的变体中选代表行。
+    static func preferredGroupRowIDSQL(alias: String) -> String {
+        "COALESCE(MIN(CASE WHEN \(rawPreferenceSQL(alias: alias)) = 1 THEN \(alias).rowid END), MIN(\(alias).rowid))"
     }
 
     static func rawPreferenceSQL(alias: String) -> String {
@@ -177,10 +182,28 @@ public final class PhotoRepo: Sendable {
         return try rows.map { try PhotoRow(row: $0) }
     }
 
+    private static let photoProjectionColumns = """
+        p.id, p.session_id, p.filepath, p.filename, p.checksum, p.checksum_file_size, p.checksum_file_mtime_ms,
+        p.status, p.asset_id, p.asset_file_id, p.width, p.height, p.created_at, p.updated_at, p.archived_at
+        """
+
     public func getBySessionProjection(sessionId: String) throws -> [PhotoProjectionRow] {
         let rows = try connection.prepare(
-            "SELECT id, session_id, filepath, filename, checksum, checksum_file_size, checksum_file_mtime_ms, status, asset_id, asset_file_id, width, height, created_at, updated_at, archived_at FROM photos WHERE session_id = ? ORDER BY rowid"
+            "SELECT \(Self.photoProjectionColumns) FROM photos p WHERE p.session_id = ? ORDER BY p.rowid"
         ).query([.text(sessionId)])
+        return try rows.map { try PhotoProjectionRow(row: $0) }
+    }
+
+    public func getBySessionProjection(sessionId: String, photoIds: Set<String>) throws -> [PhotoProjectionRow] {
+        guard !photoIds.isEmpty else { return [] }
+        let selection = String(decoding: try RepoJSONCoding.encoder.encode(photoIds), as: UTF8.self)
+        // Keep the small selection as the outer input, then seek each primary key.
+        let rows = try connection.prepare("""
+            SELECT \(Self.photoProjectionColumns)
+            FROM json_each(?) selected CROSS JOIN photos p ON p.id = selected.value
+            WHERE p.session_id = ?
+            ORDER BY p.rowid
+            """).query([.text(selection), .text(sessionId)])
         return try rows.map { try PhotoProjectionRow(row: $0) }
     }
 
@@ -236,10 +259,9 @@ public final class PhotoRepo: Sendable {
         rows: [PhotoPageRow], cursor: Int64?, memberRoles: [String: String], faceCounts: [String: Int]
     ) {
         try connection.withReadSnapshot { reader in
-            let page = if input.hasCriteria {
-                try PhotoFilterQuery(connection: reader).assetPage(
-                    sessionId: input.sessionId, criteria: input.criteria,
-                    afterFirstRowid: input.afterFirstRowid, limit: input.limit, descending: input.isDescending)
+            let page = if input.hasCriteria || input.isDescending
+                || input.startAtPhotoId != nil || input.startAtFilepath != nil {
+                try PhotoFilterQuery(connection: reader).assetPage(input)
             } else {
                 try PhotoRepo(connection: reader).readAssetPage(
                     sessionId: input.sessionId, afterFirstRowid: input.afterFirstRowid, limit: input.limit)
@@ -250,6 +272,13 @@ public final class PhotoRepo: Sendable {
             let counts = (try? FaceRepo(connection: reader).countsByPhoto(sessionId: input.sessionId, photoIds: ids)) ?? [:]
             return (page.rows, page.cursor, roles, counts)
         }
+    }
+
+    public func gallerySelection(
+        sessionId: String, criteria: FilterGroup, expandVariants: Bool, limit: Int
+    ) throws -> (ids: [String], truncated: Bool) {
+        try PhotoFilterQuery(connection: connection).gallerySelection(
+            sessionId: sessionId, criteria: criteria, expandVariants: expandVariants, limit: limit)
     }
 
     private func readAssetPage(
@@ -393,17 +422,24 @@ public final class PhotoRepo: Sendable {
             let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
             let rows = try statements.statement(
                 connection,
-                "SELECT id, session_id, filepath FROM photos WHERE id IN (\(placeholders))"
+                "SELECT id, session_id, filepath, archived_at, status FROM photos WHERE id IN (\(placeholders))"
             ).query(chunk.map { .text($0) })
-            photos.append(contentsOf: rows.map {
-                PhotoLookupRow(
-                    id: $0[0].textValue ?? "",
-                    sessionId: $0[1].textValue ?? "",
-                    filepath: $0[2].textValue ?? ""
-                )
-            })
+            photos.append(contentsOf: rows.map(Self.lookupRow))
         }
         return photos
+    }
+
+    public func getBySessionLookup(sessionId: String) throws -> [PhotoLookupRow] {
+        try connection.prepare("""
+            SELECT id, session_id, filepath, archived_at, status
+            FROM photos WHERE session_id = ? ORDER BY rowid
+            """).query([.text(sessionId)]).map(Self.lookupRow)
+    }
+
+    private static func lookupRow(_ row: DBRow) -> PhotoLookupRow {
+        PhotoLookupRow(id: row[0].textValue ?? "", sessionId: row[1].textValue ?? "",
+                       filepath: row[2].textValue ?? "", archivedAt: row[3].textValue,
+                       status: row[4].textValue ?? "")
     }
 
     /// 全库指纹（跨会话导入去重 / replace 目标定位）。只读。

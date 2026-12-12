@@ -185,12 +185,23 @@ struct FaceEmbeddingModelTests {
     // 手动条件：GATHER_MODEL_TESTS=1 swift test --filter FaceEmbeddingModelTests
     @Test(.enabled(if: IntegrationTestGate.modelTestsEnabled))
     func factoryUsesBundledIdentityModelForEmptyPath() throws {
-        let spec = try FaceEmbeddingModelFactory.make(modelPath: "", modelVersion: "").spec
+        let bundled = try FaceEmbeddingModelFactory.make(modelPath: "", modelVersion: "")
+        let spec = bundled.spec
         #expect(spec.modelId == "coreml-SFace")
         #expect(spec.dimension == 128)
         #expect(spec.weightHash != nil)
         #expect(try FaceEmbeddingModelFactory.make(modelPath: "   ", modelVersion: "x").spec == spec)
         #expect(try FaceEmbeddingModelFactory.spec(modelPath: "", modelVersion: "").signature == spec.signature)
+
+        let embedder = try #require(bundled as? CoreMLFaceEmbedder)
+        let image = try makeGradientImage(width: 112, height: 112)
+        let transform = FaceSimilarityTransform(a: 1, b: 0, tx: 8.5, ty: 4.25)
+        let aligned = try #require(FaceAligner.alignedCrop(image, transform: transform))
+        let pixelEmbedding = try embedder.embedUsingNativePixels(aligned)
+        let native = try #require(pixelEmbedding)
+        let reference = try embedder.embed(alignedFace: aligned)
+        #expect(native == reference)
+        #expect(try embedder.embedUsingNativePixels(image) == nil)
     }
 
     @Test func factoryThrowsForMissingOrWrongFormatModel() throws {

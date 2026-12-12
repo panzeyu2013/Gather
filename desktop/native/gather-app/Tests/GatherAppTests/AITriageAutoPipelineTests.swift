@@ -90,12 +90,15 @@ private func pipelineJob(
     createdAt: String = "2026-11-11T00:00:00Z",
     finishedAt: String = ""
 ) -> AnalysisJobData {
-    AnalysisJobData(
+    let quality = type == .qualityScore
+        ? AITriageAutoPipeline.qualityJobParams(sessionId: sessionId, indexSequence: 0) : nil
+    return AnalysisJobData(
         id: id, type: type, scopeType: "session", scopeId: sessionId,
-        dedupeKey: "\(type.rawValue):\(id)", status: status, priority: 0,
+        dedupeKey: quality?.dedupeKey ?? "\(type.rawValue):\(id)", status: status, priority: 0,
         progressCurrent: progressCurrent, progressTotal: progressTotal,
         progressMessage: progressMessage,
-        inputFingerprint: "", modelId: "", modelVersion: "", checkpoint: [:],
+        inputFingerprint: quality?.inputFingerprint ?? "", modelId: "", modelVersion: "",
+        checkpoint: quality?.checkpoint ?? [:],
         attemptCount: 0, leaseOwner: "", heartbeatAt: "",
         errorCode: "", errorMessage: "",
         createdAt: createdAt, startedAt: "", finishedAt: finishedAt,
@@ -116,15 +119,16 @@ private func makePipeline(
 ) -> AITriageAutoPipeline {
     let deps = AITriageAutoPipeline.Dependencies(
         listJobs: { feed.current },
-        enqueueQualityJob: { sessionId in
+        indexSequence: { _ in 0 },
+        enqueueQualityJob: { sessionId, _ in
             feed.recordEnqueue(sessionId)
             return pipelineJob(id: "q1", type: .qualityScore, status: .queued)
         },
-        generateTriage: { sessionId in
+        generateTriage: { sessionId, _ in
             feed.recordGenerate(sessionId)
             return pipelineSummary()
         },
-        applyTriage: { input in
+        applyTriage: { input, _ in
             feed.recordApply(input)
             return TriageApplyResult(appliedPhotos: 2)
         },

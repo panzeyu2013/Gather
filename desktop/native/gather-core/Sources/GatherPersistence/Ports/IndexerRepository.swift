@@ -12,6 +12,7 @@ public protocol IndexerRepository {
     func pruneOrphanAssets(fileIds: [String]) throws
 
     func fileStats(sessionId: String) throws -> [AssetFileStatRow]
+    func fileStats(sessionId: String, assetFileIds: Set<String>) throws -> [AssetFileStatRow]
     func updateAssetFile(
         assetFileId: String,
         volumeId: String,
@@ -61,6 +62,13 @@ public protocol IndexerRepository {
     func deleteSimilarityResults(sessionId: String) throws
     func sessionIds(photoIds: [String]) throws -> Set<String>
     func photoIdsBySession(photoIds: [String]) throws -> [String: [String]]
+}
+
+public extension IndexerRepository {
+    func fileStats(sessionId: String, assetFileIds: Set<String>) throws -> [AssetFileStatRow] {
+        guard !assetFileIds.isEmpty else { return [] }
+        return try fileStats(sessionId: sessionId).filter { assetFileIds.contains($0.id) }
+    }
 }
 
 extension IndexerRepo: IndexerRepository {}

@@ -6,9 +6,9 @@ enum VisibleAssetPageKeys {
 
     static func page(
         connection: DBConnection, sessionId: String, after cursor: Int64?,
-        limit: Int, descending: Bool = false
+        limit: Int, descending: Bool = false, inclusive: Bool = false
     ) throws -> [Key] {
-        let comparison = descending ? "<" : ">"
+        let comparison = (descending ? "<" : ">") + (inclusive ? "=" : "")
         let direction = descending ? "DESC" : "ASC"
         let cursorParams = cursor.map { [DBValue.int($0)] } ?? []
         if (1...800).contains(limit) {

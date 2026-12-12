@@ -754,18 +754,18 @@ struct CullingViewModelAPITests {
         let jobs = B5bJobAPIStub()
         let queued = b5bJobData(id: "q1", type: .qualityScore, status: .queued, scopeId: "s1")
         quality.analyzeResult = queued
-        // 建单后第一轮 500ms 轮询读到终态：任务收尾 + 刷新挑片页。
+        // 首轮轮询读到终态，收尾任务并刷新挑片页。
         jobs.jobs = [b5bJobData(id: "q1", type: .qualityScore, status: .succeeded, scopeId: "s1")]
         await culling.setPage(vmPage([vmAsset("p1")]))
         let vm = CullingViewModel(
             sessionId: "s1", culling: culling, navigation: navigation,
-            metadata: B6bMetadataAPIStub(), jobs: jobs, quality: quality
+            metadata: B6bMetadataAPIStub(), jobs: jobs, quality: quality,
+            qualityPollIntervalMilliseconds: 1
         )
         // WP4d：默认不可见（PageVisibility），页面挂载才启动画质轮询。
         vm.setVisible(true)
 
-        let task = Task { await vm.analyzeQuality() }
-        await task.value
+        await vm.analyzeQuality()
 
         #expect(quality.analyzeInputs.count == 1)
         #expect(quality.analyzeInputs.first?.sessionId == "s1")
@@ -807,13 +807,13 @@ struct CullingViewModelAPITests {
             rated: 0, labeled: 0, triage: triage))
         let vm = CullingViewModel(
             sessionId: "s1", culling: culling, navigation: StubNavigationAPI(),
-            metadata: B6bMetadataAPIStub(), jobs: jobs, quality: quality)
+            metadata: B6bMetadataAPIStub(), jobs: jobs, quality: quality,
+            qualityPollIntervalMilliseconds: 1)
         vm.setVisible(true)
         vm.setTriageEnabled(true)
         vm.triageAutoGenerate = true
 
-        let task = Task { await vm.analyzeQuality() }
-        await task.value
+        await vm.analyzeQuality()
         #expect(await culling.triageGenerateCalls == 1)
     }
 
@@ -846,13 +846,17 @@ struct CullingViewModelAPITests {
 
     // MARK: - B6b：metadata.conflicts / resolve_conflict 迁移
 
-    @Test("B6b：load 的冲突列表走 MetadataAPI.conflicts（按 sessionId 查询）")
+    @Test("挑片首次加载刷新会话冲突，续页保留已取得的结果")
     func loadsConflictsFromMetadataAPI() async throws {
         let api = StubCullingAPI()
         let navigation = StubNavigationAPI()
         let metadata = B6bMetadataAPIStub()
         metadata.conflicts = [b6bConflict()]
-        await api.setPage(vmPage([vmAsset("p1")]))
+        await api.setPageResults([
+            CullingPage(assets: [vmAsset("p1")], total: 2,
+                        nextCursor: CullingPageCursor(sort: .importOrder, rowId: 1)),
+            vmPage([vmAsset("p2")]),
+        ])
         let vm = CullingViewModel(
             sessionId: "s1", culling: api, navigation: navigation,
             metadata: metadata, jobs: B5bJobAPIStub(), quality: B5bQualityAPIStub()
@@ -860,8 +864,12 @@ struct CullingViewModelAPITests {
 
         await vm.load()
 
-        // 冲突查询是 detached 任务（P2-8 版本守卫），等待其落地。
+        // The session request can finish after the first page is displayed.
         #expect(await waitUntilAsync { vm.conflicts.count == 1 })
+        #expect(vm.conflicts.first?.xmpPath == "/shoot/a.xmp")
+        await vm.loadMore()
+        await Task.yield()
+        #expect(vm.page?.assets.map(\.photo.id) == ["p1", "p2"])
         #expect(vm.conflicts.first?.xmpPath == "/shoot/a.xmp")
         #expect(metadata.conflictCalls == ["s1"])
     }
@@ -937,7 +945,7 @@ struct CullingViewModelAPITests {
     // MARK: - Cut 4 / 4a-2b：可见性钩子
 
     @Test("4a-2b：setVisible(false) 停画质轮询，true 恢复，shutdown 后不复活")
-    func setVisibleControlsQualityPolling() async {
+    func setVisibleControlsQualityPolling() async throws {
         #expect(CullingViewModel.defaultQualityPollIntervalMilliseconds == 500)
         let culling = B8CullingAPIStub()
         let navigation = B8NavigationAPIStub()
@@ -955,33 +963,31 @@ struct CullingViewModelAPITests {
             metadata: metadata, jobs: jobs, quality: quality,
             qualityPollIntervalMilliseconds: 10
         )
+        defer { vm.shutdown() }
         // WP4d：默认不可见（统一 PageVisibility 契约），页面挂载后才变为可见。
         #expect(!vm.isActive)
         vm.setVisible(true)
         #expect(vm.isActive)
 
         let analyze = Task { await vm.analyzeQuality() }
-        #expect(await waitUntilAsync(timeout: 5) { jobs.listFilters.count >= 1 })
+        try #require(await waitUntilAsync { jobs.listFilters.count >= 1 })
 
-        // 隐藏：轮询任务被取消，analyzeQuality 立即返回，窗口内不得再发命令。
+        let first = try #require(vm.qualityPollTask)
         vm.setVisible(false)
+        try await requireStopped(first)
         await analyze.value
-        #expect(vm.isActive == false)
-        // 隐藏只取消轮询：隐藏前已在途的一次 jobs.list 可能尚未记上，先等它
-        // 落定再取基线，随后窗口内再出现调用才说明轮询没停。
-        let stopped = await awaitStableCount { jobs.listFilters.count }
-        #expect(await awaitStableCount { jobs.listFilters.count } == stopped, "隐藏后不得继续轮询 JobAPI.list")
+        #expect(!vm.isActive)
+        #expect(vm.qualityPollTask == nil)
+        let stopped = jobs.listFilters.count
 
-        // 恢复：仍在排队的画质任务重新开轮询（进度不丢）。
         vm.setVisible(true)
-        #expect(await waitUntilAsync(timeout: 5) { jobs.listFilters.count > stopped })
+        try #require(await waitUntilAsync { jobs.listFilters.count > stopped })
 
-        // 关闭：取消轮询；setVisible(true) 明确 no-op。
+        let resumed = try #require(vm.qualityPollTask)
         vm.shutdown()
-        // 同隐藏窗口：关闭前已在途的调用先落定。
-        let shutDown = await awaitStableCount { jobs.listFilters.count }
+        try await requireStopped(resumed)
         vm.setVisible(true)
-        #expect(await awaitStableCount { jobs.listFilters.count } == shutDown, "shutdown 后 setVisible(true) 不得重启轮询")
+        #expect(vm.qualityPollTask == nil)
     }
 
     @Test("4a-2b：隐藏期领域变更只登记，setVisible(true) 补刷")

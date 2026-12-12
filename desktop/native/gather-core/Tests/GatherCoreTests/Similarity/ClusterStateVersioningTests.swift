@@ -72,6 +72,16 @@ struct ClusterStateVersioningTests {
         #expect(ClusterStateVersioning.stateDigest(reordered) == digest, "行序不得影响摘要")
     }
 
+    @Test("状态摘要保留历史 UTF-8 长度前缀编码")
+    func digestMatchesPersistedUTF8Fixture() {
+        let state = clusterState(
+            components: [["戏🚦", "a:;"]],
+            groups: [["戏🚦", "a:;"]],
+            hashes: ["戏🚦": "0", "a:;": "F"]
+        )
+        #expect(ClusterStateVersioning.stateDigest(state) == "fnv1a64:0c258135a68c7fd5")
+    }
+
     @Test("state_digest：分量归属 / 组种子 / 哈希任一变化都会变")
     func digestSensitiveToContent() {
         let digest = ClusterStateVersioning.stateDigest(baseState)

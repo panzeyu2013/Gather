@@ -120,7 +120,7 @@ public final class PhotoFilterQuery {
         "event_identifier", "model_release_id", "property_release_id",
     ]
 
-    private let connection: DBConnection
+    let connection: DBConnection
 
     public init(connection: DBConnection) {
         self.connection = connection
@@ -201,15 +201,60 @@ public final class PhotoFilterQuery {
         descending: Bool = false
     ) throws -> (rows: [PhotoPageRow], cursor: Int64?) {
         let clause = try buildWhereClause(criteria ?? FilterGroup(logic: .and, conditions: []))
+        return try readAssetPage(
+            sessionId: sessionId, clause: clause, cursor: afterFirstRowid, limit: limit, descending: descending)
+    }
+
+    func assetPage(_ query: PhotoPageQuery) throws -> (rows: [PhotoPageRow], cursor: Int64?) {
+        let clause = try buildWhereClause(query.criteria ?? FilterGroup(logic: .and, conditions: []))
+        var cursor = query.afterFirstRowid
+        let anchored = query.startAtPhotoId != nil || query.startAtFilepath != nil
+        if anchored {
+            cursor = try assetStartRowID(query: query, clause: clause)
+            guard cursor != nil else { return ([], nil) }
+        }
+        return try readAssetPage(
+            sessionId: query.sessionId, clause: clause, cursor: cursor, limit: query.limit,
+            descending: query.isDescending, inclusive: anchored)
+    }
+
+    private func assetStartRowID(query: PhotoPageQuery, clause: FilterWhereClause) throws -> Int64? {
+        let filter = clause.sql.isEmpty ? "" : "AND (\(clause.sql))"
+        let join = clause.sql.contains("pmc.") ? "LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id" : ""
+        for (column, value) in [("id", query.startAtPhotoId), ("filepath", query.startAtFilepath)] {
+            guard let value else { continue }
+            // Match the target in the same snapshot and compute the group's key
+            // from the same matching variants used by ordinary filtered paging.
+            let row = try connection.prepare("""
+                SELECT MIN(p.rowid)
+                FROM photos p
+                \(join)
+                WHERE p.session_id = ? AND \(PhotoVisibility.visiblePredicate()) \(filter)
+                  AND COALESCE(NULLIF(p.asset_id, ''), p.id) = (
+                    SELECT COALESCE(NULLIF(target.asset_id, ''), target.id)
+                    FROM photos target
+                    WHERE target.\(column) = ? AND target.session_id = ?
+                      AND \(PhotoVisibility.visiblePredicate(alias: "target"))
+                  )
+                """).get([.text(query.sessionId)] + clause.params + [.text(value), .text(query.sessionId)])
+            if let rowID = row?[0].intValue { return rowID }
+        }
+        return nil
+    }
+
+    private func readAssetPage(
+        sessionId: String, clause: FilterWhereClause, cursor: Int64?, limit: Int,
+        descending: Bool, inclusive: Bool = false
+    ) throws -> (rows: [PhotoPageRow], cursor: Int64?) {
         let predicate = clause.sql.isEmpty ? "1=1" : clause.sql
         let direction = descending ? "DESC" : "ASC"
-        let comparison = descending ? "<" : ">"
-        let cursorValue = afterFirstRowid ?? (descending ? Int64.max : 0)
+        let comparison = (descending ? "<" : ">") + (inclusive ? "=" : "")
+        let cursorValue = cursor ?? (descending ? Int64.max : 0)
         let gids: [VisibleAssetPageKeys.Key]
         if clause.sql.isEmpty {
             gids = try VisibleAssetPageKeys.page(
                 connection: connection, sessionId: sessionId, after: cursorValue,
-                limit: max(1, limit), descending: descending)
+                limit: max(1, limit), descending: descending, inclusive: inclusive)
         } else {
             let groups = try connection.prepare("""
                 WITH matching AS (
@@ -253,187 +298,6 @@ public final class PhotoFilterQuery {
         }
         // 排序方向一致：降序页的游标要回到组首，UI 只把它当不透明标记传回。
         return (rows, last.firstRowid)
-    }
-
-    /// TS: filterGlobally —— 引擎内钳制 limit 1..500 / offset ≥0。
-    public func filterGlobally(
-        criteria: FilterGroup,
-        sortBy: String? = nil,
-        sortOrder: String? = nil,
-        limit: Int? = nil,
-        offset: Int? = nil,
-        sessionId: String? = nil
-    ) throws -> [GlobalPhotoResult] {
-        let clause = try buildWhereClause(criteria)
-        let membershipFilter = membershipSql(sessionId)
-        let order: String
-        if let sortBy {
-            // Keep equal sort keys stable across pages and independent of rollup plan.
-            order = "ORDER BY \(resolveSortColumn(sortBy)) \(sortOrder == "asc" ? "ASC" : "DESC"), representatives.asset_key"
-        } else {
-            order = "ORDER BY p.rowid"
-        }
-        var params: [DBValue] = clause.params
-        if let sessionId { params.append(.text(sessionId)) }
-        let resultRows: String
-        let membershipSource: String
-        if let limit {
-            var pageLimit = "LIMIT ?"
-            params.append(.int(Int64(max(1, min(500, limit)))))
-            if let offset {
-                pageLimit += " OFFSET ?"
-                params.append(.int(Int64(max(0, offset))))
-            }
-            // Choose the page first. Membership uses the existing asset and
-            // photo ID indexes and includes visible members in other sessions.
-            resultRows = "page"
-            membershipSource = """
-                page AS MATERIALIZED (
-                  SELECT representatives.asset_key, representatives.photo_rowid
-                  FROM representatives JOIN photos p ON p.rowid = representatives.photo_rowid
-                  LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id
-                  \(order) \(pageLimit)
-                ), members AS MATERIALIZED (
-                  SELECT page.asset_key, member.session_id, member_session.name AS session_name
-                  FROM page CROSS JOIN photos member ON (
-                    (member.asset_id = page.asset_key AND member.asset_id <> '')
-                    OR (member.id = page.asset_key AND (member.asset_id IS NULL OR member.asset_id = ''))
-                  )
-                  JOIN sessions member_session ON member_session.id = member.session_id
-                  WHERE \(PhotoVisibility.visiblePredicate(alias: "member"))
-                  ORDER BY member.rowid
-                ),
-                """
-        } else {
-            resultRows = "representatives"
-            membershipSource = """
-                members AS (
-                  SELECT COALESCE(NULLIF(member.asset_id, ''), member.id) AS asset_key,
-                         member.session_id, member_session.name AS session_name
-                  FROM photos member JOIN sessions member_session ON member_session.id = member.session_id
-                  WHERE \(PhotoVisibility.visiblePredicate(alias: "member"))
-                ),
-                """
-        }
-        let sql = [
-            "WITH ranked AS (",
-            "SELECT p.rowid AS photo_rowid, COALESCE(NULLIF(p.asset_id, ''), p.id) AS asset_key,",
-            "ROW_NUMBER() OVER (PARTITION BY COALESCE(NULLIF(p.asset_id, ''), p.id)",
-            "  ORDER BY \(PhotoRepo.preferredRowOrderSQL(alias: "p"))) AS preference_rank",
-            "FROM photos p LEFT JOIN photo_metadata_cache pmc ON p.id = pmc.photo_id",
-            "WHERE (\(clause.sql.isEmpty ? "1=1" : clause.sql)) \(membershipFilter)",
-            "AND \(PhotoVisibility.visiblePredicate())",
-            "), representatives AS (",
-            "SELECT asset_key, photo_rowid FROM ranked WHERE preference_rank = 1",
-            "),",
-            membershipSource,
-            "asset_rollup AS (",
-            "SELECT asset_key, GROUP_CONCAT(DISTINCT session_id) AS session_ids,",
-            "GROUP_CONCAT(DISTINCT session_name) AS session_names FROM members GROUP BY asset_key",
-            ")",
-            "SELECT p.id AS photo_id, COALESCE(NULLIF(p.asset_id, ''), p.id) AS asset_id,",
-            "p.session_id, s.name AS session_name, p.filename, p.filepath, p.status,",
-            "COALESCE(pmc.rating, 0) AS rating, COALESCE(pmc.label, '') AS label,",
-            "COALESCE(pmc.keywords, '[]') AS keywords,",
-            "asset_rollup.session_ids AS session_ids,",
-            "asset_rollup.session_names AS session_names",
-            "FROM \(resultRows) AS representatives JOIN photos p ON p.rowid = representatives.photo_rowid",
-            "LEFT JOIN photo_metadata_cache pmc ON p.id = pmc.photo_id",
-            "JOIN sessions s ON p.session_id = s.id",
-            "LEFT JOIN asset_rollup ON asset_rollup.asset_key = representatives.asset_key",
-            order,
-        ].joined(separator: " ")
-
-        let rows = try connection.prepare(sql).query(params)
-        return rows.map { row in
-            // SELECT 共 12 列（0-11）：session_ids(10) / session_names(11)。
-            let sessionIds = (row[10].textValue ?? "").split(separator: ",").map(String.init)
-            let sessionNames = (row[11].textValue ?? "").split(separator: ",").map(String.init)
-            return GlobalPhotoResult(
-                photoId: row[0].textValue ?? "",
-                assetId: row[1].textValue ?? "",
-                sessionId: row[2].textValue ?? "",
-                sessionName: row[3].textValue ?? "",
-                sessionIds: sessionIds.isEmpty ? [row[2].textValue ?? ""] : sessionIds,
-                sessionNames: sessionNames.isEmpty ? [row[3].textValue ?? ""] : sessionNames,
-                filename: row[4].textValue ?? "",
-                filepath: row[5].textValue ?? "",
-                status: row[6].textValue ?? "",
-                rating: row[7].doubleValue
-                    ?? row[7].intValue.map(Double.init) ?? 0,
-                label: row[8].textValue ?? "",
-                keywords: parseKeywords(row[9].textValue ?? "[]")
-            )
-        }
-    }
-
-    /// TS: countGlobally。
-    /// 图库“全选”专用：一次 CTE 取代表行 id，最多 20k。
-    /// 与 filterGlobally 同源（同 WHERE/同 preferred 代表行），只去掉跨会话 rollup。
-    public func filterGloballyIDs(
-        criteria: FilterGroup,
-        sessionId: String,
-        limit: Int
-    ) throws -> [String] {
-        let clause = try buildWhereClause(criteria)
-        let sql = """
-            WITH matching AS (
-              SELECT p.rowid AS photo_rowid,
-                     COALESCE(NULLIF(p.asset_id, ''), p.id) AS asset_key
-              FROM photos p
-              LEFT JOIN photo_metadata_cache pmc ON p.id = pmc.photo_id
-              WHERE (\(clause.sql.isEmpty ? "1=1" : clause.sql))
-                AND p.session_id = ?
-                AND \(PhotoVisibility.visiblePredicate())
-            ), ranked AS (
-              SELECT matching.asset_key, matching.photo_rowid,
-                     ROW_NUMBER() OVER (PARTITION BY matching.asset_key
-                       ORDER BY \(PhotoRepo.preferredRowOrderSQL(alias: "p"))) AS preference_rank
-              FROM matching JOIN photos p ON p.rowid = matching.photo_rowid
-            ), representatives AS (
-              SELECT asset_key, photo_rowid FROM ranked WHERE preference_rank = 1
-            )
-            SELECT p.id AS photo_id
-            FROM representatives JOIN photos p ON p.rowid = representatives.photo_rowid
-            ORDER BY p.rowid
-            LIMIT ?
-            """
-        var params = clause.params
-        params.append(.text(sessionId))
-        params.append(.int(Int64(max(1, min(20_000, limit)))))
-        let rows = try connection.prepare(sql).query(params)
-        return rows.compactMap { $0[0].textValue }
-    }
-
-    public func countGlobally(criteria: FilterGroup, sessionId: String? = nil) throws -> Int {
-        let clause = try buildWhereClause(criteria)
-        let membershipFilter = membershipSql(sessionId)
-        var params = clause.params
-        if sessionId != nil { params.append(.text(sessionId!)) }
-        guard let row = try connection.prepare("""
-            SELECT COUNT(DISTINCT COALESCE(NULLIF(p.asset_id, ''), p.id)) AS count
-            FROM photos p LEFT JOIN photo_metadata_cache pmc ON p.id = pmc.photo_id
-            WHERE (\(clause.sql.isEmpty ? "1=1" : clause.sql)) \(membershipFilter)
-              AND \(PhotoVisibility.visiblePredicate())
-        """).get(params) else { return 0 }
-        return Int(row[0].intValue ?? 0)
-    }
-
-    /// TS: countPhotos —— __global__ 时 asset 去重。
-    public func countPhotos(sessionId: String, criteria: FilterGroup) throws -> Int {
-        let clause = try buildWhereClause(criteria)
-        let sessionFilter = sessionId == "__global__" ? "1=1" : "p.session_id = ?"
-        let allParams: [DBValue] = sessionId == "__global__" ? clause.params : [.text(sessionId)] + clause.params
-        let countExpression = sessionId == "__global__"
-            ? "COUNT(DISTINCT COALESCE(NULLIF(p.asset_id, ''), p.id))"
-            : "COUNT(DISTINCT p.id)"
-        guard let row = try connection.prepare("""
-            SELECT \(countExpression) AS count
-            FROM photos p LEFT JOIN photo_metadata_cache pmc ON p.id = pmc.photo_id
-            WHERE \(sessionFilter) AND (\(clause.sql.isEmpty ? "1=1" : clause.sql))
-              AND \(PhotoVisibility.visiblePredicate())
-        """).get(allParams) else { return 0 }
-        return Int(row[0].intValue ?? 0)
     }
 
     /// K0：相机（会话内，≥2 字符）+ 关键词（1 个汉字也允许，按 fold 包含匹配）。
@@ -1229,13 +1093,6 @@ public final class PhotoFilterQuery {
 
     // MARK: 辅助
 
-    private func membershipSql(_ sessionId: String?) -> String {
-        // 选中工作区时必须限制代表行本身属于该会话；只要求"资产在该会话有成员"
-        // 会让跨会话资产把别的会话行选成代表，UI 打开后跳到错误会话。
-        guard sessionId != nil else { return "" }
-        return "AND p.session_id = ?"
-    }
-
     private func resolveField(_ field: String) throws -> (prefix: String, col: String) {
         if Self.simpleFields.contains(field) {
             return ("p", field)
@@ -1246,7 +1103,7 @@ public final class PhotoFilterQuery {
         throw PhotoFilterQueryError.fieldUnknown(field)
     }
 
-    private func resolveSortColumn(_ sortBy: String) -> String {
+    func resolveSortColumn(_ sortBy: String) -> String {
         if sortBy == "date_taken" { return Self.normalizedDateTaken }
         if Self.simpleFields.contains(sortBy) { return "p.\(sortBy)" }
         if Self.metadataFields.contains(sortBy) { return "pmc.\(sortBy)" }
@@ -1350,6 +1207,10 @@ public protocol PhotoFilterQuerying {
         offset: Int?,
         sessionId: String?
     ) throws -> [GlobalPhotoResult]
+    func searchGlobally(_ query: PhotoQuery) throws -> PhotoSearchResult
+    func selectGlobally(
+        criteria: FilterGroup, sessionId: String, limit: Int
+    ) throws -> (ids: [String], truncated: Bool)
     /// 只取代表行 photo id（一次 CTE，最多 20k），供图库全选。
     func filterGloballyIDs(
         criteria: FilterGroup,

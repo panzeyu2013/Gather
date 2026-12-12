@@ -38,8 +38,6 @@ final class PhaseOneCollector: @unchecked Sendable {
     private var failedItems: [WritebackItem] = []
     private var pathErrors: [String: String] = [:]
     private var failed = 0
-    /// 每条交付（xmpPath）在写盘前取得的真实备份路径（S5c-2b-3b-1）。
-    private var backups: [String: String] = [:]
 
     func recordPrepared(_ entry: PreparedEntry) {
         lock.lock()
@@ -60,19 +58,6 @@ final class PhaseOneCollector: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if pathErrors[path] == nil { pathErrors[path] = message }
-    }
-
-    /// 同一交付只备份一次（共享 sidecar 的 RAW+JPEG 走同一 xmpPath）。
-    func needsBackup(path: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return backups[path] == nil
-    }
-
-    func recordBackup(path: String, backupPath: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        if backups[path] == nil { backups[path] = backupPath }
     }
 
     var preparedSnapshot: [PreparedEntry] {
@@ -97,12 +82,6 @@ final class PhaseOneCollector: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return pathErrors
-    }
-
-    var backupsSnapshot: [String: String] {
-        lock.lock()
-        defer { lock.unlock() }
-        return backups
     }
 
     var failedCount: Int {

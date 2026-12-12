@@ -307,6 +307,94 @@ struct OutputServiceConflictTests {
 
 @Suite("整套交付取消")
 struct OutputServiceCancelTests {
+    @Test("画廊生成期间取消仍记录当前配方已经落盘的成片")
+    func cancellationDuringGalleryPreservesCurrentRecipe() throws {
+        let (db, sessionId, source, _) = try makeWave2OutputFixture()
+        let root = testTempRoot().appendingPathComponent("gather-gallery-cancel-" + UUID().uuidString)
+        defer {
+            db.close()
+            try? FileManager.default.removeItem(atPath: source)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let recipe = OutputRecipe(
+            name: "Proof", format: .original,
+            gallery: OutputGalleryOptions(title: "Proof", thumbnailMaxDimension: 320, largeMaxDimension: 1024),
+            artifacts: [.photos, .gallery])
+        let input = OutputRunInput(sessionId: sessionId, destinationRoot: root.path, recipes: [recipe])
+        let destination = root.appendingPathComponent("Proof")
+        var reachedGallery = false
+        #expect(throws: CancellationError.self) {
+            _ = try makeOutputService(db).run(input: input, runId: "gallery-cancel", isCancelled: {
+                let names = (try? FileManager.default.contentsOfDirectory(atPath: destination.path)) ?? []
+                reachedGallery = names.contains { $0.hasPrefix(".gallery.partial-") }
+                return reachedGallery
+            })
+        }
+        #expect(reachedGallery)
+        let summary = try JSONDecoder().decode(OutputRunSummary.self, from: Data(
+            contentsOf: root.appendingPathComponent("manifest-gallery-cancel.json")))
+        let result = try #require(summary.recipes.first)
+        #expect(summary.cancelled == true)
+        #expect(result.exported == 2)
+        #expect(result.galleryPath == nil)
+        #expect(result.files?.count == 2)
+        for file in result.files ?? [] {
+            #expect(file.bytes > 0)
+            #expect(FileManager.default.fileExists(atPath: destination.appendingPathComponent(file.name).path))
+        }
+    }
+
+    @Test("完成检查点中断后复用已发布成片并拒绝相同大小的损坏成片")
+    func publicationJournalRecoversBeforeCompletionCheckpoint() throws {
+        let (db, sessionId, source, _) = try makeWave2OutputFixture()
+        let root = testTempRoot().appendingPathComponent("gather-export-journal-" + UUID().uuidString)
+        defer {
+            db.close()
+            try? FileManager.default.removeItem(atPath: source)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let actualRoot = root.appendingPathComponent("actual")
+        let alias = root.appendingPathComponent("alias")
+        try FileManager.default.createDirectory(at: actualRoot, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: actualRoot)
+        let recipe = OutputRecipe(name: "Proof", format: .jpeg, quality: 80)
+        var input = OutputRunInput(sessionId: sessionId, destinationRoot: alias.path, recipes: [recipe])
+        var resume: [String: OutputRecipeResume] = [:]
+        #expect(throws: ExportCheckpointError.self) {
+            _ = try makeOutputService(db).run(input: input, runId: "published", persistRecipeResume: { id, state in
+                guard state.completedPhotoIds.isEmpty else { throw CocoaError(.fileWriteUnknown) }
+                resume[id] = state
+            })
+        }
+        let saved = try #require(resume[recipe.id])
+        #expect(saved.completedPhotoIds.isEmpty)
+        #expect(saved.destinations.count == 2)
+        let destination = actualRoot.appendingPathComponent("Proof")
+        let name = try #require(saved.destinations.values.sorted().first)
+        let published = destination.appendingPathComponent(name)
+        let bytes = try Data(contentsOf: published)
+        let fileVersion = try FileVersion(published.path)
+        input.destinationRoot = actualRoot.path
+        let recovered = try makeOutputService(db).run(
+            input: input, runId: "recreated-job", resume: resume,
+            persistRecipeResume: { id, state in resume[id] = state })
+        #expect(recovered.totalExported == 2)
+        #expect(try FileVersion(published.path) == fileVersion)
+        let names = try FileManager.default.contentsOfDirectory(atPath: destination.path)
+        #expect(Set(names) == Set(saved.destinations.values))
+
+        let damaged = Data(repeating: 0, count: bytes.count)
+        try damaged.write(to: published)
+        let checked = try makeOutputService(db).run(
+            input: input, resume: resume, persistRecipeResume: { id, state in resume[id] = state })
+        #expect(checked.totalExported == 1)
+        #expect(checked.recipes.first?.failed == 1)
+        #expect(checked.recipes.first?.files?.contains { $0.name == name } == false)
+        #expect(try Data(contentsOf: published) == damaged)
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: destination.path)
+            .filter { $0.hasSuffix(".jpg") }) == Set(saved.destinations.values))
+    }
+
     @Test("取消后立即停止：不写 manifest")
     func cancellationStopsBeforeManifest() throws {
         let db = try makeTestDB()

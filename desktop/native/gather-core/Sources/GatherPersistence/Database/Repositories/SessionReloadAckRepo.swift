@@ -33,7 +33,7 @@ public struct SessionReloadAckRepo: Sendable {
 
     /// 旧版回执可能未覆盖全部照片，或未核对 C1 的实际值。待确认交付重新取证。
     public func upgradeLegacyReceipts() throws {
-        let marker = "migration.c1_verified_reload"
+        let marker = "migration.c1_verified_reload_metadata_fields"
         let settings = SettingsRepo(connection: connection)
         try connection.transaction(.immediate) {
             guard try settings.get(key: marker) == nil else { return }
@@ -60,36 +60,102 @@ public struct SessionReloadAckRepo: Sendable {
     /// 写入会话回执时重新比较快照，保证重载期间的新写回也需要自己的回执。
     public func acknowledge(_ batch: Batch) throws -> Bool {
         try connection.transaction(.immediate) {
-            guard try targets(sessionId: batch.sessionId) == batch.targets else { return false }
+            guard batch.photos.allSatisfy(\.canVerify),
+                  try targets(sessionId: batch.sessionId) == batch.targets else { return false }
             return try SessionRepo(connection: connection)
                 .setReloadAckedAt(sessionId: batch.sessionId, iso: nowISOString())
         }
     }
 
     private func targets(sessionId: String) throws -> [Target] {
-        try connection.prepare("""
-            SELECT d.id, d.revision, d.photo_path, d.xmp_path, d.updated_at, d.base_values_json
+        let rows = try connection.prepare("""
+            SELECT d.id, d.revision, d.photo_path, d.xmp_path, d.updated_at, d.base_values_json,
+                   di.attributes_json, di.keywords
             FROM delivery_sessions ds JOIN deliveries d ON d.id = ds.delivery_id
+            LEFT JOIN delivery_items di ON di.delivery_id = d.id AND di.status IN ('written', 'synced')
             WHERE ds.session_id = ? AND ds.confirmed_at = '' AND d.status IN ('written', 'synced')
             ORDER BY d.photo_path, d.id
-            """).query([.text(sessionId)]).map { row in
-                let values = try JSONValue.parse(row[5].textValue ?? "{}").objectValue ?? [:]
-                let rating = values["rating"]?.numberValue
-                    .flatMap { Int(exactly: $0) }
-                    .flatMap { (0...5).contains($0) ? $0 : nil }
-                let colorTag = values["label"]?.stringValue.flatMap { label in
-                    if label.isEmpty { return C1ColorTagMapping.rawValue(for: .none) }
-                    return CaptureOneColorLabel.allCases.first {
-                        $0.rawValue.caseInsensitiveCompare(label) == .orderedSame
-                    }.map(C1ColorTagMapping.rawValue(for:))
-                }
-                return Target(
-                    id: row[0].intValue ?? 0, revision: row[1].intValue ?? 0,
-                    photo: CaptureOneReloadTarget(
-                        photoPath: row[2].textValue ?? "", rating: rating, colorTag: colorTag),
-                    writePath: row[3].textValue ?? "",
-                    updatedAt: row[4].textValue ?? "")
+            """).query([.text(sessionId)])
+        let byDelivery = Dictionary(grouping: rows, by: { $0[0].intValue ?? 0 })
+        var seen = Set<Int64>()
+        return try rows.compactMap { row in
+            let id = row[0].intValue ?? 0
+            guard seen.insert(id).inserted else { return nil }
+            let writes = try (byDelivery[id] ?? []).compactMap { item -> ReloadWrite? in
+                guard let attributesJSON = item[6].textValue else { return nil }
+                return ReloadWrite(
+                    attributes: try JSONValue.parse(attributesJSON).objectValue ?? [:],
+                    addedKeywords: try JSONValue.parse(item[7].textValue ?? "[]").arrayValue ?? [])
             }
+            return Target(
+                id: id, revision: row[1].intValue ?? 0,
+                photo: Self.reloadTarget(
+                    path: row[2].textValue ?? "",
+                    values: try JSONValue.parse(row[5].textValue ?? "{}").objectValue ?? [:],
+                    writes: writes),
+                writePath: row[3].textValue ?? "",
+                updatedAt: row[4].textValue ?? "")
+        }
+    }
+
+    private struct ReloadWrite {
+        let attributes: [String: JSONValue]
+        let addedKeywords: [String]
+
+        var hasKeywordIntent: Bool {
+            !addedKeywords.isEmpty || attributes["keywords"] != nil || attributes["keywords_mode"] != nil
+        }
+
+        var hasKeywordAddition: Bool {
+            !addedKeywords.isEmpty || !(attributes["keywords"]?.arrayValue ?? []).isEmpty
+                || !(attributes["keywords_added"]?.arrayValue ?? []).isEmpty
+        }
+    }
+
+    private static func reloadTarget(
+        path: String, values: [String: JSONValue], writes: [ReloadWrite]
+    ) -> CaptureOneReloadTarget {
+        let keys = Set(writes.flatMap { $0.attributes.keys })
+        let rating = (writes.isEmpty || keys.contains("rating") ? values["rating"] : nil)?.numberValue
+            .flatMap { Int(exactly: $0) }.flatMap { (0...5).contains($0) ? $0 : nil }
+        let colorTag = (writes.isEmpty || keys.contains("label") ? values["label"] : nil)?.stringValue.flatMap { label in
+            if label.isEmpty { return C1ColorTagMapping.rawValue(for: .none) }
+            return CaptureOneColorLabel.allCases.first {
+                $0.rawValue.caseInsensitiveCompare(label) == .orderedSame
+            }.map(C1ColorTagMapping.rawValue(for:))
+        }
+        let keywordIntent = writes.contains(where: \.hasKeywordIntent)
+        var keywords: [String]?
+        if keywordIntent || writes.isEmpty {
+            keywords = values["keywords"]?.arrayValue
+            if keywords == nil, keywordIntent, !writes.contains(where: \.hasKeywordAddition) {
+                keywords = []
+            }
+        }
+
+        let description = values["descriptive"]?.objectValue ?? [:]
+        var changedText = Set<String>()
+        for write in writes {
+            if let fields = write.attributes["descriptive"]?.objectValue {
+                changedText.formUnion(fields.keys)
+            }
+        }
+        if writes.isEmpty { changedText.formUnion(description.keys) }
+        var unsupported = (keys.contains("rating") && rating == nil)
+            || (keys.contains("label") && colorTag == nil) || (keywordIntent && keywords == nil)
+            || !keys.isDisjoint(with: ["dateTaken", "latitude", "longitude"])
+        var textFields: [CaptureOneReloadTextField: String] = [:]
+        for key in changedText {
+            guard let field = CaptureOneReloadTextField(rawValue: key) else {
+                unsupported = true
+                continue
+            }
+            // XMP clears are represented by an absent property in the reread snapshot.
+            textFields[field] = description[key]?.stringValue ?? ""
+        }
+        return CaptureOneReloadTarget(
+            photoPath: path, rating: rating, colorTag: colorTag, keywords: keywords,
+            textFields: textFields, hasUnverifiedFields: unsupported)
     }
 
     /// 清掉该交付关联会话的 reload-ack；返回实际清零的会话数。

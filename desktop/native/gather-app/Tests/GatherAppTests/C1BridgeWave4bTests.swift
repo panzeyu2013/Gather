@@ -22,12 +22,18 @@ import GatherTestSupport
 
 @Suite("Capture One 交付重载")
 struct C1BridgeWave4bPreselectTests {
+    private static func reloadReport(_ flags: String, document: String = "fixture-document") -> String {
+        "RELOAD\t\(document)\t/fixtures/Library.cocatalog\tfixture-collection\tColor=Red\n"
+            + flags.trimmingCharacters(in: .newlines) + "\nEND\n"
+    }
+
     private func makeBridge(
         scripts: LockedBox<ScriptLog>,
         ack: LockedBox<ScriptLog>,
         written: @escaping (String) throws -> [String] = { _ in [] },
-        rating: Int? = nil,
-        reply: @escaping @Sendable (String) -> String = { _ in "1\n1" }
+        rating: Int? = 3,
+        reply: @escaping @Sendable (String) -> String = { _ in "1\n1" },
+        document: @escaping @Sendable (String) -> String = { _ in "fixture-document" }
     ) -> CaptureOneBridge {
         CaptureOneBridge(
             reloadSettleDelay: .zero,
@@ -40,7 +46,11 @@ struct C1BridgeWave4bPreselectTests {
             appleScriptRunner: { script in
                 scripts.lock.withLock { scripts.items.append(script) }
                 if script.contains("System Events") { return "Capture One" }
-                return reply(script)
+                let flags = reply(script)
+                if script.contains("set targetsToReload"), !flags.hasPrefix("ERROR\t") {
+                    return Self.reloadReport(flags, document: document(script))
+                }
+                return flags
             })
     }
 
@@ -104,8 +114,38 @@ struct C1BridgeWave4bPreselectTests {
             try await bridge.reloadMetadata(sessionId: "s1")
         }
         #expect(scripts.lock.withLock {
-            scripts.items.contains { $0.contains("{\"/shoot/a.jpg\", 4, missing value}") && $0.contains("rating of v") }
+            scripts.items.contains { $0.contains("{{\"/shoot/a.jpg\"}, 4, missing value, missing value, true}") && $0.contains("rating of v") }
         })
+        #expect(ack.lock.withLock { ack.items }.isEmpty)
+    }
+
+    @Test("关键词和标题必须回读，无法验证层级时即使收到成功标记也保持待确认")
+    func verifiesKeywordAndTextAndWithholdsAmbiguousHierarchy() async {
+        let scripts = LockedBox(ScriptLog())
+        let ack = LockedBox(ScriptLog())
+        let targets = [
+            CaptureOneReloadTarget(photoPath: "/shoot/a.jpg", keywords: ["beach"],
+                                   textFields: [.title: "one\ntwo"]),
+            CaptureOneReloadTarget(photoPath: "/shoot/b.jpg", keywords: ["People|Alice"]),
+        ]
+        let bridge = CaptureOneBridge(
+            reloadSettleDelay: .zero,
+            prepareReload: { _ in
+                CaptureOneReloadPlan(targets: targets) {
+                    ack.lock.withLock { ack.items.append("s1") }
+                }
+            },
+            appleScriptRunner: { script in
+                scripts.lock.withLock { scripts.items.append(script) }
+                return script.contains("System Events") ? "Capture One" : Self.reloadReport("1\n1")
+            })
+        await #expect(throws: CaptureOneBridgeError.reloadIncomplete(verified: 1, missing: 0, mismatched: 1)) {
+            try await bridge.reloadMetadata(sessionId: "s1")
+        }
+        let script = scripts.lock.withLock { scripts.items.last ?? "" }
+        #expect(script.contains("keywords of v"))
+        #expect(script.contains("status title of v"))
+        #expect(script.contains("(character id 10)"))
         #expect(ack.lock.withLock { ack.items }.isEmpty)
     }
 
@@ -123,7 +163,93 @@ struct C1BridgeWave4bPreselectTests {
         let batches = scripts.lock.withLock { scripts.items }.filter { $0.contains("reload metadata v") }
         #expect(batches.count == 2)
         #expect(batches.last?.contains("/shoot/\(limit).cr2") == true)
+        #expect(batches.last?.contains("\"fixture-document\" & (character id 9)") == true)
         #expect(ack.lock.withLock { ack.items } == ["s1"])
+    }
+
+    @Test("Reject receipts from a second Capture One document even when every row reports success")
+    func rejectsMixedDocumentReceipts() async {
+        let scripts = LockedBox(ScriptLog())
+        let ack = LockedBox(ScriptLog())
+        let limit = CaptureOneBridge.maxVariantWritebackItems
+        let bridge = makeBridge(scripts: scripts, ack: ack, written: { _ in
+            (0...limit).map { "/shoot/\($0).cr2" }
+        }, reply: { script in
+            script.contains("/shoot/\(limit).cr2") ? "1" : String(repeating: "1\n", count: limit)
+        }, document: { script in
+            script.contains("/shoot/\(limit).cr2") ? "another-document" : "fixture-document"
+        })
+        await #expect(throws: CaptureOneBridge.reloadContextChanged) {
+            try await bridge.reloadMetadata(sessionId: "s1")
+        }
+        #expect(ack.lock.withLock { ack.items }.isEmpty)
+    }
+
+    @Test("A bound workspace reloads only its active Capture One document",
+          arguments: ["fixture-document", "another-document"])
+    func checksWorkspaceBindingBeforeReload(activeDocument: String) async throws {
+        let scripts = LockedBox(ScriptLog())
+        let ack = LockedBox(ScriptLog())
+        let binding = CaptureOneHandoffDocument(
+            scriptID: "fixture-document", name: "Project", path: "/fixtures/Library.cocatalog").id
+        let bridge = CaptureOneBridge(
+            reloadSettleDelay: .zero,
+            prepareReload: { _ in
+                CaptureOneReloadPlan(targets: [
+                    CaptureOneReloadTarget(photoPath: "/shoot/same-in-both-catalogs.cr2", rating: 4),
+                ], documentBinding: binding) {
+                    ack.lock.withLock { ack.items.append("s1") }
+                }
+            },
+            appleScriptRunner: { script in
+                scripts.lock.withLock { scripts.items.append(script) }
+                if script.contains("System Events") { return "Capture One" }
+                if script.contains("reload metadata v") {
+                    return Self.reloadReport("1", document: activeDocument)
+                }
+                return Self.reloadReport("", document: activeDocument).replacingOccurrences(of: "\n\nEND", with: "\nEND")
+            })
+        if activeDocument == "fixture-document" {
+            try await bridge.reloadMetadata(sessionId: "s1")
+            #expect(ack.lock.withLock { ack.items } == ["s1"])
+            let writeScript = try #require(scripts.lock.withLock {
+                scripts.items.first { $0.contains("reload metadata v") }
+            })
+            #expect(writeScript.contains("\"fixture-document\" & (character id 9)"))
+        } else {
+            await #expect(throws: CaptureOneBridgeError.self) {
+                try await bridge.reloadMetadata(sessionId: "s1")
+            }
+            #expect(ack.lock.withLock { ack.items }.isEmpty)
+            #expect(!scripts.lock.withLock { scripts.items }.contains { $0.contains("reload metadata v") })
+        }
+    }
+
+    @Test("Report changed collection or variant membership without acknowledging the delivery",
+          arguments: ["context", "variants"])
+    func membershipChangesStopAcknowledgement(reason: String) async {
+        let scripts = LockedBox(ScriptLog())
+        let ack = LockedBox(ScriptLog())
+        let bridge = makeBridge(
+            scripts: scripts, ack: ack, written: { _ in ["/shoot/p1.cr2"] },
+            reply: { _ in "ERROR\t" + reason })
+        await #expect(throws: CaptureOneBridgeError.self) {
+            try await bridge.reloadMetadata(sessionId: "s1")
+        }
+        let script = scripts.lock.withLock { scripts.items.last ?? "" }
+        #expect(script.contains("every document whose id is documentID"))
+        #expect(script.contains("filters of activeDocument"))
+        #expect(script.contains("if actualIDs does not contain (contents of expectedID)"))
+        #expect(script.contains("id of targetVariant"))
+        #expect(ack.lock.withLock { ack.items }.isEmpty)
+    }
+
+    @Test("Unframed or incomplete Capture One receipts are rejected",
+          arguments: ["1\n", "RELOAD\t\t/fixture\tcollection\n1\nEND", "RELOAD\tdoc\t/fixture\tcollection\n1"])
+    func rejectsUnscopedReports(report: String) {
+        #expect(throws: CaptureOneBridgeError.self) {
+            try CaptureOneBridge.parseDeliveredReloadReport(report, expected: 1)
+        }
     }
 }
 

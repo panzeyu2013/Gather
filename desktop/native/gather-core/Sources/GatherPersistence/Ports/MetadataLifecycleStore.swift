@@ -37,6 +37,8 @@ public protocol MetadataRetentionStore: Sendable {
     func orphanRoots(sessionId: String?) throws -> [String]
     /// 仍被任何交付引用的备份路径（全库；不接受作用域）。
     func referencedBackupPaths() throws -> Set<String>
+    /// Targets for which an older write may have left an unreferenced original backup.
+    func backupTargetsRequiringReview() throws -> Set<String>
     /// 某交付的全部关联会话与确认态（reload-ack 门禁的事实来源）。
     func linkedSessions(deliveryId: Int64) throws -> [(id: String, acked: Bool)]
     /// 零 item 且超龄的孤儿行：事务内复核后删除；返回 false = 复核不通过（skipped）。

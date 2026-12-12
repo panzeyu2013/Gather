@@ -27,7 +27,7 @@ public struct SessionIngestRunner {
                 field: "checkpoint", reason: "missing ingest request")
         }
         do {
-            return try JSONDecoder().decode(SessionIngestInput.self, from: data)
+            return try JSONValueCoding.decoder.decode(SessionIngestInput.self, from: data)
         } catch {
             throw GatherError.invalidParameter(
                 field: "checkpoint", reason: "invalid ingest request")
@@ -36,54 +36,121 @@ public struct SessionIngestRunner {
 
     public func run(
         _ payload: SessionIngestInput,
-        context: JobRunContext? = nil
+        context: JobRunContext? = nil,
+        moveJournalURL: URL? = nil
     ) async throws -> SessionIngestResult {
         let session = try requireSession(payload)
         let options = try makeOptions(payload: payload, session: session)
         try context?.throwIfCancelled(forceDbCheck: true)
-        let plan = try await planFor(payload: payload, options: options)
-        context?.updateProgress(JobProgressUpdate(
-            current: 0, total: plan.items.count + plan.alreadyPresent.count, phase: "copy"))
-        let result = ingestService.execute(
-            plan,
-            options: options,
-            shouldCancel: { context?.signal.aborted == true },
-            onProgress: { completed, total in
-                context?.updateProgress(JobProgressUpdate(
-                    current: completed, total: total, phase: "copy"))
-            }
-        )
 
+        let onProgress: (Int, Int) -> Void = { completed, total in
+            context?.updateProgress(JobProgressUpdate(
+                current: completed, total: total, phase: "copy"))
+        }
+        let result: IngestResult
         var registered = 0
         var unregistered: [String] = []
-        // alreadyPresent = 目标已存在且校验和一致（崩溃恢复/重复摄取）。
-        // 它们没有进 copied，但同样必须登记，否则文件永久留在 _ingest 且 job 成功。
-        let registerPaths = result.copied + result.alreadyPresent
-        if !registerPaths.isEmpty {
-            do {
-                let addResult = try sessionService.addPhotos(
-                    sessionId: payload.sessionId, filepaths: registerPaths, source: "ingest"
-                )
-                registered = addResult.added
-                unregistered = addResult.failedFiles
-            } catch {
-                registered = 0
-                unregistered = registerPaths
-                GatherLogger.log("ingest register failed: \(error)", level: .warn)
+        if options.moveInsteadOfCopy {
+            guard let moveJournalURL else {
+                throw GatherError.invalidParameter(field: "journal", reason: "move requires a persistent catalog")
             }
-        }
-        // Wave4a-F3：replace 覆盖的是既有照片的 filepath，登记走 INSERT OR IGNORE
-        // 不会重算哈希；这里刷新库内指纹（checksum/size/mtime），否则后续跨会话去重、
-        // 重复检测、交付 manifest 都会读到与文件内容不符的旧校验和。
-        if !result.replaced.isEmpty {
-            do {
-                let refreshed = try sessionService.refreshPhotoFingerprints(
-                    sessionId: payload.sessionId, filepaths: result.replaced)
-                GatherLogger.log(
-                    "ingest replace refreshed fingerprints: \(refreshed)", level: .debug)
-            } catch {
-                GatherLogger.log(
-                    "ingest replace fingerprint refresh failed: \(error)", level: .warn)
+            let job = try context?.claimedJob()
+            let journalKey = JobCreateParams.ingestMoveJournalKey
+            let checkpointValue = job?.checkpoint[journalKey]
+            let mayCreateJournal = job == nil
+                || checkpointValue == .string(JobCreateParams.ingestMoveJournalUnplanned)
+                || (checkpointValue == nil && job?.attemptCount == 1)
+            result = try await ingestService.executeRecoverableMove(
+                sourcePaths: payload.sourcePaths,
+                options: options,
+                journalURL: moveJournalURL,
+                makePlan: { try await planFor(payload: payload, options: options) },
+                register: { paths, replaced in
+                    try context?.throwIfCancelled(forceDbCheck: true)
+                    guard !paths.isEmpty else { return [] }
+                    let registration = try sessionService.addPhotos(
+                        sessionId: payload.sessionId, filepaths: paths, source: "ingest")
+                    let failed = Set(registration.failedFiles)
+                    let normalized = Dictionary(paths.map { ($0, ScanPath.canonical($0)) },
+                                                uniquingKeysWith: { first, _ in first })
+                    let visible = try sessionService.visibleIngestPaths(
+                        sessionId: payload.sessionId, paths: Set(normalized.values))
+                    var eligible = Set(paths.filter { path in
+                        guard let canonical = normalized[path] else { return false }
+                        return visible.contains(canonical) && !failed.contains(canonical)
+                    })
+                    // Replacement must update the registered fingerprint before
+                    // the older source can be removed.
+                    let registeredReplacements = replaced.filter(eligible.contains)
+                    let refreshed = try sessionService.refreshPhotoFingerprintPaths(
+                        sessionId: payload.sessionId,
+                        filepaths: registeredReplacements.compactMap { normalized[$0] })
+                    for path in registeredReplacements {
+                        if let canonical = normalized[path], !refreshed.contains(canonical) {
+                            eligible.remove(path)
+                        }
+                    }
+                    registered = eligible.count
+                    unregistered = paths.filter { !eligible.contains($0) }
+                    return eligible
+                },
+                shouldCancel: { context?.signal.aborted == true },
+                onProgress: onProgress,
+                journalMustExist: !mayCreateJournal,
+                expectedOperation: checkpointValue?.stringValue.flatMap(UUID.init(uuidString:)),
+                onPlanReady: { operation in
+                    guard let context, var checkpoint = job?.checkpoint else { return }
+                    let identity = JSONValue.string(operation.uuidString)
+                    if checkpoint[journalKey] != identity {
+                        checkpoint[journalKey] = identity
+                        try context.persistCheckpoint(checkpoint)
+                    } else {
+                        _ = try context.claimedJob()
+                    }
+                },
+                onTransition: { _, _ in }
+            )
+            try context?.throwIfCancelled(forceDbCheck: true)
+            if !unregistered.isEmpty || !result.failed.isEmpty {
+                // A partial move remains retryable through the same job and journal.
+                throw GatherError(code: .INGEST_TRANSFER_FAILED, params: [
+                    "path": result.failed.first?.sourcePath ?? unregistered.first ?? "",
+                    "reason": result.failed.first?.message ?? "destination registration incomplete"
+                ])
+            }
+        } else {
+            let plan = try await planFor(payload: payload, options: options)
+            onProgress(0, plan.items.count + plan.alreadyPresent.count)
+            result = ingestService.execute(
+                plan,
+                options: options,
+                shouldCancel: { context?.signal.aborted == true },
+                onProgress: onProgress
+            )
+
+            let registerPaths = result.copied + result.alreadyPresent
+            if !registerPaths.isEmpty {
+                do {
+                    let addResult = try sessionService.addPhotos(
+                        sessionId: payload.sessionId, filepaths: registerPaths, source: "ingest"
+                    )
+                    registered = addResult.added
+                    unregistered = addResult.failedFiles
+                } catch {
+                    registered = 0
+                    unregistered = registerPaths
+                    GatherLogger.log("ingest register failed: \(error)", level: .warn)
+                }
+            }
+            // Copy-mode replacements have an existing registration to refresh.
+            if !result.replaced.isEmpty {
+                do {
+                    let refreshed = try sessionService.refreshPhotoFingerprints(
+                        sessionId: payload.sessionId, filepaths: result.replaced)
+                    GatherLogger.log("ingest replace refreshed fingerprints: \(refreshed)", level: .debug)
+                } catch {
+                    GatherLogger.log("ingest replace fingerprint refresh failed: \(error)", level: .warn)
+                }
             }
         }
         let ingestResult = SessionIngestResult(
@@ -204,6 +271,7 @@ public struct SessionIngestRunner {
             renameTemplate: payload.renameTemplate,
             secondDestinationRoot: payload.secondDestinationRoot,
             verifyChecksum: payload.verifyChecksum,
+            moveInsteadOfCopy: payload.moveInsteadOfCopy,
             duplicatePolicy: payload.duplicatePolicy,
             sessionId: payload.sessionId,
             sessionSourceRoot: session.sourcePath,
@@ -215,6 +283,7 @@ public struct SessionIngestRunner {
     private func planFor(
         payload: SessionIngestInput, options: IngestOptions
     ) async throws -> IngestPlan {
+        try ingestService.validateMoveSelection(payload.sourcePaths, options: options)
         var existing: [String: String] = [:]
         var library: [String: SessionService.LibraryDuplicateTarget] = [:]
         var libraryCandidateSizes = Set<Int>()

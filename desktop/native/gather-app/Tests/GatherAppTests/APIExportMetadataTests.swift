@@ -201,19 +201,9 @@ struct APIExportTests {
         let api = fixture.api
 
         let first = Task { try await api.execute(Confirmed(input, source: .test)) }
-        try await waitForJob(fixture.jobService, type: .outputRun)
-        // 第二个 execute 能否**复用**既有活跃 job，取决于它是否在门放行前进入
-        // jobService.create → waitForResult 的 dedupe 等待。该状态不可直接观测，
-        // 故用有界负向窗口兜底：门放行前第二个 execute 不得终态（完成即说明它
-        // 没走 dedupe 等待，用例会明确失败而不是靠固定 sleep 赌调度）。
-        let secondFinished = LockedFlag()
-        let second = Task {
-            defer { secondFinished.set() }
-            return try await api.execute(Confirmed(input, source: .test))
-        }
-        #expect(
-            !(await waitUntilCondition(timeout: 0.5) { secondFinished.isSet }),
-            "第二个 execute 不得在门放行前终态（应阻塞在既有活跃 job 上）")
+        let job = try await waitForJob(fixture.jobService, type: .outputRun)
+        let second = Task { try await api.execute(Confirmed(input, source: .test)) }
+        try await requireSharedJobWaiters(fixture.jobService, jobId: job.id)
         gate.release()
 
         let firstResult = try await first.value
@@ -705,9 +695,12 @@ struct APIMetadataTests {
             attributes: ["rating": .number(5)], status: .written)
         _ = try fixture.deliveryRepo.upsertItem(
             xmpPath: xmpPath, photoId: p2, module: .metadata, status: .written)
-        _ = try fixture.deliveryRepo.markWritingForTesting(xmpPath: xmpPath, revision: 0)
+        let owner = "fixture"
+        _ = try fixture.deliveryRepo.claimWriting(xmpPath: xmpPath, revision: 0, leaseOwner: owner)
+        #expect(try fixture.deliveryRepo.prepareBackup(
+            xmpPath: xmpPath, revision: 0, leaseOwner: owner, backupPath: ""))
         _ = try fixture.deliveryRepo.markWritten(
-            xmpPath: xmpPath, revision: 0,
+            xmpPath: xmpPath, revision: 0, leaseOwner: owner,
             baseFingerprint: "fp-conflict",
             baseValues: .object(["rating": .number(3)]),
             backupPath: "")

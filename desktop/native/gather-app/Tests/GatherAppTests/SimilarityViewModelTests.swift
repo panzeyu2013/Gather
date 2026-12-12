@@ -723,49 +723,94 @@ struct SimilarityViewModelTests {
 
     // MARK: - Cut 4 / 4a-2b：可见性钩子
 
-    // 进度轮询：隐藏停（窗口内无 jobs.list），恢复起（按 isAnalyzing 重开），
-    // shutdown 后 setVisible(true) 不得复活。
-    @Test func setVisibleStopsAndResumesProgressPolling() async {
+    @Test func setVisibleStopsAndResumesProgressPolling() async throws {
         let (viewModel, api, jobs) = makeStubVM(poll: .milliseconds(10))
         let gate = AsyncGate()
         api.analyzeGate = gate
+        defer {
+            viewModel.shutdown()
+            gate.release()
+        }
         jobs.jobs = [b5bJobData(
             id: "j1", type: .similarityAnalyze, status: .running, scopeId: "s1"
         )]
         viewModel.setVisible(true)
         viewModel.startAnalyze()
-        #expect(await waitUntilAsync { jobs.listFilters.count >= 1 })
+        try #require(await waitUntilAsync { jobs.listFilters.count >= 1 })
 
+        let first = try #require(viewModel.pollTask)
         viewModel.setVisible(false)
-        let stopped = await awaitStableCount { jobs.listFilters.count }
-        #expect(await awaitStableCount { jobs.listFilters.count } == stopped, "隐藏后不得继续轮询 jobs.list")
+        try await requireStopped(first)
+        #expect(viewModel.pollTask == nil)
+        let stopped = jobs.listFilters.count
 
         viewModel.setVisible(true)
-        #expect(await waitUntilAsync { jobs.listFilters.count > stopped }, "恢复可见后进度轮询必须重启")
+        try #require(await waitUntilAsync { jobs.listFilters.count > stopped }, "恢复可见后进度轮询必须重启")
 
+        let resumed = try #require(viewModel.pollTask)
         viewModel.shutdown()
         gate.release()
-        let shutDown = await awaitStableCount { jobs.listFilters.count }
+        try await requireStopped(resumed)
         viewModel.setVisible(true)
-        #expect(await awaitStableCount { jobs.listFilters.count } == shutDown, "shutdown 后 setVisible(true) 不得重启轮询")
+        #expect(viewModel.pollTask == nil)
     }
 
     // 结果轮询：无结果时的 2s 轮询同样随可见性启停，shutdown 后不复活。
-    @Test func setVisibleStopsAndResumesResultPolling() async {
+    @Test func setVisibleStopsAndResumesResultPolling() async throws {
         let (viewModel, api, _) = makeStubVM(resultPoll: .milliseconds(10))
+        defer { viewModel.shutdown() }
         viewModel.setVisible(true)
-        #expect(await waitUntilAsync { api.resultQueries.count >= 1 })
+        try #require(await waitUntilAsync { api.resultQueries.count >= 1 })
 
+        let first = try #require(viewModel.resultPollTask)
         viewModel.setVisible(false)
-        let stopped = await awaitStableCount { api.resultQueries.count }
-        #expect(await awaitStableCount { api.resultQueries.count } == stopped, "隐藏后不得继续轮询 sim.result")
+        try await requireStopped(first)
+        #expect(viewModel.resultPollTask == nil)
+        let stopped = api.resultQueries.count
 
         viewModel.setVisible(true)
-        #expect(await waitUntilAsync { api.resultQueries.count > stopped }, "恢复可见后结果轮询必须重启")
+        try #require(await waitUntilAsync { api.resultQueries.count > stopped }, "恢复可见后结果轮询必须重启")
+
+        let resumed = try #require(viewModel.resultPollTask)
+        viewModel.shutdown()
+        try await requireStopped(resumed)
+        viewModel.setVisible(true)
+        #expect(viewModel.resultPollTask == nil)
+    }
+
+    @Test("隐藏前的结果响应不能覆盖或停止恢复后的轮询", arguments: [false, true])
+    func cancelledResultPollCannotPublish(failed: Bool) async throws {
+        let (viewModel, api, _) = makeStubVM(resultPoll: .milliseconds(1))
+        let firstResponse = AsyncGate()
+        let nextResponse = AsyncGate()
+        defer {
+            viewModel.shutdown()
+            firstResponse.release()
+            nextResponse.release()
+        }
+        api.resultGate = firstResponse
+        api.resultValue = b8SimilarityResult(threshold: 12)
+        api.resultError = failed ? APIError.failed("old response") : nil
+        viewModel.setVisible(true)
+        try #require(await waitUntilAsync { api.resultQueries.count == 1 })
+        let cancelled = try #require(viewModel.resultPollTask)
+        viewModel.setVisible(false)
+
+        api.resultGate = nextResponse
+        api.resultValue = nil
+        api.resultError = nil
+        viewModel.setVisible(true)
+        try #require(await waitUntilAsync { api.resultQueries.count == 2 })
+        let current = try #require(viewModel.resultPollTask)
+        let phase = viewModel.phase
+        firstResponse.release()
+        try await requireStopped(cancelled)
+        #expect(!current.isCancelled)
+        #expect(viewModel.result == nil)
+        #expect(viewModel.phase == phase)
 
         viewModel.shutdown()
-        let shutDown = await awaitStableCount { api.resultQueries.count }
-        viewModel.setVisible(true)
-        #expect(await awaitStableCount { api.resultQueries.count } == shutDown, "shutdown 后 setVisible(true) 不得重启结果轮询")
+        nextResponse.release()
+        try await requireStopped(current)
     }
 }

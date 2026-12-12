@@ -18,6 +18,8 @@ public struct HashGraphTable: Sendable {
 
     /// 理论上界：width 字节的最大汉明距离。threshold >= maxDistance 时任意两点相邻。
     public var maxDistance: Int { width * 8 }
+    /// Every difference between two rows must be in a bit that differs from the first row.
+    let pairDistanceUpperBound: Int
 
     public init(hashes: [String]) throws {
         var width = 8
@@ -26,12 +28,20 @@ public struct HashGraphTable: Sendable {
             if byteCount > width { width = byteCount }
         }
 
-        var bytes = [UInt8](repeating: 0, count: hashes.count * width)
+        var bytes = [UInt8](repeating: 0, count: width == 8 ? 0 : hashes.count * width)
         var words: [UInt64] = []
+        var varyingBits: UInt64 = 0
         if width == 8 { words.reserveCapacity(hashes.count) }
 
         for (index, hash) in hashes.enumerated() {
             if hash.isEmpty { throw ClusterGraphError.invalidHash(hash) }
+            if width == 8 {
+                var word: UInt64 = 0
+                for digit in hash.utf8 { word = (word << 4) | UInt64(try Self.hexValue(digit)) }
+                if let first = words.first { varyingBits |= word ^ first }
+                words.append(word)
+                continue
+            }
             var chars = Array(hash.utf8)
             if chars.count % 2 != 0 { chars.insert(48, at: 0) } // '0'
             let pairs = chars.count / 2
@@ -44,19 +54,13 @@ public struct HashGraphTable: Sendable {
                 let lo = try Self.hexValue(chars[2 * pairIndex + 1])
                 bytes[base + byte] = (hi << 4) | lo
             }
-            if width == 8 {
-                var word: UInt64 = 0
-                for byte in 0..<8 {
-                    word = (word << 8) | UInt64(bytes[base + byte])
-                }
-                words.append(word)
-            }
         }
 
         self.count = hashes.count
         self.width = width
         self.bytes = bytes
         self.words = words
+        self.pairDistanceUpperBound = width == 8 ? varyingBits.nonzeroBitCount : width * 8
     }
 
     /// 两个节点下标的汉明距离。前提：0 <= a, b < count（width == 8 时 words.count == count）。

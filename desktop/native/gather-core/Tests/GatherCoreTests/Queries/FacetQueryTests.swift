@@ -110,10 +110,15 @@ struct FacetQueryTests {
         try queryInsertPhoto(db, id: "p1-raw", sessionId: sessionId, filepath: "/tmp/p1.NEF", assetId: "pair")
         try MetadataCacheRepo(connection: db).upsert(
             photoId: "p1-raw", sessionId: sessionId, data: MetadataCacheInput(cameraModel: "RAW"))
+        try queryInsertPhoto(db, id: "p1-later", sessionId: sessionId, filepath: "/tmp/p1-second.NEF", assetId: "pair")
+        try MetadataCacheRepo(connection: db).upsert(
+            photoId: "p1-later", sessionId: sessionId, data: MetadataCacheInput(cameraModel: "LATER RAW"))
 
         let query = FacetQuery(connection: db)
-        let empty = FilterGroup(logic: .and, conditions: [])
-        let results = try query.buckets(sessionId: sessionId, criteria: empty, dimensions: [.camera, .iso])
+        let allVariants = FilterGroup(logic: .and, conditions: [
+            .rule(FilterRule(field: "filename", operator: .neq, value: .string("other.JPG"))),
+        ])
+        let results = try query.buckets(sessionId: sessionId, criteria: allVariants, dimensions: [.camera, .iso])
         #expect(results[.camera]?.map(\.value) == ["A", "B", "RAW"])
         #expect(results[.iso] == [FacetBucket(value: "400", count: 2)])
 
@@ -122,8 +127,8 @@ struct FacetQueryTests {
         ])
         #expect(try query.buckets(sessionId: sessionId, criteria: jpeg, dimension: .camera)
                 == [FacetBucket(value: "A", count: 1)])
-        _ = try db.prepare("UPDATE photos SET archived_at = '2026-12-01' WHERE id = 'p1-raw'").run([])
-        #expect(try query.buckets(sessionId: sessionId, criteria: empty, dimension: .camera)
+        _ = try db.prepare("UPDATE photos SET archived_at = '2026-12-01' WHERE id IN ('p1-raw', 'p1-later')").run([])
+        #expect(try query.buckets(sessionId: sessionId, criteria: allVariants, dimension: .camera)
                 == [FacetBucket(value: "A", count: 2), FacetBucket(value: "B", count: 1)])
     }
 
@@ -135,6 +140,31 @@ struct FacetQueryTests {
         let top = try query.buckets(sessionId: sessionId, criteria: empty, dimension: .camera, limit: 1)
         #expect(top.count == 1)
         #expect(top[0].count == 2)
+    }
+
+    @Test("全库关键词稀疏与密集分支遵循 Unicode 前缀和有效桶上限")
+    func keywordRangeAndBucketLimit() throws {
+        let (db, sessionId) = try makeDB()
+        let query = FacetQuery(connection: db)
+        let criteria = FilterGroup(logic: .and, conditions: [])
+        let insert = try db.prepare("""
+            INSERT INTO photo_keywords (photo_id, keyword_path, updated_at) VALUES (?, ?, '2026-12-01')
+            """)
+        for prefix in ["活动👩🏽‍🎨", SemanticKeywordPath.scene] {
+            _ = try insert.run([.text("p1"), .text(prefix + "|B|子级")])
+            #expect(try query.keywordBuckets(sessionId: "__global__", criteria: criteria, limit: 1, prefix: prefix)
+                    == [FacetBucket(value: "B", count: 1)])
+
+            for (id, suffix) in [("p1", ""), ("p2", "|A"), ("p3", "X|C"), ("p1", "||空"), ("p2", "||空")] {
+                _ = try insert.run([.text(id), .text(prefix + suffix)])
+            }
+            for scope in ["__global__", sessionId] {
+                #expect(try query.keywordBuckets(sessionId: scope, criteria: criteria, limit: 1, prefix: prefix)
+                        == [FacetBucket(value: "A", count: 1)])
+                #expect(try query.keywordBuckets(sessionId: scope, criteria: criteria, limit: 3, prefix: prefix)
+                        == [FacetBucket(value: "A", count: 1), FacetBucket(value: "B", count: 1)])
+            }
+        }
     }
 
     @Test("批量 facet 与逐维结果一致，各维只移除自己的筛选条件")

@@ -241,8 +241,8 @@ struct AppRuntimeTests {
             let session = try fixture.sessionRepo.create(name: "linked", source: "test")
             let db = fixture.runtime.db
             _ = try db.prepare("""
-                INSERT INTO deliveries (xmp_path, photo_path, status, created_at, updated_at)
-                VALUES ('/shoot/shared.xmp', '/shoot/shared.cr2', 'synced', 'now', 'now')
+                INSERT INTO deliveries (xmp_path, photo_path, status, created_at, updated_at, base_values_json)
+                VALUES ('/shoot/shared.xmp', '/shoot/shared.cr2', 'synced', 'now', 'now', '{"rating":0}')
                 """).run()
             #expect(try fixture.sessionRepo.setReloadAckedAt(sessionId: session.id, iso: "legacy"))
             let receipts = SessionReloadAckRepo(connection: db)
@@ -251,13 +251,46 @@ struct AppRuntimeTests {
             #expect(try receipts.reloadAck(sessionId: session.id) == nil)
             #expect(try !receipts.acknowledge(beforeLink))
             let linked = try receipts.prepare(sessionId: session.id)
-            #expect(linked.photos == [CaptureOneReloadTarget(photoPath: "/shoot/shared.cr2")])
+            #expect(linked.photos == [CaptureOneReloadTarget(photoPath: "/shoot/shared.cr2", rating: 0)])
             #expect(try fixture.sessionRepo.setReloadAckedAt(sessionId: session.id, iso: "legacy"))
             try receipts.upgradeLegacyReceipts()
             #expect(try receipts.reloadAck(sessionId: session.id) == nil)
             #expect(try receipts.acknowledge(linked))
             try receipts.upgradeLegacyReceipts()
             #expect(try receipts.reloadAck(sessionId: session.id) != nil)
+        }
+    }
+
+    @Test("关键词与标题来自写后快照，无法读回的交付内容不能生成回执")
+    func reloadSnapshotCoversKeywordOnlyAndUnsupportedWrites() async throws {
+        try await withAppRuntimeFixture { fixture in
+            let session = try fixture.sessionRepo.create(name: "metadata-ack", source: "test")
+            let db = fixture.runtime.db
+            try insertPhoto(db, id: "p", sessionId: session.id, filepath: "/shoot/a.cr2")
+            let deliveries = DeliveryRepo(connection: db)
+            _ = try deliveries.createOrGet(xmpPath: "/shoot/a.xmp", photoPath: "/shoot/a.cr2")
+            _ = try deliveries.linkSession(xmpPath: "/shoot/a.xmp", sessionId: session.id)
+            _ = try deliveries.upsertItem(
+                xmpPath: "/shoot/a.xmp", photoId: "p", module: .metadata,
+                attributes: ["descriptive": .object(["title": .string("gather")])],
+                keywords: ["beach"], status: .written)
+            _ = try db.prepare("""
+                UPDATE deliveries SET status = 'written', base_values_json =
+                    '{"keywords":["beach"],"descriptive":{"title":"gather"}}' WHERE xmp_path = '/shoot/a.xmp'
+                """).run([])
+
+            let receipts = SessionReloadAckRepo(connection: db)
+            let expected = try #require(receipts.prepare(sessionId: session.id).photos.first)
+            #expect(expected.keywords == ["beach"])
+            #expect(expected.textFields == [.title: "gather"])
+            #expect(expected.canVerify)
+
+            _ = try db.prepare("""
+                UPDATE delivery_items SET attributes_json = '{"descriptive":{"modelReleaseID":["ID"]}}'
+                """).run([])
+            let unsupported = try receipts.prepare(sessionId: session.id)
+            #expect(unsupported.photos.first?.hasUnverifiedFields == true)
+            #expect(try !receipts.acknowledge(unsupported))
         }
     }
 

@@ -75,6 +75,70 @@ struct PhotoSemanticsRepoTests {
             .map(\.photoId) == ["p1", "p2"])
     }
 
+    @Test("标签搜索的轻量投影保留向量有效性、版本、可见性及顺序")
+    func labelSearchWithoutFeaturePayload() throws {
+        let (db, repo) = try makeRepo()
+        defer { db.close() }
+        let ids = ["a", "b", "other-dim", "bad-length", "missing-blob", "text", "archived", "offline", "old"]
+        try insertPhotos(db, ids: ids)
+        try repo.upsert(ids.map { semanticsRow($0, modelVersion: $0 == "old" ? Self.legacy : Self.current) })
+        try db.exec("""
+            UPDATE photo_semantics SET feature_dim = 0 WHERE photo_id = 'a';
+            UPDATE photo_semantics SET feature = X'00003c003c0000' WHERE photo_id = 'b';
+            UPDATE photo_semantics SET feature = X'00003c00', feature_dim = 2 WHERE photo_id = 'other-dim';
+            UPDATE photo_semantics SET feature_dim = 5 WHERE photo_id = 'bad-length';
+            UPDATE photo_semantics SET feature = NULL WHERE photo_id = 'missing-blob';
+            UPDATE photo_semantics SET feature = 'abcdef' WHERE photo_id = 'text';
+            UPDATE photos SET archived_at = '2026-12-11' WHERE id = 'archived';
+            UPDATE photos SET status = 'missing' WHERE id = 'offline';
+            """)
+
+        let rows = try repo.loadLabelRows(sessionId: "s1", photoIds: Array(ids.reversed()))
+        #expect(rows.map(\.photoId) == ["a", "b", "bad-length", "missing-blob", "old", "other-dim", "text"])
+        #expect(rows.map(\.featureByteCount) == [6, 7, 6, 0, 6, 4, 0])
+
+        let index = SemanticIndex(store: repo)
+        let outcome = try index.search(sessionId: "s1", labels: ["Beach"], limit: 2)
+        #expect(outcome.hits.map(\.photoId) == ["a", "b"])
+        #expect(outcome.hits.map(\.matchedLabels) == [["beach"], ["beach"]])
+        #expect(outcome.scanned == 2)
+        #expect(outcome.skipped == 4)
+        #expect(outcome.unavailableReason == nil)
+    }
+
+    @Test("语义检索的读快照跨并发写入保持一致")
+    func searchesKeepOneReadSnapshot() throws {
+        let directory = try makeTempDir(prefix: "gather-semantics-snapshot")
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/gather.sqlite"
+        let database = try Database.open(at: path, options: .init(readPoolSize: 1))
+        defer { database.close() }
+        let writer = try Database.open(at: path)
+        defer { writer.close() }
+        try insertSession(writer.connection, "s1")
+        try insertPhotos(writer.connection, ids: ["a", "b"])
+        let writes = PhotoSemanticsRepo(connection: writer.connection)
+        try writes.upsert(["a", "b"].map { semanticsRow($0, modelVersion: Self.current) })
+        let store: any PhotoSemanticsStore = PhotoSemanticsRepo(connection: database.connection)
+
+        try store.withReadSnapshot { view in
+            #expect(try view.indexedPhotoIds(sessionId: "s1", modelVersion: Self.current) == ["a", "b"])
+            try writes.upsert([PhotoSemanticsInsert(
+                photoId: "b", sessionId: "s1",
+                labelsJson: SemanticIndex.encodeLabels([SemanticLabel(label: "city", confidence: 0.9)]),
+                feature: SemanticFeatureCodec.encode([0, 1, 0]), featureDim: 3,
+                modelVersion: Self.current, computedAt: "later")])
+            let index = SemanticIndex(store: view)
+            #expect(try index.search(sessionId: "s1", labels: ["beach"]).hits.map(\.photoId) == ["a", "b"])
+            #expect(try index.similar(to: "a", sessionId: "s1").hits.map(\.photoId) == ["b"])
+        }
+
+        let current = SemanticIndex(store: store)
+        #expect(try current.search(sessionId: "s1", labels: ["beach"]).hits.map(\.photoId) == ["a"])
+        #expect(try current.search(sessionId: "s1", labels: ["city"]).hits.map(\.photoId) == ["b"])
+        #expect(try current.similar(to: "a", sessionId: "s1").hits.isEmpty)
+    }
+
     @Test("a reindex invalidates old semantics and rejects an in-flight stale insert")
     func reindexInvalidatesStaleInFlightSemanticArtifact() throws {
         let (db, repo) = try makeRepo()

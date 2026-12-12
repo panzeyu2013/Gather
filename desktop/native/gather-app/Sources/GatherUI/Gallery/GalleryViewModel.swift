@@ -241,6 +241,8 @@ public final class GalleryViewModel: SessionPageModel {
     var lastStatusRefreshAt = Date.distantPast
     var pages: [[GalleryPhotoData]] = []
     var pageCursors: [Int64?] = []
+    var windowStartPhotoId: String?
+    var locateRequestID = 0
     /// 提交后的搜索词（TS useDeferredValue 语义）。
     var committedSearch = ""
     var committedFilter: GalleryFilter = .all

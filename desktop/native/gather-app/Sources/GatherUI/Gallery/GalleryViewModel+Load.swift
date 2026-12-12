@@ -256,6 +256,7 @@ extension GalleryViewModel {
         // 行 append 进空数组 → 网格从 p200 开始（D04 症状从 ⌘R/刷新路径复现）。
         fetchGeneration += 1
         pages = []
+        windowStartPhotoId = nil
         pagesGeneration += 1
         invalidateDerivedCaches()
         pageCursors = []

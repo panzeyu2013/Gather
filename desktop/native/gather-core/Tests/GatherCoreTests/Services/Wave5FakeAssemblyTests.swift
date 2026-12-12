@@ -71,7 +71,7 @@ struct Wave5FakeAssemblyTests {
         #expect(qualityRepo.maxFaceBoxesCalls.first?.photoIds.isEmpty == true)
         #expect(qualityRepo.insertResultsCalls.count == 1)
         #expect(qualityRepo.insertResultsCalls.first?.inserts.isEmpty == true)
-        #expect(qualityRepo.latestSimilarityGroupsCalls == ["s1"])
+        #expect(qualityRepo.latestSimilarityGroupsCalls.isEmpty)
     }
 
     @Test("Wave5 fake：未实现写路径抛 Wave5FakeUnimplemented，且调用仍被记录")

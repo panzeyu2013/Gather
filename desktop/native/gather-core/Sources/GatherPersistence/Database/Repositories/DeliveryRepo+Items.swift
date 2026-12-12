@@ -215,13 +215,23 @@ extension DeliveryRepo {
         sessionId: String,
         attributes: [String: JSONValue] = [:],
         keywords: [String]? = nil,
-        baseFingerprint: String = ""
+        baseFingerprint: String = "",
+        requireVisiblePhoto source: PhotoLookupRow? = nil
     ) throws -> DeliveryRow {
         let path = try normalizedPath(xmpPath)
         guard !sessionId.isEmpty else {
             throw DeliveryRepoError.invalidArgument("sessionId 不能为空")
         }
         return try connection.transaction {
+            if let source {
+                let current = try connection.prepare("""
+                    SELECT 1 FROM photos p WHERE p.id = ? AND p.session_id = ?
+                      AND p.filepath = ? AND p.status <> 'missing' AND \(PhotoVisibility.visiblePredicate())
+                    """).get([.text(source.id), .text(sessionId), .text(source.filepath)])
+                guard current != nil else {
+                    throw DeliveryRepoError.invalidArgument("The semantic keyword source changed.")
+                }
+            }
             _ = try openDeliveryForInput(
                 xmpPath: path, photoPath: photoPath, baseFingerprint: baseFingerprint)
             _ = try mergeItem(

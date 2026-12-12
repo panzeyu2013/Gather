@@ -157,11 +157,15 @@ public final class AnalysisJobRepo {
     }
 
     public func get(_ id: String) throws -> AnalysisJobData? {
-        // analysis_jobs：24 列（TableColumns.analysisJobs，列序 = AnalysisJobRow 0-23）
-        guard let row = try connection.prepare("SELECT \(TableColumns.sql(TableColumns.analysisJobs)) FROM analysis_jobs WHERE id = ?").get([.text(id)]) else {
+        try get(id, includeCheckpoint: true)
+    }
+
+    public func get(_ id: String, includeCheckpoint: Bool) throws -> AnalysisJobData? {
+        let columns = Self.columns(includeCheckpoint: includeCheckpoint)
+        guard let row = try connection.prepare("SELECT \(columns) FROM analysis_jobs WHERE id = ?").get([.text(id)]) else {
             return nil
         }
-        return toData(AnalysisJobRow(row: row))
+        return toData(AnalysisJobRow(row: row), includeCheckpoint: includeCheckpoint)
     }
 
     /// 队列读取（唯一排序口径：priority ASC, updated_at ASC, rowid ASC）。
@@ -169,21 +173,46 @@ public final class AnalysisJobRepo {
     ///   旧实现每行都 JSONValue.parse 整个 checkpoint_json（导出任务可达 ~1MB），
     ///   而展示侧只用进度/状态字段。默认 true 保持 IPC 契约不变。
     public func list(status: AnalysisJobStatus? = nil, includeCheckpoint: Bool = true) throws -> [AnalysisJobData] {
+        let columns = Self.columns(includeCheckpoint: includeCheckpoint)
         let rows: [DBRow]
         if let status {
-            // analysis_jobs：24 列（TableColumns.analysisJobs）
             rows = try connection.prepare("""
-                SELECT \(TableColumns.sql(TableColumns.analysisJobs)) FROM analysis_jobs WHERE status = ?
+                SELECT \(columns) FROM analysis_jobs WHERE status = ?
                 ORDER BY priority ASC, updated_at ASC, rowid ASC
                 """).query([.text(status.rawValue)])
         } else {
             // 无状态筛选用于展示（最近更新在前）；队列必须走 status == .queued。
-            // analysis_jobs：24 列（TableColumns.analysisJobs）
             rows = try connection.prepare(
-                "SELECT \(TableColumns.sql(TableColumns.analysisJobs)) FROM analysis_jobs ORDER BY updated_at DESC, rowid DESC"
+                "SELECT \(columns) FROM analysis_jobs ORDER BY updated_at DESC, rowid DESC"
             ).query()
         }
         return rows.map { toData(AnalysisJobRow(row: $0), includeCheckpoint: includeCheckpoint) }
+    }
+
+    public func list(scopeId: String, includeCheckpoint: Bool) throws -> [AnalysisJobData] {
+        let columns = Self.columns(includeCheckpoint: includeCheckpoint)
+        let rows = try connection.prepare("""
+            SELECT \(columns) FROM analysis_jobs WHERE scope_id = ?
+            ORDER BY updated_at DESC, rowid DESC
+            """).query([.text(scopeId)])
+        return rows.map { toData(AnalysisJobRow(row: $0), includeCheckpoint: includeCheckpoint) }
+    }
+
+    public func latestJob(dedupeKey: String) throws -> AnalysisJobData? {
+        let columns = Self.columns(includeCheckpoint: false)
+        let row = try connection.prepare("""
+            SELECT \(columns) FROM analysis_jobs WHERE dedupe_key = ?
+            ORDER BY updated_at DESC, rowid DESC LIMIT 1
+            """).get([.text(dedupeKey)])
+        return row.map { toData(AnalysisJobRow(row: $0), includeCheckpoint: false) }
+    }
+
+    private static func columns(includeCheckpoint: Bool) -> String {
+        // Preserve the positional row layout without reading or materializing the payload.
+        let columns = includeCheckpoint ? TableColumns.analysisJobs : TableColumns.analysisJobs.map {
+            $0 == "checkpoint_json" ? "'' AS checkpoint_json" : $0
+        }
+        return TableColumns.sql(columns)
     }
 
     /// 字面量来自 SchemaSQL.activeAnalysisJobStatusSQLList：与部分唯一索引
@@ -196,6 +225,15 @@ public final class AnalysisJobRepo {
             WHERE dedupe_key = ? AND status IN (\(SchemaSQL.activeAnalysisJobStatusSQLList))
             ORDER BY rowid ASC LIMIT 1
             """).get([.text(dedupeKey)]).map(AnalysisJobRow.init)
+    }
+
+    public func hasActiveMetadataScan(sessionId: String) throws -> Bool {
+        try connection.prepare("""
+            SELECT 1 FROM analysis_jobs
+            WHERE type = 'metadata.scan' AND scope_id = ?
+              AND status IN (\(SchemaSQL.activeAnalysisJobStatusSQLList))
+            LIMIT 1
+            """).get([.text(sessionId)]) != nil
     }
 
     /// 最近一次同键终态行的 checkpoint（公开只读视图）。
@@ -223,6 +261,28 @@ public final class AnalysisJobRepo {
 
     /// 备份只包含库。普通索引可重新计算，摄取及导出需用户确认后重试。
     func prepareAfterRestore(at now: String) throws {
+        // A backup can predate planning even though the original job moved files
+        // after it was taken. Without the original journal such a job cannot replan.
+        let journalKey = "$.\(JobCreateParams.ingestMoveJournalKey)"
+        let requestKey = "$.\(JobCreateParams.ingestRunRequestKey)"
+        let unplanned = JobCreateParams.ingestMoveJournalUnplanned
+        _ = try connection.prepare("""
+            UPDATE analysis_jobs
+            SET checkpoint_json = json_set(checkpoint_json, ?, ?)
+            WHERE type = 'checksum.backfill' AND status <> 'succeeded' AND CASE
+              WHEN json_valid(checkpoint_json) THEN CASE
+                WHEN json_extract(checkpoint_json, '$.operation') = 'ingest'
+                  AND json_valid(json_extract(checkpoint_json, ?))
+                THEN
+                  json_extract(json_extract(checkpoint_json, ?), '$.moveInsteadOfCopy') = 1
+                  AND COALESCE(json_extract(checkpoint_json, ?), ?) = ?
+                ELSE 0 END
+              ELSE 0 END
+            """).run([
+                .text(journalKey), .text(JobCreateParams.ingestMoveJournalRequired),
+                .text(requestKey), .text(requestKey), .text(journalKey),
+                .text(unplanned), .text(unplanned),
+            ])
         let external = """
             (type = 'output.run' OR (type = 'checksum.backfill' AND (
               dedupe_key LIKE 'ingest.run:%' OR CASE WHEN json_valid(checkpoint_json)
@@ -414,19 +474,19 @@ public final class AnalysisJobRepo {
 
     /// 进度/checkpoint：checkpoint 缺省继承库中现值；租约或状态不符返回 false。
     public func updateProgress(id: String, leaseOwner: String, update: JobProgressUpdate) throws -> Bool {
-        guard let current = try get(id) else { return false }
-        let checkpoint = update.checkpoint ?? current.checkpoint
-        let checkpointJSON = try JSONValue.stringify(JSONValue.object(checkpoint))
+        let checkpointJSON = try update.checkpoint.map { try JSONValue.stringify(.object($0)) }
+        let now = nowISOString()
         let values: [DBValue?] = [
-            update.current.map { .int(Int64($0)) } ?? .int(Int64(current.progressCurrent)),
-            update.total.map { .int(Int64($0)) } ?? .int(Int64(current.progressTotal)),
-            .text(update.phase ?? update.message ?? current.progressMessage),
-            .text(checkpointJSON),
-            .text(nowISOString()), .text(nowISOString()), .text(id), .text(leaseOwner),
+            update.current.map { .int(Int64($0)) },
+            update.total.map { .int(Int64($0)) },
+            (update.phase ?? update.message).map(DBValue.text),
+            checkpointJSON.map(DBValue.text),
+            .text(now), .text(now), .text(id), .text(leaseOwner),
         ]
         return try connection.prepare("""
-            UPDATE analysis_jobs SET progress_current = ?, progress_total = ?, progress_message = ?,
-              checkpoint_json = ?, heartbeat_at = ?, updated_at = ?
+            UPDATE analysis_jobs SET progress_current = COALESCE(?, progress_current),
+              progress_total = COALESCE(?, progress_total), progress_message = COALESCE(?, progress_message),
+              checkpoint_json = COALESCE(?, checkpoint_json), heartbeat_at = ?, updated_at = ?
             WHERE id = ? AND status IN ('running', 'cancelling') AND lease_owner = ?
           """).run(values) == 1
     }

@@ -5,6 +5,8 @@
 //   · F05 人脸裁切换算：bbox 必须落在裁切框中心，非法 bbox 回退整图；
 //   · F13 人脸簇计数单位：size 是人脸样本数，不是照片数。
 import Foundation
+import CryptoKit
+import Darwin
 import Testing
 import AppKit
 import SwiftUI
@@ -1011,6 +1013,29 @@ struct ReviewFixTests {
         #expect(ThumbnailDiskCache.key(path: "/tmp/gather-missing-\(UUID().uuidString).jpg", size: 256, preview: true) == nil)
     }
 
+    @Test("磁盘缓存：毫秒边界保留旧键的时间精度")
+    func diskCacheKeepsLegacyTimestampRounding() throws {
+        let source = testTempRoot().appendingPathComponent("gather-cache-\(UUID().uuidString)-照片é.nef")
+        defer { try? FileManager.default.removeItem(at: source) }
+        let payload = Data([1, 2, 3, 4])
+        try payload.write(to: source)
+        for seconds in [-100, 978_307_199, 1_800_000_000] {
+            for nanos in [34_999_999, 35_000_000, 35_000_001] {
+                let timestamp = timespec(tv_sec: seconds, tv_nsec: nanos)
+                let result = [timestamp, timestamp].withUnsafeBufferPointer {
+                    utimensat(AT_FDCWD, source.path, $0.baseAddress, 0)
+                }
+                try #require(result == 0)
+                let attributes = try FileManager.default.attributesOfItem(atPath: source.path)
+                let modified = try #require(attributes[.modificationDate] as? Date)
+                let millis = Int64(modified.timeIntervalSince1970 * 1_000)
+                let expected = "preview:512:\(source.path):\(millis):\(payload.count)"
+                #expect(ThumbnailDiskCache.key(path: source.path, size: 512, preview: true) == expected)
+            }
+        }
+        #expect(ThumbnailDiskCache.key(path: source.path + "\0suffix", size: 512, preview: true) == nil)
+    }
+
     @Test("磁盘缓存：写入后可读回、源文件变化即失效（临时目录往返）")
     func diskCacheRoundTrip() throws {
         let dir = testTempRoot()
@@ -1030,8 +1055,27 @@ struct ReviewFixTests {
         }
         let payload = Data([0xFF, 0xD8, 0x01, 0x02, 0x03, 0xFF, 0xD9])
         let entry = try #require(ThumbnailDiskCache.entryURL(path: source.path, size: 512, preview: true))
-        try Data().write(to: entry)
+        let key = try #require(ThumbnailDiskCache.key(path: source.path, size: 512, preview: true))
+        let legacyName = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        let legacyEntry = dir.appendingPathComponent("\(legacyName).jpg")
+        #expect(entry == legacyEntry)
+        try FileManager.default.createSymbolicLink(at: legacyEntry, withDestinationURL: source)
         #expect(!ThumbnailDiskCache.contains(path: source.path, size: 512, preview: true))
+        try FileManager.default.removeItem(at: legacyEntry)
+        try Data().write(to: legacyEntry)
+        #expect(!ThumbnailDiskCache.contains(path: source.path, size: 512, preview: true))
+        try payload.write(to: legacyEntry)
+        #expect(ThumbnailDiskCache.data(path: source.path, size: 512, preview: true) == payload,
+                "新实现必须直接读取旧版缓存文件")
+        let staleDate = Date(timeIntervalSinceNow: -2 * ThumbnailDiskCache.touchInterval)
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: legacyEntry.path)
+        #expect(ThumbnailDiskCache.data(at: legacyEntry) == payload)
+        let touchedAttributes = try FileManager.default.attributesOfItem(atPath: legacyEntry.path)
+        let firstTouch = try #require(touchedAttributes[.modificationDate] as? Date)
+        #expect(firstTouch > staleDate)
+        #expect(ThumbnailDiskCache.data(at: legacyEntry) == payload)
+        let secondTouch = try FileManager.default.attributesOfItem(atPath: legacyEntry.path)[.modificationDate] as? Date
+        #expect(firstTouch == secondTouch)
         ThumbnailDiskCache.store(payload, path: source.path, size: 512, preview: true)
         #expect(ThumbnailDiskCache.contains(path: source.path, size: 512, preview: true))
         #expect(ThumbnailDiskCache.data(path: source.path, size: 512, preview: true) == payload,
@@ -1089,6 +1133,37 @@ struct ReviewFixTests {
         #expect(acquired == false, "被取消的等待者必须返回 false（否则 inFlight 永不清理）")
         await gate.release()
     }
+
+    @Test("解码闸门：混合取消与完成时，剩余请求继续通过且名额不泄漏")
+    func decodeGateSkipsCancelledWaiters() async {
+        let gate = PhotoDecodeGate(limit: 1)
+        #expect(await gate.acquire())
+        let started = (0..<16).map { _ in ReviewFixFlag() }
+        let cancelled = started.indices.filter { $0.isMultiple(of: 2) }
+        let done = started.map { _ in ReviewFixFlag() }
+        let waiters = started.indices.map { index in
+            Task { () -> Bool in
+                started[index].set()
+                defer { done[index].set() }
+                do {
+                    return try await gate.withSlot { true }
+                } catch {
+                    return false
+                }
+            }
+        }
+        #expect(await waitUntilAsync { started.allSatisfy(\.isSet) })
+        for index in cancelled { waiters[index].cancel() }
+        #expect(await waitUntilAsync { cancelled.allSatisfy { done[$0].isSet } })
+        #expect(started.indices.filter { done[$0].isSet } == cancelled)
+        await gate.release()
+        for index in waiters.indices {
+            #expect(await waiters[index].value == !cancelled.contains(index))
+        }
+        #expect(await gate.acquire())
+        await gate.release()
+    }
+
     @Test("取消一个缩略图订阅无需等待共享解码结束")
     func cancellingOneSubscriberKeepsSharedDecode() async throws {
         let gate = PhotoDecodeGate(limit: 1)

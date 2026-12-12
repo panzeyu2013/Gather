@@ -92,12 +92,18 @@ private final class InMemorySemanticKeywordBatchStore: SemanticKeywordBatchStori
 struct SemanticSearchSheetModelTests {
     private let l10n = L10n(language: .zhCN)
 
+    private func changes(_ ids: [String]) -> [SemanticKeywordChange] {
+        ids.map { SemanticKeywordChange(
+            photoId: $0, targetPath: "/fixtures/\($0).xmp", keywords: ["AI|场景|beach"]) }
+    }
+
     @Test("写回保存 appliedPhotoIds；撤销只回传本批 scope，完成后清空（E2）")
     func undoUsesAppliedBatchScope() async {
         let api = SemanticSheetPhotoAPIStub()
         api.appliedResult = SemanticKeywordApplyResult(
             sessionId: "s1", appliedPhotos: 2, appliedPhotoIds: ["p1", "p2"],
-            skippedPhotos: 0, keywordsAdded: 2, keywordsRemoved: 0, batchId: "b-1")
+            skippedPhotos: 0, keywordsAdded: 2, keywordsRemoved: 0, batchId: "b-1",
+            changes: changes(["p1", "p2"]))
         let model = SemanticSearchSheetModel(
             api: api, sessionId: "s1", seedPhotoIds: [],
             batchStore: InMemorySemanticKeywordBatchStore())
@@ -116,6 +122,7 @@ struct SemanticSearchSheetModelTests {
         #expect(api.inputs.count == 2)
         #expect(api.inputs[1].remove == true)
         #expect(api.inputs[1].photoIds == ["p1", "p2"], "撤销必须只清上一次写回改动的照片")
+        #expect(api.inputs[1].changes == changes(["p1", "p2"]))
         #expect(model.canUndoWriteback == false)
         #expect(model.lastWriteScopePhotoIds.isEmpty, "撤销后不应再允许重复撤销")
     }
@@ -139,7 +146,8 @@ struct SemanticSearchSheetModelTests {
         let api = SemanticSheetPhotoAPIStub()
         api.appliedResult = SemanticKeywordApplyResult(
             sessionId: "s1", appliedPhotos: 1, appliedPhotoIds: ["p1"],
-            skippedPhotos: 0, keywordsAdded: 1, keywordsRemoved: 0, batchId: "b-1")
+            skippedPhotos: 0, keywordsAdded: 1, keywordsRemoved: 0, batchId: "b-1",
+            changes: changes(["p1"]))
         let model = SemanticSearchSheetModel(
             api: api, sessionId: "s1", seedPhotoIds: [], batchStore: store)
         await model.applyWriteback(.write, l10n: l10n)
@@ -165,7 +173,8 @@ struct SemanticSearchSheetModelTests {
         let api = SemanticSheetPhotoAPIStub()
         api.appliedResult = SemanticKeywordApplyResult(
             sessionId: "s1", appliedPhotos: 2, appliedPhotoIds: ["p1", "p2"],
-            skippedPhotos: 0, keywordsAdded: 2, keywordsRemoved: 0, batchId: "b-1")
+            skippedPhotos: 0, keywordsAdded: 2, keywordsRemoved: 0, batchId: "b-1",
+            changes: changes(["p1", "p2"]))
         let model = SemanticSearchSheetModel(
             api: api, sessionId: "s1", seedPhotoIds: [],
             batchStore: store, timestamp: { "2026-11-11T00:00:00Z" })
@@ -191,6 +200,7 @@ struct SemanticSearchSheetModelTests {
         await restored.applyWriteback(.undo, l10n: l10n)
         #expect(api2.inputs.count == 1)
         #expect(api2.inputs.first?.photoIds == ["p1", "p2"], "undo 必须用持久化 scope")
+        #expect(api2.inputs.first?.changes == changes(["p1", "p2"]))
         #expect(restored.canUndoWriteback == false)
         #expect(FileSemanticKeywordBatchStore(directory: dir).load(sessionId: "s1") == nil,
                 "撤销完成后持久化批次应清空，避免旧入口复活")

@@ -7,8 +7,8 @@ macOS 的 $TMPDIR 落在整盘 SSD 上；并行套件会把这类小文件写放
 的东西」放进内存卷，既不占 SSD，也不需要事后清理。
 
 设计边界（与 dsh-chamber 同口径）：
-  · 只搬一次性的写入面：TMPDIR / TMP / TEMP、CLANG_MODULE_CACHE_PATH、GATHER_TEMP_ROOT；
-    模型编译缓存 GATHER_MODEL_CACHE_DIR 故意固定 .build（跨轮复用，避免每轮 CoreML e5rt ~37 MB 重写）；
+  · 只搬一次性的写入面：TMPDIR / TMP / TEMP、GATHER_TEMP_ROOT。
+  · Swift 测试入口把模块缓存和模型编译缓存放在仓库 .build，以便复用。
   · 构建产物（两个包的 .build）**固定留在磁盘**：完整构建不占内存卷——督导器只搬一次性写入面，
     不提供把整包构建放进内存的模式（256 MiB 也装不下 1 GB 级构建；增量构建的写入远小于全量重建）；
   · 卷的生命周期由本进程独占：SIGINT/SIGTERM/SIGHUP 先转发给子进程组，再带重试地 detach；
@@ -31,12 +31,13 @@ macOS 的 $TMPDIR 落在整盘 SSD 上；并行套件会把这类小文件写放
   python3 scripts/lib/test_ram.py --self-test                # 纯静态自测（不建卷）
   python3 scripts/lib/test_ram.py --help
 
-平台：macOS 用 hdiutil attach -nomount ram://... + diskutil eraseDisk APFS（APFS 内存盘）；
+平台：macOS 用 hdiutil attach -nomount ram://...，创建 APFS 卷后以 nobrowse 挂载；
 Linux 用 tmpfs（Gather 的 swift 测试只在 macOS 跑，Linux 分支只为脚本自恰）。
 非 macOS/Linux 平台直接 exec，不阻断。
 """
 
 import os
+import plistlib
 import re
 import shutil
 import signal
@@ -45,6 +46,7 @@ import sys
 import tempfile
 import threading
 import time
+from xml.parsers.expat import ExpatError
 
 MARKER_FILE = '.gather-test-run'
 DEFAULT_MIB = 256
@@ -64,6 +66,7 @@ DEVICE_PATTERN = re.compile(
     r'<key>dev-entry</key>\s*<string>(?:/dev/)?(disk\d+)</string>'
 )
 NAME_PATTERN = re.compile(r'^GatherTests[0-9a-f]{12}$')
+DISK_IDENTIFIER = re.compile(r'disk\d+(?:s\d+)?')
 
 
 class TestRamError(RuntimeError):
@@ -147,19 +150,21 @@ def device_from_attachment(text):
     return devices[0]
 
 
-def disk_info(target):
-    """diskutil info -plist 的解析结果（校验设备/挂载点是同一份真相）。"""
-    text = run_tool([DISKUTIL, 'info', '-plist', target])
+def disk_plist(*args, run=run_tool):
+    """读取并校验 diskutil 的 plist 响应。"""
+    text = run([DISKUTIL, *args])
     try:
-        import plistlib
-        return plistlib.loads(text.encode('utf-8'))
-    except (ValueError, ImportError) as error:
-        raise TestRamError('无法解析 diskutil info -plist %s：%s' % (target, error)) from error
+        result = plistlib.loads(text.encode('utf-8'))
+    except (ValueError, ExpatError, plistlib.InvalidFileException) as error:
+        raise TestRamError('无法解析 diskutil %s：%s' % (' '.join(args), error)) from error
+    if not isinstance(result, dict):
+        raise TestRamError('diskutil 未返回设备信息：' + ' '.join(args))
+    return result
 
 
 def verify_virtual_disk(device, capacity):
     """eraseDisk 之前确认这确实是本轮 attach 的虚拟整盘、容量对得上。"""
-    info = disk_info(device)
+    info = disk_plist('info', '-plist', device)
     if info.get('DeviceNode') != device or info.get('WholeDisk') is not True:
         raise TestRamError('RAM 镜像不是整盘：%s' % device)
     if info.get('VirtualOrPhysical') != 'Virtual' or info.get('BusProtocol') != 'Disk Image':
@@ -171,13 +176,28 @@ def verify_virtual_disk(device, capacity):
         )
 
 
-def verify_mount(mount):
-    """确认卷真的以 APFS 挂在预期路径（而不是同名旧卷/重名后缀）。"""
-    info = disk_info(mount)
-    if info.get('MountPoint') != mount:
-        raise TestRamError('卷未挂在预期路径：%s' % mount)
-    if str(info.get('FilesystemType', '')).lower() != 'apfs':
-        raise TestRamError('卷不是 APFS：%s' % mount)
+def provision_mac_volume(device, name, mount, run=run_tool):
+    """Create a private APFS volume on the verified RAM device and mount it without Finder browsing."""
+    run([DISKUTIL, 'apfs', 'createContainer', device])
+    store = disk_plist('info', '-plist', device, run=run)
+    container = store.get('APFSContainerReference')
+    if not isinstance(container, str) or not DISK_IDENTIFIER.fullmatch(container):
+        raise TestRamError('RAM 镜像没有 APFS 容器：' + device)
+    run([DISKUTIL, 'apfs', 'addVolume', container, 'APFS', name, '-nomount'])
+    listing = disk_plist('apfs', 'list', '-plist', container, run=run)
+    volumes = [
+        volume for item in listing.get('Containers', [])
+        if item.get('ContainerReference') == container
+        for volume in item.get('Volumes', []) if volume.get('Name') == name
+    ]
+    node = volumes[0].get('DeviceIdentifier') if len(volumes) == 1 else None
+    if not isinstance(node, str) or not DISK_IDENTIFIER.fullmatch(node):
+        raise TestRamError('未找到新建的 RAM 卷：' + name)
+    run([DISKUTIL, 'mount', 'nobrowse', node])
+    info = disk_plist('info', '-plist', mount, run=run)
+    if (info.get('DeviceIdentifier') != node or info.get('MountPoint') != mount
+            or str(info.get('FilesystemType', '')).lower() != 'apfs'):
+        raise TestRamError('RAM 卷未按预期以 APFS 挂载：' + mount)
 
 
 class Volume(object):
@@ -194,8 +214,8 @@ class Volume(object):
     def close(self):
         if self._closed:
             return
-        self._closed = True
         self._release()
+        self._closed = True
 
 
 def detach_with_retries(device):
@@ -236,8 +256,7 @@ def open_mac_volume(raw_mib):
 
     try:
         verify_virtual_disk(device, capacity)
-        run_tool([DISKUTIL, 'eraseDisk', 'APFS', name, 'GPT', device], timeout=180)
-        verify_mount(mount)
+        provision_mac_volume(device, name, mount)
         try:
             with open(os.path.join(mount, '.metadata_never_index'), 'w', encoding='utf-8'):
                 pass
@@ -333,9 +352,9 @@ def inherits_test_ram(env=None):
         return False
 
 
-def child_environment(volume):
-    """子进程环境：一次性写入面全部指向卷；显式配置的变量一律尊重。"""
-    env = dict(os.environ)
+def child_environment(volume, base=None):
+    """子进程的一次性 scratch 指向卷，编译和模型缓存沿用入口提供的目录。"""
+    env = dict(os.environ if base is None else base)
     env['TMPDIR'] = volume.root + '/'
     env['TMP'] = volume.root
     env['TEMP'] = volume.root
@@ -346,19 +365,6 @@ def child_environment(volume):
     env[RAM_ROOT_ENV] = volume.root
     env[RAM_TOKEN_ENV] = volume.token
     env[RAM_INHERITED_ENV] = '1'
-    # 只搬 clang 模块缓存；模型编译缓存（GATHER_MODEL_CACHE_DIR）故意不注入卷：
-    # CoreML 每次 compileModel 都会把 ~37 MB e5rt 图缓存写进
-    # ~/Library/Caches/swiftpm-testing-helper（卷外），卷内缓存每轮冷会导致每轮重编译；
-    # 固定到仓库 .build/gather-model-cache（test.sh 默认）后跨轮复用，e5rt 只写一次。
-    caches = (
-        ('CLANG_MODULE_CACHE_PATH', 'clang-module-cache'),
-    )
-    for name, subdir in caches:
-        if env.get(name):
-            continue
-        path = os.path.join(volume.root, subdir)
-        os.makedirs(path, mode=0o700, exist_ok=True)
-        env[name] = path
     return env
 
 
@@ -405,6 +411,14 @@ def peak_percent(peak_bytes, mib):
     return min(100, (peak_bytes * 100 + capacity - 1) // capacity)
 
 
+def signal_child_group(pid, number):
+    try:
+        os.killpg(pid, number)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def run_supervised(command, env, state, interrupt):
     """起子进程（新会话 = 新进程组），等它退出；信号由 main 的 handler 统一转发。"""
     try:
@@ -412,21 +426,28 @@ def run_supervised(command, env, state, interrupt):
     except OSError as error:
         raise TestRamError('无法启动被测命令 %s：%s' % (command[0], error)) from error
     state['child'] = child
+    interrupt_deadline = None
     if interrupt:
-        # 起进程期间已经收到信号：按收到的信号立刻转发给新进程组。
-        try:
-            os.killpg(child.pid, interrupt[0])
-        except OSError:
-            pass
+        signal_child_group(child.pid, interrupt[0])
     try:
         while True:
             try:
-                status = child.wait()
+                status = child.wait(timeout=0.25)
                 break
-            except KeyboardInterrupt:
-                continue
+            except subprocess.TimeoutExpired:
+                if interrupt:
+                    if interrupt_deadline is None:
+                        interrupt_deadline = time.monotonic() + 2
+                    if time.monotonic() >= interrupt_deadline:
+                        signal_child_group(child.pid, signal.SIGKILL)
     finally:
         state['child'] = None
+        # A timed-out Swift launcher can leave its testing helper in the group.
+        if signal_child_group(child.pid, signal.SIGTERM):
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline and signal_child_group(child.pid, 0):
+                time.sleep(0.05)
+            signal_child_group(child.pid, signal.SIGKILL)
     return exit_status(status, interrupt)
 
 
@@ -442,6 +463,49 @@ def usage(stream=sys.stdout):
     body = __doc__.split('用法：', 1)[1].split('平台：', 1)[0].strip()
     stream.write(body + '\n')
     stream.write('\n完整说明见本文件头注释。\n')
+
+
+def run_on_volume(volume, command, state, interrupt):
+    """Own the mount through initialization, child execution and teardown."""
+    status = 1
+    sampler = None
+    try:
+        if interrupt:
+            status = 128 + interrupt[0]
+        else:
+            marker = os.path.join(volume.root, MARKER_FILE)
+            with os.fdopen(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                           'w', encoding='utf-8') as handle:
+                handle.write(volume.token)
+            env = child_environment(volume)
+            log('%s %s（%d MiB）' % (volume.backing, volume.root, volume.mib))
+            sampler = UsageSampler(volume.root)
+            sampler.start()
+            status = run_supervised(command, env, state, interrupt)
+    except (OSError, TestRamError) as error:
+        log(str(error))
+    finally:
+        try:
+            if sampler is not None:
+                sampler.stop()
+                peak = sampler.peak
+                percent = peak_percent(peak, volume.mib)
+                log('peak %.1f MiB / %d MiB（%d%%）'
+                    % (peak / (1024.0 * 1024.0), volume.mib, percent))
+                if percent >= 80:
+                    suggested = max(1024, ((peak * 3 // 2) // (256 * 1024 * 1024) + 1) * 256)
+                    log('卷峰值 %d%% 接近容量；建议 %s=%d' % (percent, RAM_MIB_ENV, suggested))
+        except (RuntimeError, OSError) as error:
+            log('无法读取卷峰值：' + str(error))
+        finally:
+            try:
+                volume.close()
+                log('released ' + volume.root)
+            except (OSError, TestRamError) as error:
+                log('释放失败：' + str(error))
+                if status == 0:
+                    status = 1
+    return status
 
 
 def _self_check(condition, message, checks, failures):
@@ -487,7 +551,6 @@ def self_test():
     _self_check(peak_percent(1024, 0) == 0, '容量非正返回 0', checks, failures)
     _self_check(len({volume_name() for _ in range(64)}) == 64, '卷名不重复', checks, failures)
 
-    import plistlib
     good = plistlib.dumps({'system-entities': [{'dev-entry': '/dev/disk9'}]}).decode('utf-8')
     _self_check(device_from_attachment(good) == '/dev/disk9', '解析 attach 设备', checks, failures)
     empty = plistlib.dumps({'system-entities': []}).decode('utf-8')
@@ -497,6 +560,38 @@ def self_test():
     except TestRamError:
         rejected = True
     _self_check(rejected, '空 system-entities 被拒绝', checks, failures)
+
+    commands = []
+    mount = '/Volumes/' + name
+    replies = {
+        ('info', '-plist', '/dev/disk9'): {'APFSContainerReference': 'disk10'},
+        ('apfs', 'list', '-plist', 'disk10'): {'Containers': [
+            {'ContainerReference': 'disk10', 'Volumes': [{'Name': name, 'DeviceIdentifier': 'disk10s1'}]},
+        ]},
+        ('info', '-plist', mount): {'MountPoint': mount, 'FilesystemType': 'apfs', 'DeviceIdentifier': 'disk10s1'},
+    }
+
+    def fake_diskutil(command):
+        args = tuple(command[1:])
+        commands.append(args)
+        return plistlib.dumps(replies[args]).decode('utf-8') if args in replies else ''
+
+    provision_mac_volume('/dev/disk9', name, mount, run=fake_diskutil)
+    _self_check(commands == [
+        ('apfs', 'createContainer', '/dev/disk9'),
+        ('info', '-plist', '/dev/disk9'),
+        ('apfs', 'addVolume', 'disk10', 'APFS', name, '-nomount'),
+        ('apfs', 'list', '-plist', 'disk10'),
+        ('mount', 'nobrowse', 'disk10s1'),
+        ('info', '-plist', mount),
+    ], '先创建未挂载卷，再 nobrowse 挂载实际设备', checks, failures)
+    replies[('info', '-plist', mount)]['DeviceIdentifier'] = 'disk1s1'
+    rejected = False
+    try:
+        provision_mac_volume('/dev/disk9', name, mount, run=fake_diskutil)
+    except TestRamError:
+        rejected = True
+    _self_check(rejected, '拒绝同名 but wrong device', checks, failures)
 
     work = tempfile.mkdtemp(prefix='test-ram-self-')
     try:
@@ -516,13 +611,7 @@ def self_test():
         env_missing = {RAM_ROOT_ENV: work, 'TMPDIR': inside}
         _self_check(not inherits_test_ram(env_missing), '缺 token 不继承', checks, failures)
         volume = Volume(work, 'selftest', DEFAULT_MIB, lambda: None)
-        # 外部环境可能已设 GATHER_MODEL_CACHE_DIR；自测验证的是本函数默认行为，先隔离。
-        saved_model_cache = os.environ.pop('GATHER_MODEL_CACHE_DIR', None)
-        try:
-            child = child_environment(volume)
-        finally:
-            if saved_model_cache is not None:
-                os.environ['GATHER_MODEL_CACHE_DIR'] = saved_model_cache
+        child = child_environment(volume, {})
         _self_check(child.get('TMPDIR') == work + '/', '子进程 TMPDIR 指向卷根', checks, failures)
         _self_check('GATHER_TEST_SCRATCH_ROOT' not in child,
                     '不注入构建 scratch（完整构建固定落盘）', checks, failures)
@@ -530,6 +619,18 @@ def self_test():
                     '子进程临时根指向卷根（覆盖 /var/folders 写入）', checks, failures)
         _self_check('GATHER_MODEL_CACHE_DIR' not in child,
                     '模型编译缓存不注入卷（跨轮复用，避免每轮 CoreML 重编译）', checks, failures)
+        caches = {'CLANG_MODULE_CACHE_PATH': '/cache/clang', 'GATHER_MODEL_CACHE_DIR': '/cache/models'}
+        child = child_environment(volume, caches)
+        _self_check(all(child.get(key) == value for key, value in caches.items()),
+                    '保留入口选用的可复用缓存', checks, failures)
+        import contextlib
+        import io
+        released = []
+        duplicate_marker = Volume(work, 'selftest', DEFAULT_MIB, lambda: released.append(True))
+        with contextlib.redirect_stderr(io.StringIO()):
+            rejected = run_on_volume(duplicate_marker, ['/usr/bin/false'], {'child': None}, [])
+        _self_check(rejected == 1 and released == [True],
+                    '初始化失败也释放卷', checks, failures)
         sampler = UsageSampler(work, interval=0.05)
         sampler.start()
         time.sleep(0.12)
@@ -597,65 +698,7 @@ def main(argv):
         volume = open_volume()
         if volume is None:
             return run_plain(command)
-        if interrupt:
-            try:
-                volume.close()
-                log('released ' + volume.root)
-            except Exception as error:
-                log('释放失败：' + str(error))
-            return 128 + interrupt[0]
-
-        with open(os.path.join(volume.root, MARKER_FILE), 'w', encoding='utf-8') as handle:
-            handle.write(volume.token)
-
-        log('%s %s（%d MiB）' % (volume.backing, volume.root, volume.mib))
-        env = child_environment(volume)
-        failure = None
-        status = 1
-        sampler = UsageSampler(volume.root)
-        sampler.start()
-        try:
-            status = run_supervised(command, env, state, interrupt)
-        except TestRamError as error:
-            failure = error
-            status = 1
-        finally:
-            try:
-                sampler.stop()
-            except Exception as error:
-                log('采样线程停止失败（忽略，不阻断释放）：' + str(error))
-            peak = sampler.peak
-            percent = peak_percent(peak, volume.mib)
-            log('peak %.1f MiB / %d MiB（%d%%）'
-                % (peak / (1024.0 * 1024.0), volume.mib, percent))
-            if percent >= 80:
-                suggested = max(1024, ((peak * 3 // 2) // (256 * 1024 * 1024) + 1) * 256)
-                log('卷峰值 %d%% 接近容量；建议 %s=%d' % (percent, RAM_MIB_ENV, suggested))
-            try:
-                used = shutil.disk_usage(volume.root)
-                full = used.free * 100 < used.total * 5
-            except OSError:
-                full = False
-            if full and status != 0:
-                log(
-                    '卷容量可能不足（%d MiB 已用满）；用 %s=8192 扩容后重试'
-                    % (volume.mib, RAM_MIB_ENV)
-                )
-            try:
-                volume.close()
-                log('released ' + volume.root)
-            except Exception as error:
-                # 释放失败不能让原始测试结果被吞掉：只升级为失败并记录原因。
-                log('释放失败：' + str(error))
-                if failure is None:
-                    failure = error
-                if status == 0:
-                    status = 1
-        if failure is not None:
-            log(str(failure))
-            if status == 0:
-                status = 1
-        return status
+        return run_on_volume(volume, command, state, interrupt)
     finally:
         for number, handler in previous.items():
             try:

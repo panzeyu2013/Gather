@@ -7,8 +7,8 @@
 # >>> usage
 #   scripts/run-swift-tests.sh core|app [额外 swift test 参数]
 #   TEST_TIMEOUT=1200  看门狗秒数（默认 1200）
-#   TEST_LOG=<path>    测试输出日志；默认在 CI 落 $RUNNER_TEMP（失败可上传），本地落
-#                      .gather/test-logs/（内存卷卸载后仍可复核）
+#   TEST_LOG=<path>    显式保存完整日志。启用内存卷时，默认只将失败日志复制到
+#                      CI 的 $RUNNER_TEMP 或本地的 .gather/test-logs/
 #   TEST_EVENT_STREAM=<path>  有值时追加 swift test --event-stream-output-path
 #                      （Swift Testing 事件流，供剖析/归档；默认不追加，行为不变）
 #   TEST_PARALLEL=1    追加 --parallel（本地排障用；CI 不设，保持串行）
@@ -79,23 +79,38 @@ if [ "${RUN_SWIFT_TESTS_DRY_RUN:-0}" = "1" ]; then
     exit 0
 fi
 
-# 日志：显式 TEST_LOG 优先；CI 有 RUNNER_TEMP 时落固定路径供失败上传；否则 mktemp。
+source "$ROOT/scripts/lib/swift-test-env.sh"
+
+# Keep the full transcript on RAM while tests are active. Preserve failed runs
+# outside the disposable mount for CI artifacts and local diagnosis.
+FAILURE_LOG=
 if [ -n "${TEST_LOG:-}" ]; then
     LOG="$TEST_LOG"
+elif [ -n "${GATHER_TEST_RAM_ROOT:-}" ]; then
+    LOG="$(mktemp "${TMPDIR%/}/.gather-${TARGET}-tests.XXXXXX")"
+    trap 'rm -f -- "$LOG"' EXIT
+    if [ -n "${RUNNER_TEMP:-}" ]; then
+        FAILURE_LOG="$RUNNER_TEMP/gather-${TARGET}-tests.log"
+    else
+        FAILURE_LOG="$ROOT/.gather/test-logs/gather-${TARGET}-tests-$$.log"
+    fi
 elif [ -n "${RUNNER_TEMP:-}" ]; then
     LOG="$RUNNER_TEMP/gather-${TARGET}-tests.log"
-elif [ -n "${GATHER_TEST_RAM_ROOT:-}" ]; then
-    # 内存卷随督导退出卸载：默认日志落 .gather/（gitignored），失败后仍可复核。
-    mkdir -p "$ROOT/.gather/test-logs"
-    LOG="$ROOT/.gather/test-logs/gather-${TARGET}-tests-$$.log"
 else
-    LOG="$(mktemp "${TMPDIR:-/tmp}/gather-${TARGET}-tests.XXXXXX")"
+    LOG="$(mktemp "${TMPDIR:-/tmp}/.gather-${TARGET}-tests.XXXXXX")"
 fi
 
 echo "== gather-${TARGET} tests（日志：${LOG}；看门狗：${TEST_TIMEOUT}s）"
 START=$SECONDS
 if ! "${CMD[@]}" >"$LOG" 2>&1; then
     echo "::error::gather-${TARGET} tests failed or timed out"
+    if [ -n "$FAILURE_LOG" ]; then
+        if mkdir -p "$(dirname "$FAILURE_LOG")" && cp -- "$LOG" "$FAILURE_LOG"; then
+            echo "失败日志：$FAILURE_LOG"
+        else
+            echo "无法保留失败日志：$FAILURE_LOG" >&2
+        fi
+    fi
     echo "=== failures ==="
     grep -nE '✘|recorded an issue|^error:' "$LOG" | head -40 || true
     echo "=== tail ==="

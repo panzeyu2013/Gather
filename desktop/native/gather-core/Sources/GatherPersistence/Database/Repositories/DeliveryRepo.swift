@@ -131,7 +131,7 @@ private enum DeliveryColumnMap {
     }
 }
 
-/// deliveries 表行（15 列，与 SchemaCurrent §5.2 一致；含 target_kind）。
+/// deliveries 表行（含写前备份凭据）。
 ///
 /// 注意：columnNames 是仓储 SELECT 的显式列清单，也是行映射器的键；
 /// 二者始终同源，且与表的物理列序无关（测试用乱序列清单验证）。
@@ -147,6 +147,8 @@ public struct DeliveryRow: Sendable, Equatable {
     public let baseFingerprint: String
     public let baseValuesJSON: String
     public let backupPath: String
+    /// A sidecar can be removed on cleanup only if its first write recorded that it was absent.
+    public let originalTargetAbsent: Bool
     public let errorMessage: String
     public let attemptCount: Int64
     public let leaseOwner: String
@@ -158,7 +160,7 @@ public struct DeliveryRow: Sendable, Equatable {
     public static let columnNames: [String] = [
         "id", "xmp_path", "target_kind", "photo_path", "status", "revision", "base_fingerprint",
         "base_values_json", "backup_path", "error_message", "attempt_count",
-        "lease_owner", "heartbeat_at", "created_at", "updated_at",
+        "lease_owner", "heartbeat_at", "created_at", "updated_at", "original_target_absent",
     ]
 
     static var selectList: String { columnNames.joined(separator: ", ") }
@@ -175,6 +177,7 @@ public struct DeliveryRow: Sendable, Equatable {
         baseFingerprint = DeliveryColumnMap.text(map, "base_fingerprint")
         baseValuesJSON = DeliveryColumnMap.text(map, "base_values_json")
         backupPath = DeliveryColumnMap.text(map, "backup_path")
+        originalTargetAbsent = DeliveryColumnMap.int(map, "original_target_absent") == 1
         errorMessage = DeliveryColumnMap.text(map, "error_message")
         attemptCount = DeliveryColumnMap.int(map, "attempt_count")
         leaseOwner = DeliveryColumnMap.text(map, "lease_owner")
@@ -184,6 +187,7 @@ public struct DeliveryRow: Sendable, Equatable {
     }
 
     public var typedStatus: DeliveryStatus? { DeliveryStatus(rawValue: status) }
+    public var hasOriginalTargetEvidence: Bool { originalTargetAbsent || !backupPath.isEmpty }
 
     public var baseValues: JSONValue {
         (try? JSONValue.parse(baseValuesJSON)) ?? .object([:])

@@ -74,10 +74,14 @@ enum DeliveryTestSupport {
                 status: itemStatus
             )
         }
-        _ = try repo.markWriting(xmpPath: xmpPath, revision: revision)
+        let owner = "fixture"
+        _ = try repo.markWriting(xmpPath: xmpPath, revision: revision, leaseOwner: owner)
+        _ = try repo.prepareBackup(
+            xmpPath: xmpPath, revision: revision, leaseOwner: owner, backupPath: backupPath)
         _ = try repo.markWritten(
             xmpPath: xmpPath,
             revision: revision,
+            leaseOwner: owner,
             baseFingerprint: baseFingerprint,
             baseValues: .object([:]),
             backupPath: backupPath

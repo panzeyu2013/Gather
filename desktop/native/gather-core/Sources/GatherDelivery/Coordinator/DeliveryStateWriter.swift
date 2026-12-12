@@ -105,6 +105,13 @@ public struct DeliveryStateWriter: Sendable {
         )
     }
 
+    func prepareBackup(
+        xmpPath: String, revision: Int64, leaseOwner: String, backupPath: String
+    ) throws -> Bool {
+        try repo.prepareBackup(
+            xmpPath: xmpPath, revision: revision, leaseOwner: leaseOwner, backupPath: backupPath)
+    }
+
     /// writing → written（落盘成功）。写者必须传自己的 leaseOwner（P1-2）：
     /// 租约被接管/重开时 Repo 抛 leaseLost，调用方不得覆盖新基线。
     @discardableResult
@@ -135,7 +142,7 @@ public struct DeliveryStateWriter: Sendable {
         leaseOwner: String,
         baseFingerprint: String,
         baseValues: JSONValue,
-        backupPath: String,
+        backupPath: String? = nil,
         timestamp: String
     ) throws -> DeliveryRow? {
         try repo.markWrittenAndClearReloadAcks(
@@ -309,7 +316,8 @@ public struct DeliveryStateWriter: Sendable {
         sessionId: String,
         attributes: [String: JSONValue],
         keywords: [String]?,
-        baseFingerprint: String = ""
+        baseFingerprint: String = "",
+        requireVisiblePhoto: PhotoLookupRow? = nil
     ) throws -> DeliveryRow {
         try repo.applyMetadataMutation(
             xmpPath: xmpPath,
@@ -318,7 +326,8 @@ public struct DeliveryStateWriter: Sendable {
             sessionId: sessionId,
             attributes: attributes,
             keywords: keywords,
-            baseFingerprint: baseFingerprint
+            baseFingerprint: baseFingerprint,
+            requireVisiblePhoto: requireVisiblePhoto
         )
     }
 

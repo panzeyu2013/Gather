@@ -21,17 +21,13 @@ public final class AsyncGate: @unchecked Sendable {
     public init() {}
 
     public func wait() async {
-        let mustWait: Bool = {
-            lock.lock()
-            defer { lock.unlock() }
-            if released { return false }
-            return true
-        }()
-        guard mustWait else { return }
         await withCheckedContinuation { continuation in
-            lock.lock()
-            continuations.append(continuation)
-            lock.unlock()
+            let resumeNow = lock.withLock {
+                if released { return true }
+                continuations.append(continuation)
+                return false
+            }
+            if resumeNow { continuation.resume() }
         }
     }
 

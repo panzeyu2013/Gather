@@ -7,11 +7,12 @@ import Testing
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+import GatherAnalysis
 import GatherTestSupport
 @testable import GatherProtocol
 @testable import GatherApplication
 
-private func makeSheetJPEG(at path: String, width: Int = 40, height: Int = 30) throws {
+private func makeSheetJPEG(at path: String, width: Int = 40, height: Int = 30, orientation: Int? = nil) throws {
     let context = try #require(CGContext(
         data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
         space: CGColorSpaceCreateDeviceRGB(),
@@ -21,7 +22,8 @@ private func makeSheetJPEG(at path: String, width: Int = 40, height: Int = 30) t
     let image = try #require(context.makeImage())
     let destination = try #require(CGImageDestinationCreateWithURL(
         URL(fileURLWithPath: path) as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
-    CGImageDestinationAddImage(destination, image, nil)
+    let properties = orientation.map { [kCGImagePropertyOrientation: $0] as CFDictionary }
+    CGImageDestinationAddImage(destination, image, properties)
     #expect(CGImageDestinationFinalize(destination))
 }
 
@@ -301,6 +303,46 @@ struct ContactSheetPresentationTests {
         #expect(proofJS.contains("gather-proof-v2"))
         #expect(proofJS.contains("version: 2"))
         #expect(proofJS.contains("LEGACY_KEY"), "v1 勾选要能迁移")
+    }
+
+    @Test("画廊复用图像源后保持方向、尺寸及每档 JPEG 字节")
+    func galleryPreviewsKeepDirectDecodeForRaster() throws {
+        let directory = testTempRoot().appendingPathComponent("gather-gallery-pair-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // ImageIO sniffs the data. A JPEG with a RAW extension must retain the raster path.
+        let input = directory.appendingPathComponent("rotated.nef").path
+        try makeSheetJPEG(at: input, width: 400, height: 300, orientation: 6)
+        let decoded = try FaceInferenceInput.decodeOrientedPixels(path: input, maxDimension: 256)
+        if case .orientedPixels(_, let cameraRAW) = decoded {
+            #expect(!cameraRAW)
+        } else {
+            Issue.record("Expected oriented raster pixels")
+        }
+        let item = GalleryItem(id: "p1", path: input, name: "rotated.nef")
+
+        for (index, sizes) in [(64, 256), (256, 256), (320, 256)].enumerated() {
+            let (thumbnailSize, largeSize) = sizes
+            let destination = directory.appendingPathComponent("gallery-\(index)")
+            let result = try GalleryBuilder.build(
+                items: [item],
+                options: GalleryOptions(thumbnailMaxDimension: thumbnailSize, largeMaxDimension: largeSize),
+                destination: destination)
+            #expect(result.itemCount == 1)
+            #expect(result.skipped == 0)
+
+            let expectedThumbnail = try RAWDecoder.getThumbnail(path: input, size: thumbnailSize)
+            let expectedLarge = try RAWDecoder.getThumbnail(path: input, size: largeSize)
+            #expect(try Data(contentsOf: destination.appendingPathComponent("thumbs/0001.jpg"))
+                == expectedThumbnail.buffer)
+            #expect(try Data(contentsOf: destination.appendingPathComponent("large/0001.jpg"))
+                == expectedLarge.buffer)
+            let dataFile = try GalleryDataFile.load(
+                Data(contentsOf: destination.appendingPathComponent("data.json")))
+            #expect(dataFile.items.first?.width == 300)
+            #expect(dataFile.items.first?.height == 400)
+        }
     }
 
     @Test("proof 页 fail-closed / 到期只读守卫（Wave4a-C1/C2）")

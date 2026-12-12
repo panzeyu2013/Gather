@@ -16,7 +16,9 @@ struct FaceRepoTests {
         return (db, FaceRepo(connection: db))
     }
 
-    private func observation(photoId: String, embedding: [Float] = [0.5, -0.25, 1.0]) -> FaceObservationInput {
+    private func observation(
+        photoId: String, embedding: [Float] = [0.5, -0.25, 1.0], signature: String = "sig-1"
+    ) -> FaceObservationInput {
         FaceObservationInput(
             photoId: photoId,
             bboxX: 1.5, bboxY: 2.5, bboxW: 100.0, bboxH: 200.0,
@@ -24,7 +26,7 @@ struct FaceRepoTests {
             confidence: 0.95,
             sourceFileSize: 1234,
             sourceFileMtimeMs: 1_700_000_000_123.5,
-            analysisSignature: "sig-1"
+            analysisSignature: signature
         )
     }
 
@@ -51,6 +53,31 @@ struct FaceRepoTests {
         #expect(rows[0].embedding.count == 12)
         #expect(floats(from: rows[0].embedding) == [0.5, -0.25, 1.0])
         #expect(rows[1].id == 2)
+    }
+
+    @Test func observationCountsIncludeEverySignatureAndEmptyVectors() throws {
+        let (db, repo) = try makeRepo()
+        defer { db.close() }
+        let port: any FaceRepository = repo
+        #expect(try !port.hasObservations("s1"))
+        #expect(try port.observationCountsBySignature("s1").isEmpty)
+
+        _ = try repo.replaceObservationsByPhoto(sessionId: "s1", photoId: "p1", observations: [
+            observation(photoId: "p1"),
+            observation(photoId: "p1", embedding: []),
+            observation(photoId: "p1", signature: "legacy"),
+        ])
+        _ = try repo.replaceObservationsByPhoto(sessionId: "s1", photoId: "p2", observations: [observation(photoId: "p2")])
+        try insertSession(db, "s2")
+        try insertPhoto(db, id: "p3", sessionId: "s2")
+        _ = try repo.replaceObservationsByPhoto(sessionId: "s2", photoId: "p3", observations: [observation(photoId: "p3")])
+
+        #expect(try port.hasObservations("s1"))
+        let counts = try port.observationCountsBySignature("s1")
+        let byPhoto = Dictionary(grouping: counts, by: \.photoId).mapValues { rows in
+            Dictionary(uniqueKeysWithValues: rows.map { ($0.analysisSignature, $0.count) })
+        }
+        #expect(byPhoto == ["p1": ["sig-1": 2, "legacy": 1], "p2": ["sig-1": 1]])
     }
 
     /// v34 六列写→读往返：显式传值逐项落库；既有调用点（走默认值）得到确定
@@ -552,6 +579,7 @@ struct FaceRepoTests {
             INSERT INTO face_clusters (id, session_id, label, status, thumbnail_path)
             VALUES (5, 's1', 'stale', 'unbound', '')
             """).run()
+        #expect(try !repo.hasClusters("s1"))
         _ = try db.prepare("""
             INSERT INTO face_cluster_members (cluster_id, session_id, photo_id, bbox, confidence)
             VALUES (5, 's1', 'p1', '[0,0,1,1]', 0.9)
@@ -561,6 +589,11 @@ struct FaceRepoTests {
         #expect(rows.count == 1)
         #expect(rows[0].memberCount == 1, "计数来自成员表")
         #expect(rows[0].members?.map(\.photoId) == ["p1"])
+        #expect(try repo.hasClusters("s1"))
+
+        _ = try db.prepare("UPDATE photos SET archived_at = '2026-01-01T00:00:00.000Z' WHERE id = 'p1'").run()
+        #expect(try !repo.hasClusters("s1"))
+        _ = try db.prepare("UPDATE photos SET archived_at = NULL WHERE id = 'p1'").run()
 
         // 有绑定但成员清空 → 仍是可读的孤儿绑定（解绑/XMP 清理入口）。
         try repo.updateBinding(clusterId: 5, roleName: "Alice", keywords: ["kw"])
@@ -571,6 +604,7 @@ struct FaceRepoTests {
         #expect(rows[0].members?.isEmpty == true)
         #expect(rows[0].binding?.roleName == "Alice")
         #expect(try repo.getBindingsBySession("s1").count == 1)
+        #expect(try repo.hasClusters("s1"))
     }
 
     @Test func orphanMembersStayVisibleAndInvalidationPrunesOnlyMissingPhotos() throws {
@@ -597,6 +631,10 @@ struct FaceRepoTests {
         #expect(before[0].memberCount == 2, "实时计数包含照片行缺失的成员")
         #expect(before[0].members?.count == 2, "成员清单不再被 JOIN 丢掉")
         #expect(before[0].members?.first { $0.photoId == "ghost" }?.photoPath == "")
+
+        _ = try db.prepare("UPDATE photos SET archived_at = '2026-01-01T00:00:00.000Z' WHERE id = 'p1'").run()
+        #expect(try repo.hasClusters("s1"))
+        _ = try db.prepare("UPDATE photos SET archived_at = NULL WHERE id = 'p1'").run()
 
         // 失效只删除照片行已消失的成员；照片仍在的成员保留（绑定的照片集合）。
         try repo.invalidateDerivedResults(sessionId: "s1", photoIds: ["p1", "ghost"])

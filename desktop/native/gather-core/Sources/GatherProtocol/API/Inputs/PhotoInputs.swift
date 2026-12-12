@@ -39,6 +39,9 @@ public struct PhotoPageQuery: Decodable, Sendable, Equatable {
     public let sortBy: String?
     /// asc / desc（归一化为小写）；nil = 默认（导入顺序正序）。
     public let sortOrder: String?
+    /// 从目标所属资产开始取页。ID 优先，路径作为独立目标或后备。
+    public let startAtPhotoId: String?
+    public let startAtFilepath: String?
 
     /// 是否带有效筛选（空组等同于不带）。
     public var hasCriteria: Bool {
@@ -56,7 +59,9 @@ public struct PhotoPageQuery: Decodable, Sendable, Equatable {
         expandVariants: Bool = false,
         criteria: FilterGroup? = nil,
         sortBy: String? = nil,
-        sortOrder: String? = nil
+        sortOrder: String? = nil,
+        startAtPhotoId: String? = nil,
+        startAtFilepath: String? = nil
     ) throws {
         self.sessionId = try APIValidation.nonBlank(sessionId, field: "sessionId", maxLength: 128)
         self.limit = PageRequest.normalizedLimit(
@@ -67,7 +72,14 @@ public struct PhotoPageQuery: Decodable, Sendable, Equatable {
         if let afterFirstRowid, afterFirstRowid < 0 {
             throw GatherError.invalidParameter(field: "afterFirstRowid", reason: "must be non-negative")
         }
+        guard afterFirstRowid == nil || (startAtPhotoId == nil && startAtFilepath == nil) else {
+            throw GatherError.invalidParameter(field: "afterFirstRowid", reason: "cannot combine with a page anchor")
+        }
         self.afterFirstRowid = afterFirstRowid
+        self.startAtPhotoId = try startAtPhotoId.map {
+            try APIValidation.nonBlank($0, field: "startAtPhotoId", maxLength: 128)
+        }
+        self.startAtFilepath = try startAtFilepath.map { try APIValidation.path($0, field: "startAtFilepath") }
         self.expandVariants = expandVariants
         self.criteria = criteria
         if let sortBy {
@@ -103,12 +115,15 @@ public struct PhotoPageQuery: Decodable, Sendable, Equatable {
             expandVariants: try container.decodeIfPresent(Bool.self, forKey: .expandVariants) ?? false,
             criteria: try container.decodeIfPresent(FilterGroup.self, forKey: .criteria),
             sortBy: try container.decodeIfPresent(String.self, forKey: .sortBy),
-            sortOrder: try container.decodeIfPresent(String.self, forKey: .sortOrder)
+            sortOrder: try container.decodeIfPresent(String.self, forKey: .sortOrder),
+            startAtPhotoId: try container.decodeIfPresent(String.self, forKey: .startAtPhotoId),
+            startAtFilepath: try container.decodeIfPresent(String.self, forKey: .startAtFilepath)
         )
     }
 
     private enum CodingKeys: String, CodingKey {
         case sessionId, limit, afterFirstRowid, expandVariants, criteria, sortBy, sortOrder
+        case startAtPhotoId, startAtFilepath
     }
 }
 

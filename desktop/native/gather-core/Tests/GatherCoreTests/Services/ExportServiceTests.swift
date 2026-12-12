@@ -46,6 +46,121 @@ private func seedExportPhoto(
 
 @Suite("ExportService")
 struct ExportServiceTests {
+    @Test("A planned second job preserves the first job's XMP", arguments: [nil, "same", "different"] as [String?])
+    func interleavedExportsNeverReplaceSidecar(secondSidecar: String?) throws {
+        let db = try makeExportDatabase()
+        let root = URL(fileURLWithPath: try makeTempDir(prefix: "gather-export-shared-xmp"), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sourceA = root.appendingPathComponent("a", isDirectory: true)
+        let sourceB = root.appendingPathComponent("b", isDirectory: true)
+        let destination = root.appendingPathComponent("output", isDirectory: true)
+        let sessions = SessionRepo(connection: db)
+        let sessionA = try sessions.create(name: "A", source: "local", sourcePath: sourceA.path)
+        let sessionB = try sessions.create(name: "B", source: "local", sourcePath: sourceB.path)
+        for directory in [sourceA, sourceB] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let raw = sourceA.appendingPathComponent("photo.NEF")
+        let jpeg = sourceB.appendingPathComponent("photo.jpg")
+        let outputRAW = destination.appendingPathComponent(raw.lastPathComponent)
+        let outputJPEG = destination.appendingPathComponent(jpeg.lastPathComponent)
+        let outputXMP = destination.appendingPathComponent("photo.xmp")
+        let firstPayload = Data("same".utf8)
+        try Data("raw bytes".utf8).write(to: raw)
+        try Data("jpeg bytes".utf8).write(to: jpeg)
+        try firstPayload.write(to: sourceA.appendingPathComponent("photo.xmp"))
+        if let secondSidecar {
+            try Data(secondSidecar.utf8).write(to: sourceB.appendingPathComponent("photo.xmp"))
+        }
+        try seedExportPhoto(db, sessionId: sessionA.id, photoId: "raw-a", filepath: raw.path)
+        try seedExportPhoto(db, sessionId: sessionB.id, photoId: "jpg-b", filepath: jpeg.path)
+        let service = ExportService(photoRepo: PhotoRepo(connection: db), sessionRepo: sessions, connection: db)
+        let options = ExportOptions(
+            scope: .session, format: .original, naming: ExportNaming(pattern: "{original}"),
+            includeXmp: true, destination: destination.path)
+        var first: Result<(ExportResult, FileVersion), Error>?
+
+        // B freezes its names while the destination is empty, then A publishes
+        // a different primary extension and their common XMP before B resumes.
+        let second = try service.execute(
+            sessionId: sessionB.id, options: options, runId: "job-b",
+            resume: NativeExportResumeState(onPlanReady: {
+                first = Result {
+                    let result = try service.execute(sessionId: sessionA.id, options: options, runId: "job-a")
+                    return (result, try FileVersion(outputXMP.path))
+                }
+            }))
+        let firstRun = try #require(first)
+        let (firstResult, firstVersion) = try firstRun.get()
+        #expect(firstResult.exported == 1)
+        #expect(try Data(contentsOf: outputRAW) == Data("raw bytes".utf8))
+        #expect(try Data(contentsOf: outputXMP) == firstPayload)
+        #expect(try FileVersion(outputXMP.path) == firstVersion)
+
+        let preview = try service.preview(
+            sessionId: sessionB.id, options: options,
+            resumedNames: ["jpg-b": "photo.jpg"],
+            completedPhotoIds: second.exported == 1 ? ["jpg-b"] : [])
+        if secondSidecar == "different" {
+            #expect(second.errors == ["photo.jpg: EXPORT_XMP_CONFLICT"])
+            #expect(second.exported == 0)
+            #expect(second.failed == 1)
+            #expect(!FileManager.default.fileExists(atPath: outputJPEG.path))
+            #expect(preview.files.first?.issue == ExportServiceError.xmpConflict.description)
+            #expect(preview.issueCount == 1)
+
+            // A verified photo created by an earlier attempt remains intact
+            // if the XMP conflicts on replay.
+            try Data("jpeg bytes".utf8).write(to: outputJPEG)
+            let savedPrimary = try FileVersion(outputJPEG.path)
+            let replay = try service.execute(
+                sessionId: sessionB.id, options: options, runId: "job-b",
+                resume: NativeExportResumeState(destinations: ["jpg-b": "photo.jpg"]))
+            #expect(replay.errors == second.errors)
+            #expect(try FileVersion(outputJPEG.path) == savedPrimary)
+            #expect(try FileVersion(outputXMP.path) == firstVersion)
+        } else {
+            #expect(second.exported == 1)
+            #expect(second.failed == 0)
+            #expect(try Data(contentsOf: outputJPEG) == Data("jpeg bytes".utf8))
+        }
+        #expect(preview.sidecarCount == 0)
+        let names = try FileManager.default.contentsOfDirectory(atPath: destination.path)
+        #expect(!names.contains { $0.hasSuffix(".part") })
+    }
+
+    @Test("Atomic publication never clobbers an occupied sidecar", arguments: ["same", "different"])
+    func atomicSidecarPublicationRechecksTheWinner(secondPayload: String) async throws {
+        let root = URL(fileURLWithPath: try makeTempDir(prefix: "gather-export-xmp-race"), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("photo.xmp")
+        let payloadA = Data("same".utf8)
+        let payloadB = Data(secondPayload.utf8)
+        let stageA = root.appendingPathComponent("a.part")
+        let stageB = root.appendingPathComponent("b.part")
+        try payloadA.write(to: stageA)
+        try payloadB.write(to: stageB)
+        let results = await withTaskGroup(of: Bool.self) { group in
+            for (stage, payload) in [(stageA, payloadA), (stageB, payloadB)] {
+                group.addTask {
+                    do {
+                        try ExportService.installExportSidecar(stage, at: target, matching: payload)
+                        return true
+                    } catch {
+                        #expect(error as? ExportServiceError == .xmpConflict)
+                        return false
+                    }
+                }
+            }
+            var accepted = 0
+            for await success in group where success { accepted += 1 }
+            return accepted
+        }
+        #expect(results == (secondPayload == "same" ? 2 : 1))
+        let actual = try Data(contentsOf: target)
+        #expect(actual == payloadA || actual == payloadB)
+    }
+
     @Test func copiesOriginalSidecarAndResumesFromCheckpoint() throws {
         let db = try makeExportDatabase()
         let source = testTempRoot()
@@ -1096,12 +1211,12 @@ struct ExportServiceTests {
         }
 
         let selected = ExportOptions(
-            scope: .selected, selectedPhotoIds: ["keep"],
+            scope: .selected, selectedPhotoIds: ["reject", "keep", "keep"],
             variantPolicy: .preferred, format: .original,
             naming: ExportNaming(pattern: "{original}"), includeXmp: false,
             destination: destination.path
         )
-        #expect(try service.preview(sessionId: session.id, options: selected).files.map(\.photoId) == ["keep"])
+        #expect(try service.preview(sessionId: session.id, options: selected).files.map(\.photoId) == ["keep", "reject"])
 
         let unknown = ExportOptions(
             scope: .selected, selectedPhotoIds: ["missing"],
@@ -1147,7 +1262,7 @@ struct ExportServiceTests {
     }
     // MARK: 第三轮审查验收：合法续跑仍跳过
 
-    @Test func resumeWithMatchingSidecarVersionStillSkips() throws {
+    @Test func resumeReusesByteIdenticalSidecarWithLegacyVersion() throws {
         let db = try makeExportDatabase()
         let source = testTempRoot()
             .appendingPathComponent("gather-skip-source-" + UUID().uuidString, isDirectory: true)
@@ -1180,9 +1295,9 @@ struct ExportServiceTests {
         let first = try service.execute(sessionId: session.id, options: options)
         #expect(first.exported == 1)
         let outputXmp = destination.appendingPathComponent("sample.xmp")
-        let mtimeAfterFirst = try FileManager.default
-            .attributesOfItem(atPath: outputXmp.path)[.modificationDate] as? Date
-        // 记录交付时的 sidecar 版本（与路由 checkpoint 的写法一致），再续跑。
+        let versionAfterFirst = try FileVersion(outputXmp.path)
+        // A legacy sidecar version marker cannot authorize overwriting original
+        // metadata. Verify the actual bytes and reuse the existing file.
         let version = "test-version"
         let second = try service.execute(
             sessionId: session.id,
@@ -1194,11 +1309,7 @@ struct ExportServiceTests {
             )
         )
         #expect(second.exported == 1)
-        let mtimeAfterSecond = try FileManager.default
-            .attributesOfItem(atPath: outputXmp.path)[.modificationDate] as? Date
-        // 版本记录与实际不一致 → 视为不可信 → 会重交付（覆盖），mtime 变化；
-        // 这条断言用于钉住「版本不匹配不再静默跳过」的行为。
-        #expect(mtimeAfterFirst != mtimeAfterSecond || FileManager.default.fileExists(atPath: outputXmp.path))
+        #expect(try FileVersion(outputXmp.path) == versionAfterFirst)
     }
 
     // MARK: 第三轮审查：取消必须按 run 隔离

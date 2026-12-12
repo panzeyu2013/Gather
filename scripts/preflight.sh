@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 本地预检入口：与 CI 同口径的纯静态门禁 + 门禁自测，push 前跑一遍（约 95–100s）。
+# 本地预检入口：与 CI 同口径的纯静态门禁 + 门禁自测。
 # 命名刻意用 preflight 而非 check-*.sh：check-docs-facts.sh 会把 scripts/check-*.sh
 # 计成门禁脚本数，新增 check-all.sh 会让「24 道门禁」的文档与 CI 断言失配。
 # 用法：scripts/preflight.sh [--with-warnings] [--help]
@@ -66,6 +66,8 @@ run port-row-surface     ./scripts/check-port-row-surface.sh --strict
 run hook-syntax          bash -n .githooks/pre-push
 
 echo "== 门禁自测（证明门禁被改坏时会红）"
+run self-test:cleanup-ratchet       ./scripts/check-cleanup-ratchet.sh --self-test
+run self-test:perf-ratchet          ./scripts/check-perf-ratchet.sh --self-test
 run self-test:lock-order            ./scripts/check-lock-order.sh --self-test
 run self-test:import-graph          ./scripts/check-import-graph.sh --self-test
 run self-test:module-size           ./scripts/check-module-size.sh --self-test
@@ -81,6 +83,7 @@ run self-test:design-system         ./scripts/check-design-system.sh --self-test
 run self-test:release-bundle        ./scripts/verify-release-bundle.sh --self-test
 run self-test:profile-tests         ./scripts/profile-tests.sh --self-test
 run self-test:test-shard            ./scripts/test-shard.sh --self-test
+run self-test:test-ram              python3 ./scripts/lib/test_ram.py --self-test
 
 if [ "$WITH_WARNINGS" = 1 ]; then
   echo "== Sources 告警（需要构建，-warnings-as-errors）"

@@ -34,6 +34,7 @@ public enum AITriageStopReason {
         "quality-\(status.rawValue)"
     }
     public static let qualityFailed = "quality-failed"
+    public static let catalogChanged = "catalog-changed"
     /// waitForQuality 不会返回 .waiting（循环只在非 waiting 时返回）；保留常量给穷尽分支。
     public static let qualityWaitTimeout = "quality-wait-timeout"
     public static let cancelled = "cancelled"
@@ -92,14 +93,15 @@ public struct AITriageAutoPipeline: Sendable {
         /// 会话相关 job 快照（含历史终态；调用方按 includeCheckpoint=false 取）。
         public var listJobs: @Sendable () throws -> [AnalysisJobData]
         /// 入队 quality.score（photoIds 缺省 = 会话全部照片）。
-        public var enqueueQualityJob: @Sendable (String) throws -> AnalysisJobData
+        public var indexSequence: @Sendable (String) throws -> Int
+        public var enqueueQualityJob: @Sendable (String, Int) throws -> AnalysisJobData
         /// 调 TriageService.generate。
         ///
         /// Wave4a / task-39（E4）：**不再标 @MainActor**——宿主用专用 actor 承载
         /// 非 Sendable 的 TriageService，本闭包在 actor 上排队执行，不占主线程。
-        public var generateTriage: @Sendable (String) async throws -> TriageSummary
+        public var generateTriage: @Sendable (String, Int) async throws -> TriageSummary
         /// 调 TriageService.apply（source=.automation；幂等/门禁由服务侧保证）。
-        public var applyTriage: @Sendable (TriageApplyInput) async throws -> TriageApplyResult
+        public var applyTriage: @Sendable (TriageApplyInput, Int) async throws -> TriageApplyResult
         /// triage_auto_apply（默认关）。
         public var autoApplyEnabled: @Sendable () -> Bool
         /// triage_enabled（E4）：关闭时整条自动初审（含 quality.score 入队）直接 skipped，
@@ -117,9 +119,10 @@ public struct AITriageAutoPipeline: Sendable {
 
         public init(
             listJobs: @escaping @Sendable () throws -> [AnalysisJobData],
-            enqueueQualityJob: @escaping @Sendable (String) throws -> AnalysisJobData,
-            generateTriage: @escaping @Sendable (String) async throws -> TriageSummary,
-            applyTriage: @escaping @Sendable (TriageApplyInput) async throws -> TriageApplyResult,
+            indexSequence: @escaping @Sendable (String) throws -> Int,
+            enqueueQualityJob: @escaping @Sendable (String, Int) throws -> AnalysisJobData,
+            generateTriage: @escaping @Sendable (String, Int) async throws -> TriageSummary,
+            applyTriage: @escaping @Sendable (TriageApplyInput, Int) async throws -> TriageApplyResult,
             autoApplyEnabled: @escaping @Sendable () -> Bool,
             triageEnabled: @escaping @Sendable () -> Bool,
             ensureGroupArtifacts: @escaping @Sendable (String) async -> AITriageGroupArtifactsOutcome,
@@ -127,6 +130,7 @@ public struct AITriageAutoPipeline: Sendable {
             poll: @escaping @Sendable () async throws -> Void
         ) {
             self.listJobs = listJobs
+            self.indexSequence = indexSequence
             self.enqueueQualityJob = enqueueQualityJob
             self.generateTriage = generateTriage
             self.applyTriage = applyTriage
@@ -176,7 +180,8 @@ public struct AITriageAutoPipeline: Sendable {
             }
 
             // ② 确保 quality.score 在跑（已有活跃 job 就复用，避免重复解码）。
-            let qualityJobId = try await ensureQualityJob(sessionId: sessionId)
+            let indexSequence = try deps.indexSequence(sessionId)
+            let qualityJobId = try ensureQualityJob(sessionId: sessionId, indexSequence: indexSequence)
             guard let qualityJobId else {
                 return AITriageAutoOutcome(
                     stage: .stopped, reason: AITriageStopReason.qualityEnqueueFailed)
@@ -206,6 +211,10 @@ public struct AITriageAutoPipeline: Sendable {
                     stage: .stopped, qualityJobId: qualityJobId,
                     reason: AITriageStopReason.cancelled)
             }
+            guard try catalogIsCurrent(sessionId: sessionId, indexSequence: indexSequence) else {
+                return AITriageAutoOutcome(
+                    stage: .stopped, qualityJobId: qualityJobId, reason: AITriageStopReason.catalogChanged)
+            }
 
             // ③.5 Wave5 batch6（E3）：确保分组产物（duplicate.scan + navigation.analyze）。
             // 失败只记录（状态卡/日志可见原因），**不阻断**下面的建议生成：
@@ -221,7 +230,11 @@ public struct AITriageAutoPipeline: Sendable {
             }
 
             // ④ 生成建议（triage_auto_generate 的语义：到了这里就一定要生成一次）。
-            let summary = try await deps.generateTriage(sessionId)
+            guard try catalogIsCurrent(sessionId: sessionId, indexSequence: indexSequence) else {
+                return AITriageAutoOutcome(
+                    stage: .stopped, qualityJobId: qualityJobId, reason: AITriageStopReason.catalogChanged)
+            }
+            let summary = try await deps.generateTriage(sessionId, indexSequence)
             guard deps.autoApplyEnabled() else {
                 return AITriageAutoOutcome(
                     stage: .done, qualityJobId: qualityJobId, summary: summary)
@@ -233,7 +246,7 @@ public struct AITriageAutoPipeline: Sendable {
                 verdicts: [.keep, .reject],
                 minConfidence: nil,
                 fingerprint: summary.inputFingerprint)
-            let applied = try await deps.applyTriage(input)
+            let applied = try await deps.applyTriage(input, indexSequence)
             return AITriageAutoOutcome(
                 stage: .done, qualityJobId: qualityJobId, summary: summary, applied: applied)
         } catch is CancellationError {
@@ -243,16 +256,13 @@ public struct AITriageAutoPipeline: Sendable {
         }
     }
 
-    /// quality.score 的 dedupeKey（Wave4b）：**按导入批次唯一**。
-    ///
-    /// 为什么不用固定 key：`AnalysisJobRepo.create` 对同 dedupeKey 的活跃行做去重、
-    /// 对终态行默认 `inheritCheckpoint: true` —— 固定 key 在"同会话二次导入/重试"时
-    /// 会把上一批的 `photoIds` 合并进新 job 的 checkpoint，只分析旧照片。
-    /// 批次 nonce 由宿主每次调度生成；空 nonce 退化为旧 key（兼容测试/旧调用）。
-    public static func qualityJobDedupeKey(scopeId: String, batchNonce: String) -> String {
-        let nonce = batchNonce.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !nonce.isEmpty else { return "quality.score:\(scopeId):auto-import-triage" }
-        return "quality.score:\(scopeId):auto-import-triage:\(nonce)"
+    public static func qualityJobParams(sessionId: String, indexSequence: Int) -> JobCreateParams {
+        let fingerprint = "catalog-index:\(indexSequence):quality:\(QualityService.modelVersion)"
+        return JobCreateParams(
+            type: .qualityScore, scopeType: "session", scopeId: sessionId,
+            dedupeKey: "quality.score:\(sessionId):auto-import-triage:\(fingerprint)",
+            inputFingerprint: fingerprint,
+            checkpoint: ["expectedQualityIndex": .number(Double(indexSequence))])
     }
 
     // MARK: - 纯判定（测试直接驱动）
@@ -304,18 +314,29 @@ public struct AITriageAutoPipeline: Sendable {
     }
 
     /// 会话里是否有活跃（queued/running/cancelling）的 quality.score job。
-    static func activeQualityJob(_ jobs: [AnalysisJobData], sessionId: String) -> AnalysisJobData? {
-        jobs.filter {
-            $0.type == .qualityScore && $0.scopeId == sessionId
-        }.last { job in
+    static func activeQualityJob(
+        _ jobs: [AnalysisJobData], sessionId: String, indexSequence: Int
+    ) -> AnalysisJobData? {
+        let params = qualityJobParams(sessionId: sessionId, indexSequence: indexSequence)
+        return jobs.last { job in
+            guard job.type == .qualityScore, job.scopeId == sessionId,
+                  job.dedupeKey == params.dedupeKey, job.inputFingerprint == params.inputFingerprint
+            else { return false }
             switch job.status {
-            case .queued, .running, .cancelling: true
-            case .succeeded, .failed, .cancelled, .interrupted: false
+            case .queued, .running, .cancelling: return true
+            case .succeeded, .failed, .cancelled, .interrupted: return false
             }
         }
     }
 
     // MARK: - 内部轮询
+
+    private func catalogIsCurrent(sessionId: String, indexSequence: Int) throws -> Bool {
+        guard try deps.indexSequence(sessionId) == indexSequence else { return false }
+        return try !deps.listJobs().contains {
+            $0.type == .metadataScan && $0.scopeId == sessionId && !$0.status.isTerminal
+        }
+    }
 
     /// 索引等待（Wave5 batch2）：扫描进度只在收尾刷新，progress 无法用于续期，
     /// 因此把预算放宽到 6×（默认约 30 分钟）；到点只停止等待，不取消扫描 job。
@@ -330,12 +351,14 @@ public struct AITriageAutoPipeline: Sendable {
         return nil
     }
 
-    private func ensureQualityJob(sessionId: String) async throws -> String? {
-        if let active = Self.activeQualityJob(try deps.listJobs(), sessionId: sessionId) {
+    private func ensureQualityJob(sessionId: String, indexSequence: Int) throws -> String? {
+        if let active = Self.activeQualityJob(
+            try deps.listJobs(), sessionId: sessionId, indexSequence: indexSequence
+        ) {
             return active.id
         }
         do {
-            return try deps.enqueueQualityJob(sessionId).id
+            return try deps.enqueueQualityJob(sessionId, indexSequence).id
         } catch {
             // Wave4b：入队失败不能静默（之前只返回 nil，日志里看不出链路断在哪）。
             deps.log("ai.auto-triage session=\(sessionId) stage=stopped reason="

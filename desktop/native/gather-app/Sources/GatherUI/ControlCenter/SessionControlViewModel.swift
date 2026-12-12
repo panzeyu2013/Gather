@@ -42,7 +42,7 @@ public final class SessionControlViewModel: SessionPageModel {
     /// 否则旧响应的错误条或旧快照会覆盖新数据。
     private var loadGeneration = 0
     /// 兜底轮询任务（Cut 4 / 4a-2b：从 View 的 while 迁入；setVisible 启停）。
-    private var pollTask: Task<Void, Never>?
+    private(set) var pollTask: Task<Void, Never>?
     /// refreshJobs 的异步任务（shutdown 时取消，避免关闭后仍写任务快照）。
     private var jobsTask: Task<Void, Never>?
     /// 可见性真相（默认不可见；View onAppear/.task 经 setPageVisible 显式置 true）。
@@ -174,6 +174,7 @@ public final class SessionControlViewModel: SessionPageModel {
     /// - culling.sync_status 失败 → syncStatus 置 nil（旧实现 try? 语义），不报错；
     /// - 任一步失败都不刷新任务列表。
     public func load() async {
+        guard !isShutdown, !Task.isCancelled else { return }
         loadGeneration += 1
         let generation = loadGeneration
         isLoading = true
@@ -184,17 +185,17 @@ public final class SessionControlViewModel: SessionPageModel {
         do {
             // 赋值一律放在代次校验之后：旧一轮 await 返回时不得覆盖新快照。
             let fetchedSession = try await sessionAPI.get(sessionId)
-            guard generation == loadGeneration else { return }
+            guard !isShutdown, !Task.isCancelled, generation == loadGeneration else { return }
             session = fetchedSession
             let fetchedStatus = try await sessionAPI.status(sessionId)
-            guard generation == loadGeneration else { return }
+            guard !isShutdown, !Task.isCancelled, generation == loadGeneration else { return }
             workspaceStatus = fetchedStatus
             let fetchedSync = try? await cullingAPI.syncStatus(sessionId)
-            guard generation == loadGeneration else { return }
+            guard !isShutdown, !Task.isCancelled, generation == loadGeneration else { return }
             syncStatus = fetchedSync?.summary
             errorMessage = nil
         } catch {
-            guard generation == loadGeneration else { return }
+            guard !isShutdown, !Task.isCancelled, generation == loadGeneration else { return }
             errorMessage = CommandError(error)
             return
         }
@@ -209,12 +210,13 @@ public final class SessionControlViewModel: SessionPageModel {
     }
 
     private func refreshJobs(generation: Int) async {
+        guard !isShutdown, !Task.isCancelled else { return }
         do {
-            let all = try await jobAPI.list(JobListFilter(includeCheckpoint: false))
-            guard generation == jobsGeneration else { return }
+            let all = try await jobAPI.list(JobListFilter(includeCheckpoint: false, scopeId: sessionId))
+            guard !isShutdown, !Task.isCancelled, generation == jobsGeneration else { return }
             jobs = all.filter { $0.scopeId == sessionId }
         } catch {
-            guard generation == jobsGeneration else { return }
+            guard !isShutdown, !Task.isCancelled, generation == jobsGeneration else { return }
             errorMessage = CommandError(error)
         }
     }

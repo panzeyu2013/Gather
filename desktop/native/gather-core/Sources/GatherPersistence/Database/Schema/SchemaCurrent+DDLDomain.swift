@@ -232,7 +232,8 @@ extension SchemaCurrent {
       lease_owner TEXT NOT NULL DEFAULT '',
       heartbeat_at TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      original_target_absent INTEGER NOT NULL DEFAULT 0 CHECK (original_target_absent IN (0, 1))
     );
 
     -- 41. 交付↔会话确认

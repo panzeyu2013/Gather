@@ -257,6 +257,12 @@ extension GalleryView {
                     .foregroundStyle(GatherTheme.selection)
             }
             Spacer(minLength: 0)
+            if viewModel.windowStartPhotoId != nil {
+                Button(l10n("回到图库开头")) {
+                    Task { await viewModel.reload() }
+                }
+                .gatherButton(.tertiary, size: .small)
+            }
             Button(l10n("全选筛选结果")) {
                 Task { await viewModel.selectAllInScope() }
             }

@@ -10,10 +10,11 @@
 // insertSession / insertPhoto SQL 夹具此前各有 2–5 份逐字副本，现收敛到这里；
 // 各文件调用点改为共享实现（VM 侧只保留差异化的薄包装）。
 import Foundation
-import GatherApplication
+@testable import GatherApplication
 import GatherPersistence
 import GatherProtocol
 import GatherTestSupport
+import Testing
 
 /// 文本是否含中日韩字符（汉字、CJK 标点、全角字符）。
 func containsCJK(_ text: String) -> Bool {
@@ -71,15 +72,27 @@ func asyncError<T>(_ body: () async throws -> T) async -> Error? {
 }
 
 /// 等 JobService 出现指定类型的 job（异步条件等待，替代固定 sleep）。
+@discardableResult
 func waitForJob(
     _ jobService: JobService,
     type: AnalysisJobType,
     timeout: TimeInterval = 2
-) async throws {
-    let seen = try await waitUntilCondition(timeout: timeout) {
-        try jobService.list(includeCheckpoint: false).contains(where: { $0.type == type })
+) async throws -> AnalysisJobData {
+    var job: AnalysisJobData?
+    let found = try await waitUntilCondition(timeout: timeout, interval: 0.002) {
+        job = try jobService.list(includeCheckpoint: false).first { $0.type == type }
+        return job != nil
     }
-    guard seen else { throw TestHelperError.jobNotCreated }
+    guard found, let job else { throw TestHelperError.jobNotCreated }
+    return job
+}
+
+/// Confirm that both clients joined the same active job before releasing its executor.
+func requireSharedJobWaiters(_ jobService: JobService, jobId: String) async throws {
+    let attached = await waitUntilCondition(timeout: 2, interval: 0.002) {
+        jobService.lock.withLock { jobService.resultWaiters[jobId]?.count == 2 }
+    }
+    try #require(attached, "两次请求应同时等待同一个活跃任务")
 }
 
 /// 共享等待辅助的超时错误：让用例以抛错失败，而不是静默变绿。
@@ -150,29 +163,9 @@ func insertPhotoRow(
     }
 }
 
-/// 等待计数在连续窗口内稳定：吸收「取消/隐藏前已派发、尚未落到桩」的一次调用；
-/// 若轮询没真正停止，计数会持续变化、2s 内不会连续 3 个窗口稳定。
-@MainActor
-func awaitStableCount(
-    window: Duration = .milliseconds(100),
-    stableWindows: Int = 3,
-    timeout: Duration = .seconds(2),
-    _ count: @MainActor () -> Int
-) async -> Int {
-    let clock = ContinuousClock()
-    let deadline = clock.now + timeout
-    var last = count()
-    var stable = 0
-    while clock.now < deadline && stable < stableWindows {
-        await awaitNegativeWindow(window)
-        let current = count()
-        if current == last {
-            stable += 1
-        } else {
-            last = current
-            stable = 0
-        }
-    }
-    return last
+/// Wait for the actual polling task to drain after cancellation.
+func requireStopped(_ task: Task<Void, Never>, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+    try #require(task.isCancelled, sourceLocation: sourceLocation)
+    await task.value
 }
 

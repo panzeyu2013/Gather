@@ -285,6 +285,15 @@ public enum FaceAligner {
         size: Int = FaceAlignmentTemplate.size,
         bboxCrop: CGImage? = nil
     ) -> FaceAlignmentOutcome? {
+        alignWithFallback(image, observation: observation, size: size, fallback: { bboxCrop })
+    }
+
+    static func alignWithFallback(
+        _ image: CGImage,
+        observation: VNFaceObservation,
+        size: Int,
+        fallback: () -> CGImage?
+    ) -> FaceAlignmentOutcome? {
         let geometry = landmarkPoints(
             for: observation,
             imageWidth: CGFloat(image.width),
@@ -292,13 +301,13 @@ public enum FaceAligner {
         )
         let template = FaceAlignmentTemplate.points
         guard let transform = similarityTransform(from: geometry.fivePoints, to: template) else {
-            guard let crop = bboxCrop else { return nil }
+            guard let crop = fallback() else { return nil }
             // 变换不可解时保留 bbox 裁剪；几何信息仍原样返回（调用方据 usedLandmarks 判断）。
             let identity = FaceSimilarityTransform(a: 1, b: 0, tx: 0, ty: 0)
             return FaceAlignmentOutcome(crop: crop, geometry: geometry, transform: identity)
         }
         guard let crop = alignedCrop(image, transform: transform, size: size) else {
-            guard let crop = bboxCrop else { return nil }
+            guard let crop = fallback() else { return nil }
             return FaceAlignmentOutcome(crop: crop, geometry: geometry, transform: transform)
         }
         return FaceAlignmentOutcome(crop: crop, geometry: geometry, transform: transform)

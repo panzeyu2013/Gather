@@ -29,6 +29,35 @@ import GatherTestSupport
 @testable import GatherProtocol
 
 struct RAWDecoderEmbeddedPreviewTests {
+    @Test func nikonPreviewRequiresACompleteUnmarkedFullSizeJPEG() {
+        // Only the container header is checked here. ImageIO validates the compressed scan.
+        let frame: [UInt8] = [
+            0xff, 0xc0, 0x00, 0x11, 0x08, 0x15, 0x80, 0x20, 0x40, 0x03,
+            0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01
+        ]
+        let scan: [UInt8] = [0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11,
+                             0x00, 0x3f, 0x00, 0xff, 0xd9]
+        let jpeg = Data([0xff, 0xd8] + frame + scan)
+        #expect(NikonNEFPreview.isSupportedJPEG(jpeg))
+        #expect(!NikonNEFPreview.isSupportedJPEG(jpeg.dropLast(2)))
+        #expect(!NikonNEFPreview.isSupportedJPEG(Data([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x02] + frame + scan)))
+        #expect(!NikonNEFPreview.isSupportedJPEG(Data([0xff, 0xd8, 0xff, 0xe2, 0x00, 0x02] + frame + scan)))
+        var smaller = jpeg
+        smaller[9] = 0x10
+        #expect(!NikonNEFPreview.isSupportedJPEG(smaller))
+        var planar = jpeg
+        planar[2 + frame.count + 4] = 1
+        #expect(!NikonNEFPreview.isSupportedJPEG(planar))
+    }
+
+    @Test func nikonPreviewRejectsAnOutOfBoundsTIFFDirectory() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("nef")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data([0x49, 0x49, 0x2a, 0x00, 0xf0, 0xff, 0xff, 0xff]).write(to: url)
+        #expect(NikonNEFPreview.image(path: url.path, maxDimension: 2048) == nil)
+    }
+
     // ── 夹具 ──
 
     private struct TestError: Error, CustomStringConvertible {

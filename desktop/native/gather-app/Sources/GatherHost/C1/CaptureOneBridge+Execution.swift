@@ -65,29 +65,47 @@ extension CaptureOneBridge {
             guard reloaded > 0 else { throw CaptureOneBridgeError.noSelection }
             try await Task.sleep(for: reloadSettleDelay)
         } else {
-            try await reloadDeliveredPhotos(plan.targets, appName: appName)
+            try await reloadDeliveredPhotos(plan.targets, appName: appName, documentBinding: plan.documentBinding)
         }
         try Task.checkCancellation()
         try plan.acknowledge()
     }
 
-    private func reloadDeliveredPhotos(_ targets: [CaptureOneReloadTarget], appName: String) async throws {
+    private func reloadDeliveredPhotos(
+        _ targets: [CaptureOneReloadTarget], appName: String, documentBinding: String?
+    ) async throws {
         let settleSeconds = max(0, reloadSettleDelay / .seconds(1))
         var verified = 0
         var mismatched = 0
+        var expectedContext: String?
+        if let documentBinding {
+            let report = try await runAppleScript(Self.reloadContextScript(appName: appName))
+            let (context, _) = try Self.parseDeliveredReloadReport(report, expected: 0)
+            guard Self.reloadDocumentIdentity(from: context) == documentBinding else {
+                throw CaptureOneBridgeError.scriptFailed(
+                    "Switch to the Capture One document bound to this workspace before reloading.")
+            }
+            expectedContext = context
+        }
         for start in stride(from: 0, to: targets.count, by: Self.maxVariantWritebackItems) {
             try Task.checkCancellation()
             let batch = targets[start..<min(start + Self.maxVariantWritebackItems, targets.count)]
             let script = Self.reloadDeliveredPhotosScript(
-                appName: appName, targets: batch, settleSeconds: settleSeconds)
+                appName: appName, targets: batch, settleSeconds: settleSeconds,
+                expectedContext: expectedContext)
             let output = try await runAppleScript(script, timeout: 30)
-            guard let flags = Self.parseVariantWritebackReport(
-                output, expected: batch.count, allowedFlags: ["0", "1", "2"]
-            ) else {
-                throw CaptureOneBridgeError.scriptFailed("unexpected delivered-photo reload report: \(output)")
+            let (context, flags) = try Self.parseDeliveredReloadReport(output, expected: batch.count)
+            guard expectedContext.map({ $0 == context }) ?? true else {
+                throw Self.reloadContextChanged
             }
-            verified += flags.count(where: { $0 == "1" })
-            mismatched += flags.count(where: { $0 == "2" })
+            expectedContext = context
+            for (target, flag) in zip(batch, flags) {
+                if flag == "1", target.canVerify {
+                    verified += 1
+                } else if flag != "0" {
+                    mismatched += 1
+                }
+            }
         }
         guard verified == targets.count else {
             throw CaptureOneBridgeError.reloadIncomplete(
@@ -386,7 +404,21 @@ extension CaptureOneBridge {
         if let appleScriptRunner {
             return try await appleScriptRunner(script)
         }
-        return try await runProcess(executable: "/usr/bin/osascript", arguments: ["-e", script], timeout: timeout)
+        if script.utf8.count < 32_000 {
+            return try await runProcess(
+                executable: "/usr/bin/osascript", arguments: ["-e", script], timeout: timeout)
+        }
+        // Large selections or metadata values can exceed the argument limit.
+        let directory = TemporaryPaths.directory().appendingPathComponent(
+            "Gather-CaptureOne-\(UUID().uuidString)", isDirectory: true)
+        let files = FileManager.default
+        try files.createDirectory(at: directory, withIntermediateDirectories: false,
+                                  attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: directory) }
+        let scriptFile = directory.appendingPathComponent("command.applescript")
+        try Data(script.utf8).write(to: scriptFile, options: .atomic)
+        return try await runProcess(
+            executable: "/usr/bin/osascript", arguments: [scriptFile.path], timeout: timeout)
     }
 
     /// 运行子进程并返回 stdout（internal：问题 7 的验收测试直接驱动大输出场景）。

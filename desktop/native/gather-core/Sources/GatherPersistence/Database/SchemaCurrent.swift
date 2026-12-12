@@ -1,5 +1,5 @@
 // desktop/native/gather-core/Sources/GatherPersistence/Database/SchemaCurrent.swift
-// 当前 schema 的 DDL 与结构基线（57 表 / 461 列 / 87 索引 / 84 外键，user_version=1）。
+// 当前 schema 的 DDL 与结构基线（57 表 / 462 列 / 87 索引 / 84 外键，user_version=1）。
 //
 // 唯一真相源：DDL 字面量按表组拆在 Schema/SchemaCurrent+DDL*.swift，本文件按
 // ddlCore → ddlDomain → ddlIndexes → addendumDDL → workbenchDDL → analysisArtifactsDDL 顺序拼接。addendumDDL 含
@@ -12,7 +12,7 @@
 // 移动失败显式抛错，绝不吞错。
 //
 // 任何真实 schema 变更只改这一份 DDL，并同步 expected* 计数与 expectedShapeFingerprint；
-// 增加派生分析表时，仅允许对已经发布的精确 v1 列形执行一次加法升级。
+// 加法升级仅接受已经发布的精确 v1 列形。
 //
 // 约束分层：CHECK 只兜「非法值」（状态字符串 / 布尔 / 数值区间）；状态转移
 // 合法性由 Swift 状态机负责。时间戳为 ISO-8601 TEXT，布尔为 INTEGER 0/1，
@@ -54,7 +54,7 @@ public enum SchemaCurrent {
     /// user_version 只证明曾按该版本建库，不能证明列形完整；Database.open 同时校验
     /// 计数、关键列与指纹，形态不符按不兼容库处理。
     public static let expectedTableCount: Int = 57
-    public static let expectedColumnCount: Int = 461
+    public static let expectedColumnCount: Int = 462
     public static let expectedExplicitIndexCount: Int = 87
     public static let expectedForeignKeyCount: Int = 84
 
@@ -62,6 +62,13 @@ public enum SchemaCurrent {
     static let preAnalysisArtifactsFingerprint =
         "5ed1f5f28aef50202215baa0491c32e018179ba6253217e4fbb56b7ab5007a01"
 
+    static let preWritebackEvidenceFingerprint =
+        "1e4179abdd980644f1f01918055fb54436ce3335f4b2dd2f775ba8fd8cd4f38c"
+
+    static let writebackEvidenceDDL = """
+        ALTER TABLE deliveries ADD COLUMN original_target_absent INTEGER NOT NULL
+            DEFAULT 0 CHECK (original_target_absent IN (0, 1));
+        """
 
     /// 关键表必须存在的列（子集）。缺失即视为旧库/损坏库；全量列形由指纹兜底。
     public static let requiredTableColumns: [String: Set<String>] = [
@@ -74,6 +81,7 @@ public enum SchemaCurrent {
         "role_bindings": ["cluster_id", "session_id", "role_name"],
         "deliveries": [
             "id", "xmp_path", "target_kind", "status", "revision", "base_fingerprint", "lease_owner",
+            "original_target_absent",
         ],
         "delivery_items": ["delivery_id", "photo_id", "module", "status"],
         "similarity_cluster_meta": [
@@ -113,7 +121,7 @@ public enum SchemaCurrent {
     /// 同步更新本值（先让正确库的 open 报出实际指纹，再粘贴；不要用 DDL 自动计算，
     /// 否则旧库也能自证「当前」）。
     public static let expectedShapeFingerprint: String =
-        "1e4179abdd980644f1f01918055fb54436ce3335f4b2dd2f775ba8fd8cd4f38c"
+        "5bf674954ee986b86fc467aa600067c60323a214bcb453c0a4a3083e67fd4384"
 
     /// 列形期望的类型化视图：Database.open / BackupVerifier 共用同一份计数、关键列与指纹。
     /// 与上面四个 expected* 常量同源，禁止另写第二份。

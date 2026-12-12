@@ -160,10 +160,28 @@ extension FaceRepo {
 
     public func getObservations(_ sessionId: String) throws -> [FaceObservationRow] {
         let columns = FaceObservationRow.columns.joined(separator: ", ")
-        let rows = try connection.prepare(
+        return try connection.prepare(
             "SELECT \(columns) FROM face_observations WHERE session_id = ? ORDER BY id"
-        ).query([.text(sessionId)])
-        return try rows.map { try FaceObservationRow(row: $0) }
+        ).queryMapped([.text(sessionId)], FaceObservationRow.init(row:))
+    }
+
+    public func hasObservations(_ sessionId: String) throws -> Bool {
+        try connection.prepare("SELECT 1 FROM face_observations WHERE session_id = ? LIMIT 1")
+            .get([.text(sessionId)]) != nil
+    }
+
+    /// Counts every stored observation, including rows without a vector. Analysis uses the
+    /// raw signatures to detect model-space changes before it opens the clustering snapshot.
+    public func observationCountsBySignature(
+        _ sessionId: String
+    ) throws -> [(photoId: String, analysisSignature: String, count: Int)] {
+        try connection.prepare("""
+            SELECT photo_id, analysis_signature, COUNT(*)
+            FROM face_observations WHERE session_id = ?
+            GROUP BY photo_id, analysis_signature
+            """).queryMapped([.text(sessionId)]) { row in
+                (row[0].textValue ?? "", row[1].textValue ?? "", Int(row[2].intValue ?? 0))
+            }
     }
 
     /// 轻量人脸框（不含 embedding blob），供模型级初审按框取 ROI。

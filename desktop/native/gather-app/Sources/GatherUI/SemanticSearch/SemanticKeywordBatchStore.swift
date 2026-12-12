@@ -21,6 +21,8 @@ struct SemanticKeywordBatchRecord: Codable, Equatable, Sendable {
     var savedAt: String
     var keywordsAdded: Int
     var keywordsRemoved: Int
+    /// Older files decode without receipts and cannot safely drive undo.
+    var changes: [SemanticKeywordChange]? = nil
 }
 
 /// 会话级"上一次写回"存储：面板重开 / App 重启后仍能撤销。

@@ -136,6 +136,24 @@ public final class JobRunContext: @unchecked Sendable {
         flushProgress()
     }
 
+    func claimedJob() throws -> AnalysisJobData {
+        if signal.aborted { throw JobCancelledError() }
+        guard let job = try repo.get(jobId), job.leaseOwner == leaseOwner else {
+            throw JobServiceError.leaseLost(jobId)
+        }
+        if job.status == .cancelling { throw JobCancelledError() }
+        guard job.status == .running else { throw JobServiceError.leaseLost(jobId) }
+        return job
+    }
+
+    /// A filesystem operation may proceed only after this checkpoint is committed.
+    func persistCheckpoint(_ checkpoint: [String: JSONValue]) throws {
+        _ = try claimedJob()
+        guard try updateProgress(jobId, leaseOwner, JobProgressUpdate(checkpoint: checkpoint)) else {
+            throw JobServiceError.leaseLost(jobId)
+        }
+    }
+
     /// 取消检查：信号同步检查 + DB 'cancelling'/'cancelled' 节流检查。
     /// DB 读取失败（瞬时错误）不判定取消。
     public func throwIfCancelled(forceDbCheck: Bool = false) throws {
@@ -219,6 +237,8 @@ struct JobResultValue: @unchecked Sendable {
 /// 结果等待者（class 包装，按身份比较，替代无 Equatable 的 continuation）。
 final class Waiter: @unchecked Sendable {
     let continuation: CheckedContinuation<JobResultValue, Error>
+    // Set during registration under JobService.lock, then read after removing the waiter.
+    var timeoutTask: Task<Void, Never>?
 
     init(_ continuation: CheckedContinuation<JobResultValue, Error>) {
         self.continuation = continuation
@@ -444,6 +464,18 @@ public final class JobService: @unchecked Sendable {
         try repo.list(status: status, includeCheckpoint: includeCheckpoint)
     }
 
+    public func list(scopeId: String, includeCheckpoint: Bool) throws -> [AnalysisJobData] {
+        try repo.list(scopeId: scopeId, includeCheckpoint: includeCheckpoint)
+    }
+
+    public func jobSnapshot(id: String) throws -> AnalysisJobData? {
+        try repo.get(id, includeCheckpoint: false)
+    }
+
+    public func latestJob(dedupeKey: String) throws -> AnalysisJobData? {
+        try repo.latestJob(dedupeKey: dedupeKey)
+    }
+
     /// 取消：返回是否受理。queued 直接终态并补发终态帧；running 转 cancelling
     /// 并挂宽限定时器；cancelling 幂等重放；终态/不存在返回 false。
     @discardableResult
@@ -495,6 +527,24 @@ public final class JobService: @unchecked Sendable {
             pump()
         }
         return retried
+    }
+
+    /// A move submission can find the terminal SQL row just before the old
+    /// attempt publishes its in-memory completion. Wait for that attempt to
+    /// release its slot before clearing the completion and queuing a retry.
+    @discardableResult
+    public func retryAfterSettling(_ id: String) async throws -> Bool {
+        while true {
+            let run = lock.withLock { activeRuns[id] }
+            guard let run else { return try retry(id) }
+            if let task = run.task {
+                await task.value
+                try Task.checkCancellation()
+                return try retry(id)
+            }
+            // The active slot is installed before its Task handle.
+            try await Task.sleep(for: .milliseconds(1))
+        }
     }
 
     /// 清理终态行：默认只清成功终态并保护阶段证据；失败/中断/取消行及其错误

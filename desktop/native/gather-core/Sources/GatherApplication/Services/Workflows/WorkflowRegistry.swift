@@ -38,6 +38,7 @@ public struct WorkflowDependencies {
     public let outputService: OutputService
     /// P1-3：ingest.run 执行器需要会话/登记服务。
     public let sessionService: SessionService
+    let ingestCatalogPath: String?
     public init(
         similarityService: SimilarityService,
         duplicateService: DuplicateService,
@@ -53,7 +54,8 @@ public struct WorkflowDependencies {
         imagePreloadService: ImagePreloadService,
         exportService: ExportService,
         outputService: OutputService,
-        sessionService: SessionService
+        sessionService: SessionService,
+        ingestCatalogPath: String? = nil
     ) {
         self.similarityService = similarityService
         self.duplicateService = duplicateService
@@ -70,6 +72,7 @@ public struct WorkflowDependencies {
         self.exportService = exportService
         self.outputService = outputService
         self.sessionService = sessionService
+        self.ingestCatalogPath = ingestCatalogPath
     }
 }
 
@@ -91,6 +94,18 @@ public enum WorkflowRegistry {
             jobService.registerExecutor(type: type, executor: executor)
         }
         return registrations.map { $0.0 }
+    }
+
+    /// Journal names are derived from the catalog and the original job ID.
+    /// Retry and lease recovery retain that ID, including across launches.
+    private static func moveJournalURL(catalogPath: String?, jobID: String) throws -> URL {
+        guard let catalogPath, let uuid = UUID(uuidString: jobID) else {
+            throw GatherError.invalidParameter(field: "journal", reason: "move requires a persistent catalog")
+        }
+        let catalog = URL(fileURLWithPath: catalogPath).resolvingSymlinksInPath()
+        return catalog.deletingLastPathComponent()
+            .appendingPathComponent(catalog.lastPathComponent + ".move-journals", isDirectory: true)
+            .appendingPathComponent(uuid.uuidString.lowercased() + ".json")
     }
 
     /// 8 个 executor 的唯一构造点（register 与测试共用，防止两份清单漂移）。
@@ -117,6 +132,7 @@ public enum WorkflowRegistry {
         let exportService = deps.exportService
         let outputService = deps.outputService
         let sessionService = deps.sessionService
+        let ingestCatalogPath = deps.ingestCatalogPath
 
         return [
             (.similarityAnalyze, { job, context in
@@ -199,10 +215,18 @@ public enum WorkflowRegistry {
             // 结果：模型失败只记 failed 行，job 仍成功（技术质量是主产物）。
             (.qualityScore, { job, context in
                 let photoIds = job.checkpoint["photoIds"]?.arrayElements?.compactMap(\.stringValue)
+                let expectedIndex = job.checkpoint["expectedQualityIndex"]?.numberValue.flatMap { Int(exactly: $0) }
+                func requireCurrentIndex() throws {
+                    if let expectedIndex, try sessionService.indexSequence(sessionId: job.scopeId) != expectedIndex {
+                        throw DBError.message("工作区内容已变化，请重新运行质量分析")
+                    }
+                }
+                try requireCurrentIndex()
                 let results = try await qualityService.analyze(
                     sessionId: job.scopeId,
                     photoIds: photoIds,
-                    context: context
+                    context: context,
+                    expectedIndexSequence: expectedIndex
                 )
                 try context.throwIfCancelled()
                 // 只有设置开关决定是否跑模型段：checkpoint["modelReview"] 从来没有生产者，
@@ -225,6 +249,7 @@ public enum WorkflowRegistry {
                         GatherLogger.log("model.review stage failed: \(error)", level: .warn)
                     }
                 }
+                try requireCurrentIndex()
                 return results
             }),
 
@@ -233,20 +258,22 @@ public enum WorkflowRegistry {
             // 剩余待回填 checksum 时入队 checksum.backfill。
             (.metadataScan, { [indexerService, metadataService, photoRepo, assetRepo, jobService] job, context in
                 let scope = try MetadataScanScope(checkpoint: job.checkpoint)
-                let (result, metadataPaths) = try await indexerService.scanSession(
+                let (result, coverage) = try await indexerService.scanSession(
                     sessionId: job.scopeId,
                     scope: scope,
                     context: context
                 )
                 try context.throwIfCancelled()
                 let photoIds: [String]
-                if metadataPaths?.isEmpty == true {
+                if coverage?.paths.isEmpty == true {
                     photoIds = []
                 } else {
-                    photoIds = try photoRepo.getBySessionProjection(sessionId: job.scopeId).compactMap { photo in
+                    photoIds = try photoRepo.getBySessionLookup(sessionId: job.scopeId).compactMap { photo in
                         guard photo.status != "missing" else { return nil }
-                        if let metadataPaths, !metadataPaths.contains(ScanPath.canonical(photo.filepath)) {
-                            return nil
+                        if let coverage {
+                            // Reuse the normalized path only while its stored spelling is unchanged.
+                            let path = coverage.knownPaths[photo.filepath] ?? ScanPath.canonical(photo.filepath)
+                            guard coverage.paths.contains(path) else { return nil }
                         }
                         return photo.id
                     }
@@ -259,13 +286,9 @@ public enum WorkflowRegistry {
                 // P1：导入触发的扫描把新照片接给 quality.score（技术质量 + 模型信号）。
                 if job.checkpoint["autoQuality"]?.boolValue == true, !photoIds.isEmpty {
                     do {
-                        _ = try jobService.create(JobCreateParams(
-                            type: .qualityScore,
-                            scopeType: "session",
-                            scopeId: job.scopeId,
-                            dedupeKey: "quality.score:\(job.scopeId):auto-triage:\(Self.idsFingerprint(photoIds))",
-                            checkpoint: ["photoIds": .array(photoIds.map(JSONValue.string))]
-                        ))
+                        let indexSequence = try sessionService.indexSequence(sessionId: job.scopeId)
+                        _ = try jobService.create(AITriageAutoPipeline.qualityJobParams(
+                            sessionId: job.scopeId, indexSequence: indexSequence))
                     } catch {
                         GatherLogger.log(
                             "auto-triage quality enqueue failed: \(error)", level: .warn)
@@ -297,7 +320,10 @@ public enum WorkflowRegistry {
                 if job.checkpoint["operation"]?.stringValue == "ingest" {
                     let payload = try SessionIngestRunner.decode(job.checkpoint)
                     let runner = SessionIngestRunner(sessionService: sessionService)
-                    let result = try await runner.run(payload, context: context)
+                    let journalURL = payload.moveInsteadOfCopy
+                        ? try moveJournalURL(catalogPath: ingestCatalogPath, jobID: job.id)
+                        : nil
+                    let result = try await runner.run(payload, context: context, moveJournalURL: journalURL)
                     // P1：导入收尾后自动初审（默认关；用户开 triage_auto_generate）。
                     // 取消/全部跳过不触发；扫描只针对本会话，quality 只跑新登记的照片。
                     if !context.signal.aborted,
@@ -368,17 +394,12 @@ public enum WorkflowRegistry {
                         runId: job.id,
                         isCancelled: { context.signal.aborted },
                         resume: storedResume,
-                        onRecipeResume: { recipeId, state in
+                        persistRecipeResume: { recipeId, state in
                             storedResume[recipeId] = state
                             var merged = latestCheckpoint
-                            merged["outputRun"] = .bool(true)
-                            do {
-                                merged["resume"] = try Self.encodeJSONValue(storedResume)
-                            } catch {
-                                return
-                            }
+                            merged["resume"] = try Self.encodeJSONValue(storedResume)
+                            try context.persistCheckpoint(merged)
                             latestCheckpoint = merged
-                            context.updateCheckpoint(merged)
                         }
                     ) { progress in
                         context.updateProgress(JobProgressUpdate(
@@ -413,106 +434,64 @@ public enum WorkflowRegistry {
                     ExportOptions.self,
                     from: job.checkpoint["options"] ?? .object([:])
                 )
-                var destinations = job.checkpoint["destinations"]?.objectValue?.reduce(into: [String: String]()) { result, item in
-                    if let value = item.value.stringValue { result[item.key] = value }
-                } ?? [:]
-                var completedIds = Set(job.checkpoint["completedPhotoIds"]?.arrayElements?.compactMap(\.stringValue) ?? [])
-                var completedSnapshot = Array(completedIds)
-                // 问题 1：完成记录必须带上当时的 sidecar 版本（键缺失 → 视为不可信，重新交付）。
-                var completedSidecarVersions = job.checkpoint["sidecarVersions"]?.objectValue?.compactMapValues { $0.stringValue } ?? [:]
-                // D01 交付身份：指纹已在 dedupeKey 里（output.run:<session>:<指纹>），
-                // 任务仓库只会把**同一次交付**的完成清单继承过来；不同参数/照片集合拿到的是
-                // 不同键，天然不会继承。G-4（审计 5）指出：既然键已含指纹，执行器里再比一次
-                // stored != current 永远不成立（死代码）——已改为只兜「键内指纹缺失」：
-                // 老版本或手工构造的 checkpoint 不带指纹时，一律不信任继承的完成清单。
-                let currentFingerprint = try? exportService.deliveryFingerprint(sessionId: job.scopeId, options: options)
-                if currentFingerprint != nil,
-                   job.checkpoint["deliveryFingerprint"]?.stringValue == nil {
-                    destinations = [:]
-                    completedIds = []
-                    completedSnapshot = []
+                let deliveryFingerprint = job.checkpoint["deliveryFingerprint"]?.stringValue
+                let resumeFingerprint = try exportService.deliveryFingerprint(
+                    sessionId: job.scopeId, options: options, namingDate: Date(timeIntervalSince1970: 0))
+                if let previous = job.checkpoint["resumeFingerprint"]?.stringValue, previous != resumeFingerprint {
+                    throw ExportServiceError.sourceChanged
                 }
-                /// 交付摘要（D02）：写入 checkpoint，供工作区完成标记与任务中心读取**实际结果**，
-                /// 而不是只看 job.status == 'succeeded'。
-                var deliverySummary: [String: JSONValue] = [:]
-                // D-2/E-2/C-P2-3（性能审计）：checkpoint() 在**每张照片**的回调里被求值，
-                // 旧实现每次都重建整份 options + destinations + completedPhotoIds
-                //（1 万张 Σk ≈ 5×10⁷ 次装箱）。现在：options 只编码一次，
-                // 其余键按代数缓存——只有真正变化时才重算。
-                let optionsValue: JSONValue = (try? Self.encodeJSONValue(options)) ?? .object([:])
-                var checkpointCache: [String: JSONValue]?
-                var checkpointGeneration = 0
-                var builtGeneration = -1
-                let checkpoint: () -> [String: JSONValue] = {
-                    if builtGeneration == checkpointGeneration, let checkpointCache {
-                        return checkpointCache
-                    }
-                    var value: [String: JSONValue] = [
-                        "options": optionsValue,
-                        "destinations": .object(destinations.mapValues(JSONValue.string)),
-                        "completedPhotoIds": .array(completedSnapshot.map(JSONValue.string)),
-                        "sidecarVersions": .object(completedSidecarVersions.mapValues(JSONValue.string)),
-                    ]
-                    if let currentFingerprint { value["deliveryFingerprint"] = .string(currentFingerprint) }
-                    for (key, item) in deliverySummary { value[key] = item }
-                    checkpointCache = value
-                    builtGeneration = checkpointGeneration
-                    return value
+                let reuseCheckpoint = deliveryFingerprint != nil
+                var destinations = reuseCheckpoint
+                    ? job.checkpoint["destinations"]?.objectValue?.compactMapValues(\.stringValue) ?? [:] : [:]
+                var completedIds = Set(reuseCheckpoint
+                    ? job.checkpoint["completedPhotoIds"]?.arrayElements?.compactMap(\.stringValue) ?? [] : [])
+                var versions = reuseCheckpoint
+                    ? job.checkpoint["sidecarVersions"]?.objectValue?.compactMapValues(\.stringValue) ?? [:] : [:]
+                var digests = reuseCheckpoint
+                    ? job.checkpoint["fileDigests"]?.objectValue?.compactMapValues(\.stringValue) ?? [:] : [:]
+                let publicationID = job.checkpoint["publicationID"]?.stringValue ?? job.id
+                var latestCheckpoint = job.checkpoint
+                latestCheckpoint["publicationID"] = .string(publicationID)
+                latestCheckpoint["resumeFingerprint"] = .string(resumeFingerprint)
+                if deliveryFingerprint == nil {
+                    latestCheckpoint["deliveryFingerprint"] = .string(resumeFingerprint)
                 }
-                /// 目标名/完成清单变化时调用（唯一会改动 checkpoint 内容的两处）。
-                // 前提：导出执行器的回调（onPlanned/onCompleted/onProgress/onPlanReady）
-                // 由单线程串行触发（ExportService.execute 同步 for 循环）。若将来并行化
-                // 导出循环，这里的可变缓存需要加锁。
-                let invalidateCheckpoint: () -> Void = { checkpointGeneration += 1 }
-                // 问题 2（第三轮审查）：按 run（= job id）取消，不能按会话取消——
-                // 同会话并行导出两个目录时，取消一个不能中断另一个。
-                context.signal.addHandler { exportService.cancel(runId: job.id) }
+
+                // Progress contains counts only. The two checkpoint barriers
+                // write the frozen plan and the verified completion map.
                 let result = try exportService.execute(
-                    sessionId: job.scopeId,
-                    options: options,
-                    runId: job.id,
+                    sessionId: job.scopeId, options: options, runId: job.id,
                     onProgress: { progress in
                         context.updateProgress(JobProgressUpdate(
-                            current: progress.current,
-                            total: progress.total,
-                            message: progress.status == "error" ? (progress.errorMessage ?? "export.error") : "export.processing",
-                            checkpoint: checkpoint()
-                        ))
+                            current: progress.current, total: progress.total,
+                            message: progress.status == "error" ? (progress.errorMessage ?? "export.error") : "export.processing"))
                     },
                     resume: NativeExportResumeState(
                         destinations: destinations,
                         completedPhotoIds: completedIds,
-                        sidecarVersions: completedSidecarVersions,
-                        onPlanned: { photoId, destinationName in
-                            destinations[photoId] = destinationName
-                            invalidateCheckpoint()
+                        sidecarVersions: versions,
+                        fileDigests: digests,
+                        publicationID: publicationID,
+                        onPlanned: { photoId, name in destinations[photoId] = name },
+                        onFileVerified: { photoId, digest in digests[photoId] = digest },
+                        onCompleted: { photoId, version in
+                            versions[photoId] = version
+                            completedIds.insert(photoId)
                         },
-                        onPlanReady: { context.updateCheckpoint(checkpoint()) },
-                        onCompleted: { photoId, sidecarVersion in
-                            completedSidecarVersions[photoId] = sidecarVersion
-                            if completedIds.insert(photoId).inserted {
-                                completedSnapshot.append(photoId)
-                                invalidateCheckpoint()
-                            }
-                            context.updateProgress(JobProgressUpdate(checkpoint: checkpoint()))
-                        }
-                    )
-                )
-                deliverySummary = [
-                    "exported": .number(Double(result.exported)),
-                    "failed": .number(Double(result.failed)),
-                    "skipped": .number(Double(result.skipped)),
-                    "totalFiles": .number(Double(result.totalFiles)),
-                    // F3（审计 1）：逐文件失败明细写进 checkpoint（截断 10 条）。
-                    // 全失败时 ExportResult 不返回给前端，若不落盘，UI 只能显示一句
-                    // 「请在导出结果中查看失败原因」而结果区是空的。
-                    "errors": .array(result.errors.prefix(10).map(JSONValue.string)),
-                ]
-                // P0（第二轮验证）：deliverySummary 是**唯一**漏掉失效的写入点——不失效时
-                // 上面的 checkpoint 缓存命中，终态写库的字典里永远没有 exported/failed/
-                // errors，导致工作区「已导出」判定对零产出任务误报、导出页可能闪错文案。
-                invalidateCheckpoint()
-                context.updateCheckpoint(checkpoint())
+                        persistCheckpoint: {
+                            latestCheckpoint["destinations"] = .object(destinations.mapValues(JSONValue.string))
+                            latestCheckpoint["completedPhotoIds"] = .array(completedIds.sorted().map(JSONValue.string))
+                            latestCheckpoint["sidecarVersions"] = .object(versions.mapValues(JSONValue.string))
+                            latestCheckpoint["fileDigests"] = .object(digests.mapValues(JSONValue.string))
+                            try context.persistCheckpoint(latestCheckpoint)
+                        }),
+                    shouldCancel: { context.signal.aborted })
+                latestCheckpoint["exported"] = .number(Double(result.exported))
+                latestCheckpoint["failed"] = .number(Double(result.failed))
+                latestCheckpoint["skipped"] = .number(Double(result.skipped))
+                latestCheckpoint["totalFiles"] = .number(Double(result.totalFiles))
+                latestCheckpoint["errors"] = .array(result.errors.prefix(10).map(JSONValue.string))
+                context.updateCheckpoint(latestCheckpoint)
                 // D02：零成功 + 有失败 = 本次交付没有产出任何文件。执行器原先正常返回，
                 // JobService 因此写 'succeeded'、WorkspaceStatusService 推导出「已导出」，
                 // 任务中心也把它当成功任务——全失败被当成交付完成。与写回同一约定：
@@ -526,18 +505,6 @@ public enum WorkflowRegistry {
     }
 
     /// JSONValue → Codable（JSONDecoder 往返；解码失败为契约漂移，抛原始错误）。
-    /// 与原路由私有 decodeJSON（原 3100-3102 行）逐字同义。
-    /// 稳定短指纹（FNV-1a 64）：auto-triage 的 dedupeKey 只区分 photoIds 集合，
-    /// 不把完整 ID 列表塞进 dedupe_key。
-    static func idsFingerprint(_ photoIds: [String]) -> String {
-        var hash: UInt64 = 0xcbf29ce484222325
-        for byte in photoIds.sorted().joined(separator: "\u{1F}").utf8 {
-            hash ^= UInt64(byte)
-            hash = hash &* 0x100000001b3
-        }
-        return String(hash, radix: 16)
-    }
-
     private static func decodeJSON<T: Decodable>(_ type: T.Type, from value: JSONValue) throws -> T {
         try JSONDecoder().decode(type, from: JSONEncoder().encode(value))
     }

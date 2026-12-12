@@ -268,10 +268,14 @@ func seedWrittenDelivery(
     let photoPath = "/shoot/\(photoId).jpg"
     let repo = harness.deliveryRepo
     _ = try repo.createOrGet(xmpPath: xmpPath, photoPath: photoPath, revision: 1)
-    _ = try repo.markWriting(xmpPath: xmpPath, revision: 1)
+    let owner = "fixture"
+    _ = try repo.markWriting(xmpPath: xmpPath, revision: 1, leaseOwner: owner)
+    _ = try repo.prepareBackup(
+        xmpPath: xmpPath, revision: 1, leaseOwner: owner, backupPath: backupPath)
     _ = try repo.markWritten(
         xmpPath: xmpPath,
         revision: 1,
+        leaseOwner: owner,
         baseFingerprint: baseFingerprint,
         baseValues: baseValues,
         backupPath: backupPath
@@ -292,10 +296,9 @@ func seedWrittenDelivery(
     return row
 }
 
-/// 模拟 Capture One 重载当前交付并提交回执。
+/// 交付状态机的测试接缝，模拟 Capture One 已完成实际回读。
 func ackReload(_ db: DBConnection, sessionId: String = "session") throws {
-    let receipts = SessionReloadAckRepo(connection: db)
-    try #require(try receipts.acknowledge(receipts.prepare(sessionId: sessionId)))
+    try #require(try SessionRepo(connection: db).setReloadAckedAt(sessionId: sessionId, iso: nowISOString()))
 }
 
 /// 建一条已确认（synced）交付：written → confirm（需要 reload ack）。
@@ -1151,6 +1154,23 @@ struct CullingSummaryResetTests {
 
 @Suite("CullingService 资产分组分页")
 struct CullingPaginationTests {
+    @Test("A search hit on a JPEG anchors its RAW representative and the next page")
+    func anchorsFoldedVariantToRepresentative() throws {
+        let harness = try makeCullingHarness()
+        try addPhoto(harness.db, id: "first")
+        try addVariantPair(harness.db, assetId: "pair")
+        try addPhoto(harness.db, id: "last")
+        let page = try harness.service.listPage(CullingPageQuery(
+            sessionId: "session", scope: .all, limit: 1, startAtPhotoId: "pair-jpg"))
+        #expect(page.assets.map(\.photo.id) == ["pair-raw"])
+        #expect(page.startRepresentativeId == "pair-raw")
+        #expect(page.total == 3)
+        let following = try harness.service.listPage(CullingPageQuery(
+            sessionId: "session", scope: .all, cursor: try #require(page.nextCursor), limit: 1))
+        #expect(following.assets.map(\.photo.id) == ["last"])
+        #expect(following.startRepresentativeId == nil)
+    }
+
     @Test("RAW/JPEG 变体永不分页，total 计逻辑资产")
     func neverSplitsVariantsAcrossPages() throws {
         let harness = try makeCullingHarness()

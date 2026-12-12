@@ -353,7 +353,8 @@ final class PortFakeCullingPageReading: CullingPageReading {
         similarity: CullingSimilarityScope?,
         sort: CullingSort,
         cursor: CullingPageCursor?,
-        limit: Int
+        limit: Int,
+        startAtPhotoId: String?
     ) throws -> (rows: [PhotoPageRow], cursor: CullingPageCursor?) { ([], nil) }
 
     func countFiltered(sessionId: String, filter: CullingPageFilter) throws -> Int { 0 }

@@ -241,7 +241,7 @@ struct FaceAnalyzeDecodeTests {
         #expect(atClusterPhase == 6, "批失败后应降级为逐张重试，而非整批放弃")
     }
 
-    /// 并发解码 seam（P1 rev2）：analyze 默认路径实际调用的函数，注入计数解码器后
+    /// 字节路径的并发解码 seam。注入计数解码器后
     /// 可观测「在飞上限 / 索引归位 / abort 后不再解码」三件事。
     @Test func decodeSeamBoundsInFlightAndKeepsIndexPlacement() async throws {
         let probe = FaceDecodeProbe()
@@ -304,5 +304,116 @@ struct FaceAnalyzeDecodeTests {
         #expect(FaceKwService.resolveDecodeConcurrency(parallelWorkers: 99, processorCount: 16) == 16)
         #expect(FaceKwService.resolveDecodeConcurrency(parallelWorkers: 0, processorCount: 16) == 6)
         #expect(FaceKwService.resolveDecodeConcurrency(parallelWorkers: -3, processorCount: 16) == 6)
+    }
+
+    @Test func sourcePixelWindowsBoundBufferedAndNewlyDecodedFramesTogether() {
+        let normal = FaceKwService.directPixelWindows(maxDimension: 2048, batchWindow: 4, decodeConcurrency: 6)
+        #expect(normal.batchWindow == 2)
+        #expect(normal.decodeConcurrency == 2)
+        let large = FaceKwService.directPixelWindows(maxDimension: 8192, batchWindow: 8, decodeConcurrency: 16)
+        #expect(large.batchWindow == 1)
+        #expect(large.decodeConcurrency == 1)
+        let small = FaceKwService.directPixelWindows(maxDimension: 640, batchWindow: 4, decodeConcurrency: 6)
+        #expect(small.batchWindow == 4)
+        #expect(small.decodeConcurrency == 6)
+    }
+
+    @Test func largerNEFPrefetchKeepsTheDefaultBudgetForOtherWorkloads() {
+        let gib: UInt64 = 1024 * 1024 * 1024
+        func capacity(
+            _ paths: [String], size: Int = 2048, memory: UInt64 = 16 * gib, batch: Int = 4, workers: Int = 6
+        ) -> (Int, Int) {
+            FaceKwService.directPixelPrefetchCapacity(
+                maxDimension: size, decodeConcurrency: 2, frameLimit: 3, configuredBatchWindow: batch,
+                configuredDecodeConcurrency: workers, physicalMemory: memory, pendingPaths: paths)
+        }
+        #expect(capacity(["a.NEF", "b.nef"]) == (3, 4))
+        #expect(capacity(["a.NEF", "b.jpg"]) == (2, 3))
+        #expect(capacity(["a.NEF"], size: 4096) == (2, 3))
+        #expect(capacity(["a.NEF"], memory: 8 * gib) == (2, 3))
+        #expect(capacity(["a.NEF"], batch: 2) == (2, 3))
+        #expect(capacity(["a.NEF"], workers: 2) == (2, 3))
+    }
+
+    @Test(arguments: [2, 3])
+    func prefetchedPixelStepsKeepOrderAndDecodeWhileConsuming(workers: Int) async throws {
+        let nextDecode = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let timeout = Task {
+            try? await Task.sleep(for: .seconds(3))
+            nextDecode.continuation.finish()
+        }
+        defer { timeout.cancel() }
+        let probe = FaceDecodeProbe()
+        let plan: [FacePlannedStep] = [.cached(0), .analyze(1), .analyze(2), .missing(3), .analyze(4), .analyze(5)]
+        var seen: [Int?] = []
+        let frameLimit = workers + 1
+        try await FaceKwService.forEachPrefetchedFaceStep(
+            plan, decodeConcurrency: workers, frameLimit: frameLimit, signal: JobAbortSignal(),
+            decode: { index -> Int? in
+                await probe.enter()
+                if index == workers + 2 { nextDecode.continuation.yield(()) }
+                await Task.yield()
+                await probe.leave()
+                return index == 2 ? nil : index
+            },
+            consume: { step, image in
+                if step.decodeIndex == 1 {
+                    var started = nextDecode.stream.makeAsyncIterator()
+                    #expect(await started.next() != nil, "第一张推理期间已启动下一轮解码")
+                    let snapshot = await probe.snapshot()
+                    #expect(snapshot.calls <= frameLimit, "正在消费的帧仍占用一个像素槽")
+                }
+                seen.append(image)
+            })
+        #expect(seen == [nil, 1, nil, nil, 4, 5])
+        let result = await probe.snapshot()
+        #expect(result.calls == 4)
+        #expect(result.maxInFlight <= workers)
+    }
+
+    @Test func cancellingPixelConsumptionStopsTheOrderedSequence() async throws {
+        let signal = JobAbortSignal()
+        var consumed: [Int] = []
+        await #expect(throws: JobCancelledError.self) {
+            try await FaceKwService.forEachPrefetchedFaceStep(
+                (0..<8).map(FacePlannedStep.analyze), decodeConcurrency: 2, frameLimit: 3,
+                signal: signal, decode: { $0 },
+                consume: { _, image in
+                    consumed.append(try #require(image))
+                    signal.abort()
+                })
+        }
+        #expect(consumed == [0])
+    }
+
+    @Test func sixSlotPreparationKeepsAStalledFirstPhotoWithinBudget() async throws {
+        let following = AsyncStream<Int>.makeStream()
+        let timeout = Task {
+            try? await Task.sleep(for: .seconds(3))
+            following.continuation.finish()
+        }
+        defer { timeout.cancel() }
+        let probe = FaceDecodeProbe()
+        var consumed: [Int?] = []
+        try await FaceKwService.forEachPrefetchedFaceStep(
+            (0..<18).map(FacePlannedStep.analyze), decodeConcurrency: 6, frameLimit: 6,
+            signal: JobAbortSignal(),
+            decode: { index -> Int? in
+                await probe.enter()
+                if index == 0 {
+                    var completions = following.stream.makeAsyncIterator()
+                    for _ in 1..<6 { #expect(await completions.next() != nil) }
+                } else if index < 6 {
+                    following.continuation.yield(index)
+                }
+                await probe.leave()
+                return index == 2 ? nil : index
+            },
+            consume: { step, result in
+                if step.decodeIndex == 0 { #expect(await probe.snapshot().calls == 6) }
+                consumed.append(result)
+            })
+        #expect(consumed == (0..<18).map { $0 == 2 ? nil : $0 })
+        #expect(await probe.snapshot().maxInFlight <= 6)
     }
 }

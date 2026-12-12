@@ -463,7 +463,8 @@ extension CullingDecisionService {
         var assetsByAssetId: [String: [CullingAsset]] = [:]
         var assetIdOrder: [String] = []
         for asset in assets {
-            let assetId = asset.photo.assetId ?? "photo:\(asset.photo.id)"
+            let assetId = asset.photo.assetId.flatMap { $0.isEmpty ? nil : $0 }
+                ?? "photo:\(asset.photo.id)"
             if assetsByAssetId[assetId] == nil { assetIdOrder.append(assetId) }
             assetsByAssetId[assetId, default: []].append(asset)
         }

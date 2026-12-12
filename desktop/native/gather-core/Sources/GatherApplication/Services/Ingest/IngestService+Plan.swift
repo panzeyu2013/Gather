@@ -94,6 +94,7 @@ extension IngestService {
         /// （预检不再对整卡逐张哈希；大小不同必不是同内容）。
         libraryCandidateSizes: Set<Int> = []
     ) async throws -> IngestPlan {
+        try validateMoveSelection(sourcePaths, options: options)
         var items: [IngestItem] = []
         var skipped: [String] = []
         var unreadable: [String] = []
@@ -125,7 +126,8 @@ extension IngestService {
             var item = IngestItem(
                 sourcePath: file, destPath: dest, conflict: conflict,
                 size: size, sidecarPath: sidecar, replaceExisting: replace)
-            if options.moveInsteadOfCopy, !conflict, let checksum = sourceChecksum ?? (try? self.checksum(file)) {
+            if options.moveInsteadOfCopy, !options.previewOnly, !conflict,
+               let checksum = sourceChecksum ?? (try? self.checksum(file)) {
                 if let sidecar, sidecarChecksums[sidecar] == nil {
                     sidecarChecksums[sidecar] = try? self.checksum(sidecar)
                 }

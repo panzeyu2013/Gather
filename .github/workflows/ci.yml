@@ -100,7 +100,10 @@ jobs:
         run: ./scripts/check-port-row-surface.sh --strict
       # P1-2（2026-11-18 安全审计）：结构门禁的负样本自测进 CI —— 正则/解析器
       # 被改坏时 gate 自身会「静默全绿」，这里用 mktemp fixture 证明违规仍会红。
-      # 13 道各 <0.5s，不写仓库（cleanup/perf-ratchet 的 self-test 各约 20s，不进 per-PR）。
+      - name: Cleanup ratchet self-test
+        run: ./scripts/check-cleanup-ratchet.sh --self-test
+      - name: Perf ratchet self-test
+        run: ./scripts/check-perf-ratchet.sh --self-test
       - name: Lock order self-test
         run: ./scripts/check-lock-order.sh --self-test
       - name: Import graph self-test
@@ -134,6 +137,8 @@ jobs:
         run: ./scripts/profile-tests.sh --self-test
       - name: Test shard self-test
         run: ./scripts/test-shard.sh --self-test
+      - name: Test RAM supervisor self-test
+        run: python3 scripts/lib/test_ram.py --self-test
 
   warnings:
     name: Sources warnings
@@ -158,10 +163,8 @@ jobs:
 
   gather-core:
     name: gather-core tests
-    # CI runner 磁盘是一次性的，内存卷收益≈0 且 hdiutil/diskutil 权限在 hosted
-    # macos-26 未验证；默认走真实临时目录，失败面更小。需要复现内存卷时改 "1"。
-    env:
-      GATHER_TEST_RAM: '0'
+    # run-swift-tests.sh mounts disposable scratch on RAM. Build and model caches
+    # stay in the checkout, and a failed run copies its log to runner.temp.
     # 只在 macOS 26+ 上验证（2026-10-29 移除 macos-14）：工具链需 Swift 6.0+
     # 且 SDK ≥26，macos-14 镜像默认是 Xcode 15.4/Swift 5.10，包都无法解析。
     runs-on: macos-26
@@ -175,29 +178,27 @@ jobs:
           XCODE_INFO="$(xcodebuild -version 2>/dev/null || true)"
           printf '%s\n' "$SWIFT_INFO" "$XCODE_INFO"
       - name: Core tests
-        # 串行 + 输出落盘 + 1200s 看门狗（2026-10-29 假死复盘）：swift-testing 的
+        # 串行 + 1200s 看门狗（2026-10-29 假死复盘）：swift-testing 的
         # --parallel 是同进程并发（worker≈核数），本仓大量阻塞型锁（GatherLogger /
         # DBConnection / 读池）在 3–4 vCPU runner 上会耗尽协作线程池（实测 21 分钟
         # 零输出）。参数/日志/失败摘要统一收在 scripts/run-swift-tests.sh（与本地
         # scripts/test.sh 同一套 env 口径），并行入口只留给本地。
         run: ./scripts/run-swift-tests.sh core
       - name: Upload test log on failure
-        # T14：失败时保留全量日志（脚本默认落 $RUNNER_TEMP），排障不必 rerun。
+        # T14：失败时将全量日志复制到 $RUNNER_TEMP。
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gather-core-tests-log
           path: ${{ runner.temp }}/gather-core-tests.log
           if-no-files-found: ignore
-      # WP7：schema 工具是 DDL 真相源的独立消费方；在 core job 内验证 55 表/
+      # WP7：schema 工具是 DDL 真相源的独立消费方；在 core job 内验证 57 表/
       # user_version=1（当前唯一 Schema）/外键 0 违规，避免只靠测试间接覆盖。
       - name: Schema verification
-        run: swift run --package-path desktop/native/gather-core gather-schema verify
+        run: swift run --package-path desktop/native/gather-core --skip-build gather-schema verify
 
   gather-app:
     name: gather-app tests
-    env:
-      GATHER_TEST_RAM: '0'
     # 与 gather-core 同口径：只在 macOS 26+ 验证。两 job 无 artifact 依赖，去掉
     # needs 后并行（T12：少一轮排队墙钟；release needs [gates, warnings, gather-core, gather-app]）。
     runs-on: macos-26
@@ -215,12 +216,12 @@ jobs:
       # 不同导致本 job 全量重编两遍）；本 job 只构建 test target，.app 组装与 SDK/linker
       # flags 仍由 release 覆盖。
       - name: App tests
-        # 与 gather-core 同口径：串行 + 输出落盘 + 1200s 看门狗（细节统一在
+        # 与 gather-core 同口径：串行 + 1200s 看门狗（细节统一在
         # scripts/run-swift-tests.sh）。并行 SIGSEGV 已于 2026-10-29 修掉，但并行仍
         # 会放大阻塞型锁的线程池耗尽风险，故 CI 不启用；本地用 scripts/test.sh app。
         run: ./scripts/run-swift-tests.sh app
       - name: Upload test log on failure
-        # T14：失败时保留全量日志（脚本默认落 $RUNNER_TEMP），排障不必 rerun。
+        # T14：失败时将全量日志复制到 $RUNNER_TEMP。
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

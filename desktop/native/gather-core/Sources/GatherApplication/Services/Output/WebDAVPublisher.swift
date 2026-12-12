@@ -197,19 +197,9 @@ public final class WebDAVPublisher: Sendable {
         }
         let strict = share != nil
         let allowDownload = share?.allowDownload ?? true
-        var files = try Self.collectFiles(at: localPath)
-        if let includePrefixes, !includePrefixes.isEmpty {
-            let normalized = includePrefixes.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
-            files = files.filter { file in
-                normalized.contains { file.relative == $0 || file.relative.hasPrefix($0 + "/") }
-            }
-        } else if strict {
-            files = files.filter { Self.isShareArtifact($0.relative, allowDownload: allowDownload) }
-        }
-        if strict, !allowDownload {
-            // 成片目录永不默认上传；不允许下载时 large/ 也不传。
-            files = files.filter { !Self.requiresDownload($0.relative) }
-        }
+        let files = Self.filesForPublishing(
+            try Self.collectFiles(at: localPath), includePrefixes: includePrefixes,
+            strict: strict, allowDownload: allowDownload)
         if strict || (includePrefixes?.isEmpty == false) {
             // 白名单与目录不匹配时不能"成功上传 0 个文件"：那是静默失败。
             guard !files.isEmpty else { throw WebDAVError.noMatchingFiles }
@@ -224,6 +214,7 @@ public final class WebDAVPublisher: Sendable {
             endpointSummary: endpointSummary,
             remoteFolder: configuration.remoteFolder,
             bucket: nil)
+        let previousFiles = remoteProbe != nil ? previousEntry?.fileRecordsByRelative ?? [:] : [:]
         var uploaded = 0
         var skipped = 0
         var skipReasons: [OutputShareSkipReason: Int] = [:]
@@ -326,8 +317,8 @@ public final class WebDAVPublisher: Sendable {
             // 探针缺失/失败/非 2xx 一律保守上传（宁可重传，不可漏传）。
             let localRecord = OutputSharePublishDiff.localFileRecord(
                 relative: file.relative, filePath: file.local)
-            let previousRecord = previousEntry.flatMap { $0.fileRecord(file.relative) }
-            if let probe = remoteProbe, let localRecord, let previousRecord {
+            if let probe = remoteProbe, let localRecord, let previousRecord = previousFiles[file.relative],
+               OutputSharePublishDiff.localMatches(previous: previousRecord, local: localRecord) {
                 let remoteFile = Self.joinRemote(root, file.relative)
                 if let metadata = await Self.probe(
                     probe, url: remoteFile,
@@ -712,6 +703,33 @@ public final class WebDAVPublisher: Sendable {
         var relative: String
     }
 
+    static func filesForPublishing(
+        _ files: [LocalFile], includePrefixes: [String]?, strict: Bool, allowDownload: Bool
+    ) -> [LocalFile] {
+        if let includePrefixes, !includePrefixes.isEmpty {
+            let slashes = CharacterSet(charactersIn: "/")
+            let allowed = Set(includePrefixes.lazy.map { $0.trimmingCharacters(in: slashes)[...] })
+            return files.filter { file in
+                matchesAllowedPath(file.relative, allowed: allowed)
+                    && (!strict || allowDownload || !requiresDownload(file.relative))
+            }
+        }
+        guard strict else { return files }
+        return files.filter {
+            isShareArtifact($0.relative, allowDownload: allowDownload)
+                && (allowDownload || !requiresDownload($0.relative))
+        }
+    }
+
+    private static func matchesAllowedPath(_ path: String, allowed: Set<Substring>) -> Bool {
+        var candidate = path[...]
+        while true {
+            if allowed.contains(candidate) { return true }
+            guard let separator = candidate.lastIndex(of: "/") else { return false }
+            candidate = candidate[..<separator]
+        }
+    }
+
     /// 收集文件（目录递归；单文件时 relative = 文件名）。
     static func collectFiles(at path: String) throws -> [LocalFile] {
         let fileManager = FileManager.default
@@ -741,6 +759,7 @@ public final class WebDAVPublisher: Sendable {
             }
             if isDir { continue }
             let components = url.resolvingSymlinksInPath().pathComponents
+            guard components.starts(with: rootComponents) else { continue }
             let relative = components.dropFirst(rootComponents.count).joined(separator: "/")
             guard !relative.isEmpty else { continue }
             files.append(LocalFile(local: url.path, relative: relative))

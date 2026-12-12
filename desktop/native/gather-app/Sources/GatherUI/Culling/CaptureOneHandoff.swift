@@ -7,6 +7,10 @@ package struct CaptureOneHandoffDocument: Equatable, Identifiable, Sendable {
     package let name: String
     package let path: String
 
+    package static func bindingKey(sessionId: String) -> String {
+        "gather.captureOneHandoff.document.\(sessionId)"
+    }
+
     // Capture One can expose the same internal identifier for copies of a catalog.
     // Length-prefix it so the stored identity is an unambiguous ID/path pair.
     package var id: String {

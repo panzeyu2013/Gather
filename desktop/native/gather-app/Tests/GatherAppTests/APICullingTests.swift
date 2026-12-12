@@ -206,10 +206,14 @@ private struct CullingAPIFixture {
             keywords: ["culling:keep"],
             status: .written
         )
-        guard try repo.markWritingForTesting(xmpPath: xmpPath, revision: row.revision) != nil,
+        let owner = "fixture"
+        guard try repo.claimWriting(xmpPath: xmpPath, revision: row.revision, leaseOwner: owner) != nil,
+              try repo.prepareBackup(
+                  xmpPath: xmpPath, revision: row.revision, leaseOwner: owner, backupPath: ""),
               try repo.markWritten(
                   xmpPath: xmpPath,
                   revision: row.revision,
+                  leaseOwner: owner,
                   baseFingerprint: "",
                   baseValues: .object([:]),
                   backupPath: ""

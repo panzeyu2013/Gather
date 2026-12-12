@@ -3,6 +3,7 @@
 > 日期：2026-12-08　基于 worktree `tests` @ `9581b26c`（分支以 `git log -1` 为准）
 > 范围：`desktop/native/gather-core`、`desktop/native/gather-app` 两个 SwiftPM 包及其 `scripts/` 运行器、CI 与门禁。
 > 方法：静态普查（343 个测试文件逐文件扫描）+ 本机实测（内存盘/磁盘两套构建与全量测试）。只读评审，本文是唯一新增文件。
+> 当前测试入口与缓存位置见 [开发文档](../DEVELOPMENT.md)，以下保留 2026-12-08 的评审记录。
 
 ## 0. 结论速览
 

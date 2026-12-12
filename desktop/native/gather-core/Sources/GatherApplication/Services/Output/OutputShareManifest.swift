@@ -118,6 +118,11 @@ public struct OutputSharePublishEntry: Codable, Equatable, Sendable {
     public func fileRecord(_ relative: String) -> OutputSharePublishFileRecord? {
         files.first { $0.relative == relative }
     }
+
+    /// Index a publish's history once. Older records may contain duplicate paths.
+    var fileRecordsByRelative: [String: OutputSharePublishFileRecord] {
+        Dictionary(files.lazy.map { ($0.relative, $0) }, uniquingKeysWith: { first, _ in first })
+    }
 }
 
 /// 发布记录文件内容（version 只增不改；history 最新在前，最多 5 条）。
@@ -250,9 +255,7 @@ public enum OutputSharePublishDiff {
         remoteContentLength: Int64?,
         remoteETag: String?
     ) -> Bool {
-        guard previous.size == local.size,
-              abs(previous.mtime - local.mtime) < 0.001
-        else { return false }
+        guard localMatches(previous: previous, local: local) else { return false }
         let previousTag = normalizedETag(previous.etag)
         let remoteTag = normalizedETag(remoteETag)
         if let previousTag, let remoteTag {
@@ -262,6 +265,10 @@ public enum OutputSharePublishDiff {
             return remoteContentLength == local.size
         }
         return false
+    }
+
+    static func localMatches(previous: OutputSharePublishFileRecord, local: OutputSharePublishFileRecord) -> Bool {
+        previous.size == local.size && abs(previous.mtime - local.mtime) < 0.001
     }
 
     /// ETag 归一：去引号/空白（S3/WebDAV 返回 `"abc"` 或 W/`"abc"`）。

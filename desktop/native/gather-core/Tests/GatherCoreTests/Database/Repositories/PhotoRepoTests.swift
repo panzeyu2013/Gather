@@ -79,6 +79,23 @@ struct PhotoRepoTests {
         #expect(rows[0].checksum == "abc123")
     }
 
+    @Test func selectedProjectionPreservesSessionOrderAndArchivedState() throws {
+        let db = try makeDB()
+        try insertSession(db, id: "s1")
+        try insertSession(db, id: "s2")
+        try insertPhoto(db, id: "z\"照片", sessionId: "s1", filepath: "/first.jpg")
+        try insertPhoto(db, id: "skip", sessionId: "s1", filepath: "/skip.jpg")
+        try insertPhoto(db, id: "a", sessionId: "s1", filepath: "/last.jpg")
+        try insertPhoto(db, id: "foreign", sessionId: "s2", filepath: "/foreign.jpg")
+        _ = try db.prepare("UPDATE photos SET archived_at = '2026-01-01' WHERE id = 'a'").run()
+        let repo: any PhotoReadStore = PhotoRepo(connection: db)
+
+        let rows = try repo.getBySessionProjection(sessionId: "s1", photoIds: ["a", "z\"照片", "foreign", "missing"])
+        #expect(rows.map(\.id) == ["z\"照片", "a"])
+        #expect(rows.last?.archivedAt == "2026-01-01")
+        #expect(try repo.getBySessionProjection(sessionId: "s1", photoIds: []).isEmpty)
+    }
+
     @Test func countBySessionCountsOnlyThatSession() throws {
         let db = try makeDB()
         try insertSession(db, id: "s1")

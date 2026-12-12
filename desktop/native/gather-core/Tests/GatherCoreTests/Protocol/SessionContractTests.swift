@@ -126,8 +126,8 @@ struct SessionContractTests {
         // Wave2 G3：C1 判断读取降级码（C1_JUDGEMENTS_UNAVAILABLE）→ 210。
         // 增删错误码时必须同步此断言、ErrorCodeContractTests 的清单与
         // GatherLocalization.errorMessages（缺一即被交叉契约测试挡下）。
-        // 恢复时待复核的文件操作任务。
-        #expect(GatherErrorCode.allCases.count == 212)
+        // 导出增加源与目标变化两个错误码。
+        #expect(GatherErrorCode.allCases.count == 214)
     }
 
     @Test func gatherErrorCodeRawValueMatchesCaseName() {

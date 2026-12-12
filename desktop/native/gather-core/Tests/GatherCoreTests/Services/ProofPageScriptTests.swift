@@ -2,7 +2,7 @@
 // Wave4b / task-43：proof.js 的 **JS 级**回归（node 驱动真实脚本，不只是断言字符串）。
 //
 // 覆盖：share.json 404 的 http(s) fail-closed、file:// 本地回退、到期只读（下载禁用 +
-// submit early return）、正常分享仍可下载、口令门未验证不可提交。
+// submit early return）、正常分享仍可下载、父目录配置回退、口令门未验证不可提交。
 // 边界：用临时目录 + 系统 node（PATH 或常见安装路径）；不触网、不依赖浏览器。
 
 import Foundation
@@ -47,7 +47,7 @@ struct ProofPageScriptTests {
                 "proof.js JS 级行为不符合预期：\(output)")
         for marker in [
             "OK fail-closed", "OK legacy-no-share", "OK legacy-file-fallback",
-            "OK expiry-locked", "OK unlocked-download", "OK password-gate",
+            "OK expiry-locked", "OK unlocked-download", "OK parent-share-fallback", "OK password-gate",
         ] {
             #expect(output.contains(marker), "缺少场景断言：\(marker)（output=\(output)）")
         }
@@ -159,10 +159,12 @@ function runScenario(origin, fetchImpl, expectShare) {
     };
     vm.createContext(sandbox);
     vm.runInContext(source, sandbox, { filename: 'proof.js' });
-    setTimeout(function () {
+    // All fixture fetches settle via promises. One event-loop turn lets
+    // loadShare run its response, JSON, and fallback handlers before the click.
+    setImmediate(function () {
       if (elements.download._click) { elements.download._click(); }
       resolve({ bodyClasses: bodyClasses, elements: elements, state: state });
-    }, 80);
+    });
   });
 }
 
@@ -215,6 +217,21 @@ async function main() {
   expect(r.elements['download'].disabled === false, '正常分享下载应可用');
   expect(r.state.blobCreated === true, '正常分享应能生成 selection.json');
   lines.push('OK unlocked-download');
+
+  // 4b) 画廊在交付包的子目录，share.json 由父目录提供。
+  var requested = [];
+  r = await runScenario('https:', function (path) {
+    requested.push(path);
+    if (path === '../share.json') {
+      return Promise.resolve({ ok: true, json: function () { return Promise.resolve(normalShare); } });
+    }
+    return Promise.resolve({ ok: false, status: 404 });
+  }, true);
+  expect(JSON.stringify(requested) === JSON.stringify(['share.json', '../share.json']),
+         '应在第一条路径返回 404 后读取父目录的配置');
+  expect(r.bodyClasses.has('gate-pending') === false, '读到父目录配置应解除等待');
+  expect(r.state.blobCreated === true, '读到父目录配置后应能下载 selection.json');
+  lines.push('OK parent-share-fallback');
 
   // 5) 口令门：gated 显示且未验证不能提交
   var gateShare = { version: 1, expiresAt: '2099-01-01T00:00:00Z',

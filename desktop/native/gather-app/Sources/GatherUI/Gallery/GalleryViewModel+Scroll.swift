@@ -23,6 +23,7 @@ extension GalleryViewModel {
     }
 
     func chainFetchIfActive() async {
+        guard !isShutdown, !Task.isCancelled else { return }
         guard searchActive, hasNextPage, !isFetchingNextPage else { return }
         // 链式拉取挂到 fetchTask：reload/事件刷新可取消在途循环（弱引用防环）。
         fetchTask?.cancel()
@@ -40,8 +41,11 @@ extension GalleryViewModel {
             }
         }
         fetchTask = task
-        // Task 的失败类型为 Never（内部 do/catch 已吞掉取消），无需 try?
-        await task.value
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     /// D08：把目标照片定位到已加载数据集里。
@@ -62,6 +66,76 @@ extension GalleryViewModel {
 
     public func locatePendingPhoto(photoId: String?, photoPath: String?) async -> PhotoLocateOutcome {
         guard photoId != nil || photoPath != nil else { return .notFound }
+        guard !isShutdown, !Task.isCancelled else { return .failed }
+        locateRequestID &+= 1
+        if let photoAPI {
+            if let photoId, filteredPhotoIdSet.contains(photoId) { return .found }
+            if photoId == nil, let photoPath,
+               filteredPhotos.contains(where: { $0.filepath == photoPath }) { return .found }
+            return await seekPhoto(api: photoAPI, photoId: photoId, photoPath: photoPath)
+        }
+        return await locateByPaging(photoId: photoId, photoPath: photoPath)
+    }
+
+    private func seekPhoto(api: any PhotoAPI, photoId: String?, photoPath: String?) async -> PhotoLocateOutcome {
+        let generation = fetchGeneration
+        let request = locateRequestID
+        let criteria = activeCriteria
+        var expanded = committedExpandVariants
+        func isCurrent() -> Bool {
+            !Task.isCancelled && !isShutdown && fetchGeneration == generation && locateRequestID == request
+        }
+        func fetchWindow(expanded: Bool, id: String?, path: String?) async throws -> PhotoPage {
+            try await api.page(PhotoPageQuery(
+                sessionId: sessionId, limit: Self.pageSize, expandVariants: expanded, criteria: criteria,
+                startAtPhotoId: id, startAtFilepath: path))
+        }
+        do {
+            var window = try await fetchWindow(expanded: expanded, id: photoId, path: photoPath)
+            guard isCurrent() else { return .failed }
+            // Expanded rows already expose every variant. Avoid walking the
+            // same variant list once per expanded row in a large asset group.
+            let variants = expanded ? [] : window.rows.flatMap { $0.variants ?? [] }
+            let resolvedId = photoId.flatMap { id in
+                window.rows.contains { $0.id == id } || variants.contains { $0.photoId == id } ? id : nil
+            } ?? photoPath.flatMap { path in
+                window.rows.first { $0.filepath == path }?.id
+                    ?? variants.first { $0.filepath == path }?.photoId
+            }
+            guard let resolvedId else { return .notFound }
+            if !expanded, !window.rows.contains(where: { $0.id == resolvedId }) {
+                expanded = true
+                window = try await fetchWindow(expanded: true, id: resolvedId, path: nil)
+                guard isCurrent() else { return .failed }
+            }
+            guard window.rows.contains(where: { $0.id == resolvedId }) else { return .notFound }
+
+            // Only replace the window after the target was resolved in this query.
+            fetchGeneration += 1
+            fetchTask?.cancel()
+            fetchTask = nil
+            windowStartPhotoId = resolvedId
+            committedExpandVariants = expanded
+            expandVariants = expanded
+            pages = [window.rows.map(GalleryPhotoData.init)]
+            pageCursors = [window.cursor]
+            pagesGeneration += 1
+            invalidateDerivedCaches()
+            if !isScopeSelection {
+                selectedIds.formIntersection(loadedPhotoIdSet)
+            }
+            phase = .loaded
+            actionError = nil
+            return .found
+        } catch {
+            guard isCurrent() else { return .failed }
+            actionError = CommandError(error)
+            return .failed
+        }
+    }
+
+    // Previews and test providers can operate without the typed PhotoAPI.
+    private func locateByPaging(photoId: String?, photoPath: String?) async -> PhotoLocateOutcome {
         // perf-ui task-17：取页循环里每轮都判一次"是否已加载"，旧实现 O(n) 扫
         // loadedPhotos（链式拉满时上万行）；改用与 flatCache 同代数的 O(1) 集合。
         // 语义：任一行 id 命中或路径命中（变体表同理），与原 `contains { ... }` 等价。
@@ -85,7 +159,7 @@ extension GalleryViewModel {
             // 展开变体后目标会作为独立行出现；只展开一次（expandVariants 已置位）。
             expandVariants = true
             await reload()
-            return await locatePendingPhoto(photoId: photoId, photoPath: photoPath)
+            return await locateByPaging(photoId: photoId, photoPath: photoPath)
         }
         var pagesFetched = 0
         while hasNextPage, pagesFetched < Self.locatePageLimit {
@@ -98,7 +172,7 @@ extension GalleryViewModel {
             if isFoldedVariant(), !expandVariants {
                 expandVariants = true
                 await reload()
-                return await locatePendingPhoto(photoId: photoId, photoPath: photoPath)
+                return await locateByPaging(photoId: photoId, photoPath: photoPath)
             }
             guard hadMore, loadedPhotos.count > before else {
                 // 无进展：区分「取页失败」（有错误）与「真的没有了」。

@@ -463,22 +463,9 @@ public final class S3ShareTransport: OutputShareTransport {
         }
         let strict = request.share != nil
         let allowDownload = request.share?.allowDownload ?? true
-        var files = try WebDAVPublisher.collectFiles(at: request.localPath)
-        if let includePrefixes = request.includePrefixes, !includePrefixes.isEmpty {
-            let normalized = includePrefixes.map {
-                $0.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            }
-            files = files.filter { file in
-                normalized.contains { file.relative == $0 || file.relative.hasPrefix($0 + "/") }
-            }
-        } else if strict {
-            files = files.filter {
-                WebDAVPublisher.isShareArtifact($0.relative, allowDownload: allowDownload)
-            }
-        }
-        if strict {
-            files = files.filter { !WebDAVPublisher.requiresDownload($0.relative) || allowDownload }
-        }
+        let files = WebDAVPublisher.filesForPublishing(
+            try WebDAVPublisher.collectFiles(at: request.localPath), includePrefixes: request.includePrefixes,
+            strict: strict, allowDownload: allowDownload)
         if strict || (request.includePrefixes?.isEmpty == false) {
             guard !files.isEmpty else {
                 throw GatherError(
@@ -498,6 +485,7 @@ public final class S3ShareTransport: OutputShareTransport {
             endpointSummary: endpointSummary,
             remoteFolder: configuration.keyPrefix,
             bucket: configuration.bucket)
+        let previousFiles = previousEntry?.fileRecordsByRelative ?? [:]
         var uploaded = 0
         var skipped = 0
         var skipReasons: [OutputShareSkipReason: Int] = [:]
@@ -569,8 +557,8 @@ public final class S3ShareTransport: OutputShareTransport {
             // → 跳过上传。HEAD 失败/非 2xx 一律保守上传（不漏传）。
             let localRecord = OutputSharePublishDiff.localFileRecord(
                 relative: file.relative, filePath: file.local)
-            let previousRecord = previousEntry.flatMap { $0.fileRecord(file.relative) }
-            if let localRecord, let previousRecord {
+            if let localRecord, let previousRecord = previousFiles[file.relative],
+               OutputSharePublishDiff.localMatches(previous: previousRecord, local: localRecord) {
                 var headResponse: S3HTTPResponse?
                 do {
                     headResponse = try await headObject(

@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 PROFILE_EXIT_OK = 0
 PROFILE_EXIT_NO_DATA = 1
@@ -510,6 +511,50 @@ def analyze(events_path, time_stats_path=None):
     return _summarize(events, time_stats, _time_warnings(time_stats), stats_path)
 
 
+def coverage_report(coverage_path, workspace):
+    """Report instrumented Gather source files by target and by uncovered lines."""
+    try:
+        document = json.loads(Path(coverage_path).read_text(encoding="utf-8"))
+        if document["type"] != "llvm.coverage.json.export":
+            raise ValueError("预期 SwiftPM 的 LLVM 覆盖率 JSON")
+        root = Path(workspace).resolve()
+        files = {}
+        for item in document["data"]:
+            for file in item["files"]:
+                path = Path(file["filename"]).resolve()
+                try:
+                    relative = path.relative_to(root)
+                except ValueError:
+                    continue
+                parts = relative.parts
+                if (len(parts) < 6 or parts[:2] != ("desktop", "native")
+                        or parts[2] not in ("gather-core", "gather-app")
+                        or parts[3] != "Sources" or path.suffix != ".swift"):
+                    continue
+                lines = file["summary"]["lines"]
+                count, covered = lines["count"], lines["covered"]
+                if type(count) is not int or type(covered) is not int or not 0 <= covered <= count:
+                    raise ValueError("行覆盖率计数无效 %s" % relative)
+                label = relative.as_posix()
+                if label in files:
+                    raise ValueError("覆盖率含重复源码文件 %s" % label)
+                files[label] = {"file": label, "target": parts[4],
+                                "lines": count, "covered": covered}
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise ProfileError("无法读取覆盖率 %s：%s" % (coverage_path, error)) from error
+
+    if not files:
+        raise ProfileError("覆盖率中没有本仓已链接的 Swift Sources")
+    targets = {}
+    for row in files.values():
+        target = targets.setdefault(row["target"], {"lines": 0, "covered": 0, "files": 0})
+        target["lines"] += row["lines"]
+        target["covered"] += row["covered"]
+        target["files"] += 1
+    return {"path": os.fspath(coverage_path), "targets": targets,
+            "files": sorted(files.values(), key=lambda row: row["file"])}
+
+
 def _time_warnings(time_stats):
     if time_stats is None:
         return []
@@ -597,6 +642,23 @@ def render_text(result, top=30):
         lines.append("  %10.3f s  %5d 用例  %s"
                      % (entry["duration_seconds"], entry["test_count"],
                         _truncate(entry["label"])))
+    coverage = result.get("coverage")
+    if coverage is not None:
+        lines.append("")
+        lines.append("-- 已链接 Sources 行覆盖率 --")
+        for target, values in sorted(coverage["targets"].items()):
+            total, covered = values["lines"], values["covered"]
+            percent = "%.1f%%" % (100 * covered / total) if total else "—"
+            lines.append("  %-22s %7s  %d / %d 行（%d 文件）"
+                         % (target, percent, covered, total, values["files"]))
+        lines.append("-- 未覆盖行数最多的文件 --")
+        by_gap = sorted(coverage["files"], key=lambda row: (row["covered"] - row["lines"], row["file"]))
+        for item in by_gap[:top]:
+            if item["covered"] == item["lines"]:
+                break
+            lines.append("  %5d / %-5d %s"
+                         % (item["lines"] - item["covered"], item["lines"], item["file"]))
+        lines.append("完整覆盖率数据：%s" % coverage["path"])
     if result["warnings"]:
         lines.append("")
         lines.append("-- 注意 --")
@@ -832,6 +894,25 @@ def run_self_test():
                      "时间统计缺失")
         expect_error(lambda: analyze(events_path, time_bad_path), "analyze + 坏时间统计")
 
+        coverage_path = Path(workdir) / "coverage.json"
+        coverage_files = [
+            {"filename": str(Path(workdir) / name), "summary": {"lines": {"count": count, "covered": covered}}}
+            for name, count, covered in [
+                ("desktop/native/gather-core/Sources/GatherAnalysis/Core.swift", 20, 13),
+                ("desktop/native/gather-core/Sources/GatherAnalysis/Sub/Other.swift", 5, 1),
+                ("desktop/native/gather-core/Tests/GatherCoreTests/Test.swift", 3, 3),
+                ("desktop/native/gather-core/.build/Derived.swift", 2, 1),
+            ]
+        ]
+        coverage_doc = {"type": "llvm.coverage.json.export", "data": [{"files": coverage_files}]}
+        coverage_path.write_text(json.dumps(coverage_doc), encoding="utf-8")
+        report = coverage_report(coverage_path, workdir)
+        suite.check(report["targets"] == {"GatherAnalysis": {"lines": 25, "covered": 14, "files": 2}},
+                    "覆盖率按模块合计，排除测试与生成代码")
+        coverage_files.append(coverage_files[0])
+        coverage_path.write_text(json.dumps(coverage_doc), encoding="utf-8")
+        expect_error(lambda: coverage_report(coverage_path, workdir), "重复覆盖率文件")
+
         # 5) CLI 子进程：正常 --json / 无数据退出码 1 / 用法错误退出码 2
         profile_py = os.path.abspath(__file__)
         cli_ok = subprocess.run(
@@ -883,6 +964,10 @@ def _build_parser():
                         help="Swift Testing JSON Lines 事件流文件")
     parser.add_argument("--time-stats", metavar="PATH",
                         help="/usr/bin/time -l -o 产生的统计文件（可选）")
+    parser.add_argument("--coverage-json", metavar="PATH",
+                        help="SwiftPM 生成的 LLVM 覆盖率 JSON（可选）")
+    parser.add_argument("--workspace-root", default=Path(__file__).resolve().parents[2],
+                        help="只汇总此工作区的 Gather Sources")
     parser.add_argument("--top", metavar="N", type=int, default=30,
                         help="每测试耗时榜单条数（默认 30，必须 > 0）")
     parser.add_argument("--json", action="store_true",
@@ -903,6 +988,8 @@ def main(argv=None):
         parser.error("--top 必须是正整数（当前 %r）" % (args.top,))
     try:
         result = analyze(args.events, args.time_stats)
+        if args.coverage_json:
+            result["coverage"] = coverage_report(args.coverage_json, args.workspace_root)
     except ProfileError as exc:
         print("test-profile.py: %s" % exc, file=sys.stderr)
         return PROFILE_EXIT_NO_DATA

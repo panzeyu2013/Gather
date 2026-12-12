@@ -1000,32 +1000,105 @@ struct IndexScanScopeTests {
     /// 历史库可能留下「字符串不同、归一化后相同」的两行（唯一索引只按字符串，
     /// 拦不住 → 旧实现用唯一键字典构造路径表时直接 trap）。索引器必须确定性
     /// 收敛（首见者胜 = 最早 rowid）+ 显式上报，绝不崩溃。
-    @Test("normalized duplicate paths neither trap nor get imported twice")
-    func normalizedDuplicatesDoNotTrap() async throws {
+    @Test("normalized duplicate paths are reported and every covered row is reconciled",
+          arguments: ["./café.jpg", "cafe\u{0301}.jpg"])
+    func normalizedDuplicatesDoNotTrap(alternateName: String) async throws {
         let root = try makeTempDir()
         defer { try? FileManager.default.removeItem(atPath: root) }
         let harness = try makeHarness(root: root)
-        // 同一个文件的两种词法拼写（唯一索引按字符串，拦不住）。
+        let path = root + "/café.jpg"
+        let alternate = root + "/" + alternateName
         try insertPhotoRow(
             harness.db, id: "p1", sessionId: harness.sessionId,
-            filepath: "/tmp/gather-dup.jpg", assetFileId: nil
+            filepath: path, assetFileId: nil, status: "ready"
         )
         try insertPhotoRow(
             harness.db, id: "p2", sessionId: harness.sessionId,
-            filepath: "/tmp/./gather-dup.jpg", assetFileId: nil
+            filepath: alternate, assetFileId: nil, status: "ready"
         )
-        let key = ScanPath.canonical("/tmp/gather-dup.jpg")
-        #expect(ScanPath.canonical("/tmp/./gather-dup.jpg") == key,
-            "词法变体必须归一化到同一个键，否则唯一索引形同虚设")
+        try insertPhotoRow(harness.db, id: "outside", sessionId: harness.sessionId,
+                           filepath: root + "/outside.jpg", assetFileId: nil, status: "ready")
+        let key = ScanPath.canonical(path)
+        #expect(ScanPath.canonical(alternate) == key)
 
         let result = try await harness.indexer.scanSession(
-            sessionId: harness.sessionId,
-            requestedPaths: ["/tmp/gather-dup.jpg"]
+            sessionId: harness.sessionId, requestedPaths: [path]
         )
 
-        #expect(result.added == 0, "同一物理文件不得再插一行")
-        #expect(result.failed.contains(key), "重复的归一化路径必须显式上报")
-        #expect(try rowCount(harness.db, "SELECT COUNT(*) FROM photos") == 2)
+        #expect(result.added == 0)
+        #expect(result.failed == [key])
+        #expect(result.missing == 2)
+        let rows = try PhotoRepo(connection: harness.db).getBySessionLookup(sessionId: harness.sessionId)
+        #expect(rows.map(\.id) == ["p1", "p2", "outside"])
+        #expect(rows.map(\.status) == ["missing", "missing", "ready"])
+    }
+
+    @Test("explicit scan reuses indexed stats and cache pruning respects canonical component boundaries")
+    func explicitScanReusesStatsAndKeepsCacheSibling() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let cache = root + "/cache"
+        let sibling = root + "/cache-sibling"
+        try FileManager.default.createDirectory(atPath: cache, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: sibling, withIntermediateDirectories: true)
+        let wanted = try writeTempFile(in: sibling, name: "keep.jpg")
+        let wantedStat = try IndexerService.defaultStat(wanted)
+        let harness = try makeHarness(root: root, diskCacheDir: cache, getDimensions: { _ in
+            throw CocoaError(.fileReadUnknown)
+        })
+        try insertFullAssetChain(
+            harness.db, assetFileId: "af-keep", assetId: "a-keep", sessionId: harness.sessionId,
+            filepath: wanted, fileSize: wantedStat.size, fileMtimeMs: wantedStat.mtimeMs, checksum: "known"
+        )
+        let legacySpelling = sibling + "/./keep.jpg"
+        _ = try harness.db.prepare("""
+            INSERT INTO photos (id, session_id, filepath, filename, checksum, status, asset_id,
+                                asset_file_id, created_at, updated_at)
+            VALUES ('keep', ?, ?, 'keep.jpg', 'known', 'ready', 'a-keep', 'af-keep',
+                    '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+            """).run([.text(harness.sessionId), .text(legacySpelling)])
+        try insertPhotoRow(
+            harness.db, id: "generated", sessionId: harness.sessionId,
+            filepath: cache + "/./derived.jpg", assetFileId: nil)
+
+        let (result, coverage) = try await harness.indexer.scanSession(
+            sessionId: harness.sessionId, scope: .paths([wanted]), context: nil)
+        #expect(result.discovered == 1)
+        #expect(result.skipped == 1)
+        #expect(result.failed.isEmpty)
+        #expect(result.missing == 0)
+        #expect(coverage?.paths == [ScanPath.canonical(wanted)])
+        #expect(coverage?.knownPaths[legacySpelling] == ScanPath.canonical(wanted))
+        let photos = try PhotoRepo(connection: harness.db).getBySessionLookup(sessionId: harness.sessionId)
+        #expect(photos.map(\.id) == ["keep"])
+    }
+
+    @Test("explicit missing reconciliation keeps a concurrently moved photograph")
+    func explicitMissingReconciliationChecksCurrentPath() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let old = root + "/missing.jpg"
+        let new = try writeTempFile(in: root, name: "moved.jpg")
+        let harness = try makeHarness(root: root)
+        try insertPhotoRow(harness.db, id: "p", sessionId: harness.sessionId,
+                           filepath: old, assetFileId: nil, status: "ready")
+        try insertPhotoRow(harness.db, id: "outside", sessionId: harness.sessionId,
+                           filepath: root + "/outside.jpg", assetFileId: nil, status: "ready")
+        let photoRepo = PhotoRepo(connection: harness.db)
+        harness.indexer.stat = { path in
+            if ScanPath.canonical(path) == ScanPath.canonical(old) {
+                try photoRepo.updateFilepath(photoId: "p", filepath: new)
+            }
+            return try IndexerService.defaultStat(path)
+        }
+
+        let result = try await harness.indexer.scanSession(sessionId: harness.sessionId, requestedPaths: [old])
+        #expect(result.discovered == 0)
+        #expect(result.missing == 0)
+        let stored = try #require(photoRepo.getLookupByIds(["p"]).first)
+        #expect(ScanPath.canonical(stored.filepath) == ScanPath.canonical(new))
+        #expect(stored.status == "ready")
+        #expect(try photoRepo.getLookupByIds(["outside"]).first?.status == "ready")
     }
 
     /// 预热参数必须是**本批真正插入**的 photo id：
@@ -1081,6 +1154,24 @@ struct IndexScanScopeTests {
         #expect(ScanPath.canonical("/private/var/folders/gather-fold/photo.jpg")
                 == ScanPath.canonical("/var/folders/gather-fold/photo.jpg"),
                 "/var 两种拼写必须归一到同一个键")
+    }
+
+    @Test("canonical paths match the legacy Foundation spelling byte for byte")
+    func canonicalPreservesLegacySpelling() {
+        for path in [
+            "", "/", "/.", "//Volumes/Album///photo.jpg/", "/Volumes/Album/./photo.jpg",
+            "/Volumes/Album/../photo.jpg", "/Volumes/Album/.../photo.jpg", "~/photos/a.jpg",
+            "/Volumes/照片/café.jpg", "/Volumes/照片/cafe\u{0301}.jpg",
+            "/Volumes/a/\u{0301}photo.jpg", "/Volumes/a/~/photo.jpg", "/account/a\u{0}b.jpg",
+            "/private/etc/hosts", "/Private/etc/hosts", "/var/automount/tmp/photo.jpg",
+            "/private/tmp/gather-not-present/a.jpg", "/private/var/gather-not-present/a.jpg",
+        ] {
+            var expected = TSPath.normalize(TSPath.resolve(path))
+            if ["/private/tmp", "/private/var"].contains(where: { expected == $0 || expected.hasPrefix($0 + "/") }) {
+                expected = String(expected.dropFirst("/private".count))
+            }
+            #expect(ScanPath.canonical(path).utf8.elementsEqual(expected.utf8), "Path \(path.debugDescription)")
+        }
     }
 
     /// 禁根判定是「home 及其祖先」，不只是 home 自身：/Users 这类祖先目录被当作

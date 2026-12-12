@@ -195,7 +195,16 @@ public final class SidecarXMPProvider: XMPProvider {
 
     public func backup(photoPath: String) async throws -> String {
         let xmpPath = Self.resolveSidecarPath(photoPath)
-        guard FileManager.default.fileExists(atPath: xmpPath) else { return "" }
+        var file = stat()
+        if lstat(xmpPath, &file) != 0 {
+            let status = errno
+            if status == ENOENT { return "" }
+            throw SidecarXMPError.backupFailed(
+                xmpPath: xmpPath, reason: String(cString: strerror(status)))
+        }
+        guard file.st_mode & S_IFMT == S_IFREG else {
+            throw SidecarXMPError.backupFailed(xmpPath: xmpPath, reason: "not a regular file")
+        }
         let backupPath = XMPBackupNaming.make(
             xmpPath: xmpPath, suffix: UUID().uuidString.lowercased())
         do {

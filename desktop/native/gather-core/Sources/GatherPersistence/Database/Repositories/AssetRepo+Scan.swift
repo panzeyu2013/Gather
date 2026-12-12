@@ -100,20 +100,15 @@ extension AssetRepo {
     // ─────────────────────────── 私有：RAW/JPEG 候选 ───────────────────────────
 
     private func createRawJpegCandidates(_ sessionId: String) throws -> Int64 {
-        // 分块 IN 的 SQL 只有「满块/末块」两种；候选 INSERT 是固定 SQL，循环外 prepare
-        // 一次即可（性能审计 R3：旧实现每对 RAW/JPEG 重新 prepare 一条 INSERT）。
-        let candidateInsert = try connection.prepare("""
-            INSERT INTO asset_link_candidates (id, left_file_id, right_file_id, relation_type, confidence, evidence_json, status, created_at, updated_at)
-            VALUES (?, ?, ?, 'raw_jpeg', ?, ?, ?, ?, ?)
-          """)
+        // Each file belongs to one asset, and each session stores that asset once.
         let files = try connection.prepare("""
-            SELECT DISTINCT af.id, af.filename, af.normalized_path, af.extension
+            SELECT af.id, af.filename, af.normalized_path, af.extension
             FROM asset_files af
             JOIN asset_members am ON am.file_id = af.id
             JOIN session_assets sa ON sa.asset_id = am.asset_id
             WHERE sa.session_id = ?
               AND af.extension IN (\(Self.sqlExtensionList(Self.rawExtensions.union(Self.rawPairingExtensions))))
-          """).query([.text(sessionId)]).map { row in
+          """).queryMapped([.text(sessionId)]) { row in
             RawJpegFileRow(
                 id: row[0].textValue ?? "",
                 filename: row[1].textValue ?? "",
@@ -121,12 +116,35 @@ extension AssetRepo {
                 fileExtension: row[3].textValue ?? ""
             )
         }
-        var seen = Set<String>()
-        let fileIds = files.compactMap { file -> String? in
-            guard !seen.contains(file.id) else { return nil }
-            seen.insert(file.id)
-            return file.id
+        guard files.contains(where: { Self.rawPairingExtensions.contains($0.fileExtension) }) else { return 0 }
+
+        struct PairingKey: Hashable {
+            let directory: String
+            let stem: String
         }
+        func pairingKey(_ file: RawJpegFileRow, stem: String) -> PairingKey {
+            PairingKey(directory: TSPath.dirname(file.normalizedPath).lowercased(), stem: stem)
+        }
+        var rawStems = Set<String>()
+        var candidatesByKey: [PairingKey: (raws: [RawJpegFileRow], counterparts: [RawJpegFileRow])] = [:]
+        for file in files where Self.rawExtensions.contains(file.fileExtension) {
+            let stem = TSPath.stem(file.filename).lowercased()
+            rawStems.insert(stem)
+            candidatesByKey[pairingKey(file, stem: stem), default: ([], [])].raws.append(file)
+        }
+        guard !rawStems.isEmpty else { return 0 }
+        for file in files where Self.rawPairingExtensions.contains(file.fileExtension) {
+            let stem = TSPath.stem(file.filename).lowercased()
+            guard rawStems.contains(stem) else { continue }
+            candidatesByKey[pairingKey(file, stem: stem)]?.counterparts.append(file)
+        }
+        let pairedGroups = candidatesByKey.filter { !$0.value.counterparts.isEmpty }
+        // One endpoint of each possible pair suffices. Query both columns to
+        // keep historical links in either orientation and in every status.
+        let fileIds = pairedGroups.values.flatMap { group in
+            (group.raws.count <= group.counterparts.count ? group.raws : group.counterparts).map(\.id)
+        }
+        guard !fileIds.isEmpty else { return 0 }
         var existingPairs = Set<String>()
         for chunk in fileIds.chunked(by: 500) {
             let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
@@ -143,22 +161,12 @@ extension AssetRepo {
                 existingPairs.insert("\(right)\u{0}\(left)")
             }
         }
-        var candidatesByStem: [String: (raws: [RawJpegFileRow], counterparts: [RawJpegFileRow])] = [:]
-        for file in files {
-            let directory = TSPath.dirname(file.normalizedPath).lowercased()
-            // TS: path.basename(file.filename, file.extension).toLowerCase()
-            let stem = TSPath.stem(file.filename).lowercased()
-            let key = "\(directory)\u{0}\(stem)"
-            var group = candidatesByStem[key] ?? (raws: [], counterparts: [])
-            if Self.rawExtensions.contains(file.fileExtension) {
-                group.raws.append(file)
-            } else if Self.rawPairingExtensions.contains(file.fileExtension) {
-                group.counterparts.append(file)
-            }
-            candidatesByStem[key] = group
-        }
+        let candidateInsert = try connection.prepare("""
+            INSERT INTO asset_link_candidates (id, left_file_id, right_file_id, relation_type, confidence, evidence_json, status, created_at, updated_at)
+            VALUES (?, ?, ?, 'raw_jpeg', ?, ?, ?, ?, ?)
+          """)
         var created: Int64 = 0
-        for (groupKey, group) in candidatesByStem {
+        for (groupKey, group) in pairedGroups {
             for raw in group.raws {
                 for jpeg in group.counterparts {
                     if existingPairs.contains("\(raw.id)\u{0}\(jpeg.id)") { continue }
@@ -166,7 +174,7 @@ extension AssetRepo {
                     let unambiguous = group.raws.count == 1 && group.counterparts.count == 1
                     let candidateId = newUUIDString()
                     let evidence = JSONValue.object([
-                        "basename": JSONValue.string(String(groupKey.suffix(from: groupKey.index(groupKey.firstIndex(of: "\u{0}")!, offsetBy: 1)))),
+                        "basename": JSONValue.string(groupKey.stem),
                         "sameDirectory": JSONValue.bool(true),
                         "sameSession": JSONValue.bool(true),
                         "unambiguous": .bool(unambiguous),

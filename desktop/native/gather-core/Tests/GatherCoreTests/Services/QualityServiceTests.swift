@@ -17,6 +17,24 @@ import GatherTestSupport
 
 // MARK: - 支撑
 
+/// Apply the same transaction as the indexer after a file changes in place.
+func replaceIndexedAnalysisFixture(
+    _ db: DBConnection, assetFileId: String, checksum: String, mtimeMs: Double, dimension: Int
+) throws {
+    let indexer = IndexerRepo(connection: db)
+    let timestamp = nowISOString()
+    try db.transaction {
+        try indexer.updateAssetFile(
+            assetFileId: assetFileId, volumeId: "dev:1", fileIdentity: "1",
+            fileSize: 16, fileMtimeMs: mtimeMs, checksum: checksum,
+            preserveChecksum: false, timestamp: timestamp)
+        try indexer.deleteAssetAnalysis(assetFileId: assetFileId)
+        try indexer.updatePhotos(
+            assetFileId: assetFileId, checksum: checksum, fileSize: 16, fileMtimeMs: mtimeMs,
+            width: dimension, height: dimension, timestamp: timestamp)
+    }
+}
+
 /// 照片 + 资产文件行种子（photos.asset_file_id 外键）。
 private func seedPhotoWithAssetFile(
     _ db: DBConnection,
@@ -240,6 +258,34 @@ struct QualityAnalyzeTests {
         let second = try await harness.service.analyze(sessionId: harness.sessionId)
         #expect(second[0].inputFingerprint != firstFingerprint, "指纹变化后必须重新 stat/评分")
         #expect(calls.value == 2, "指纹不匹配时必须重新解码，不能复用旧缓存行")
+    }
+
+    @Test("rejects obsolete pixels after a same-asset reindex during decode")
+    func reindexDuringDecodeCannotRestoreOldQuality() async throws {
+        let db = try makeTestDB()
+        defer { db.close() }
+        try insertSession(db, "s1")
+        try seedPhotoWithAssetFile(db, photoId: "p1", sessionId: "s1",
+            filepath: "/vault/p1.CR3", assetFileId: "af-1", width: 4, height: 4)
+        try replaceIndexedAnalysisFixture(db, assetFileId: "af-1", checksum: "original", mtimeMs: 100, dimension: 4)
+        let photos = PhotoRepo(connection: db)
+        let service = QualityService(photoRepo: photos, connection: db, imageProvider: { _, _ in
+            let pixels = [UInt8](repeating: 0, count: 16)
+            try replaceIndexedAnalysisFixture(db, assetFileId: "af-1", checksum: "replacement", mtimeMs: 200, dimension: 4)
+            return (pixels, 4, 4)
+        }, statProvider: { _ in (16, 100) })
+
+        await #expect(throws: DBError.self) { try await service.analyze(sessionId: "s1") }
+        #expect(try service.get(sessionId: "s1").isEmpty)
+        let current = try #require(photos.getBySessionProjection(sessionId: "s1").first)
+        #expect(current.assetFileId == "af-1")
+        #expect(current.checksum == "replacement")
+
+        let fresh = QualityService(photoRepo: photos, connection: db,
+            imageProvider: { _, _ in ([UInt8](repeating: 128, count: 16), 4, 4) },
+            statProvider: { _ in (16, 200) })
+        _ = try await fresh.analyze(sessionId: "s1")
+        #expect(try fresh.get(sessionId: "s1").first?.exposure == 1)
     }
 
     @Test("analyzes only the requested photo subset")
@@ -545,5 +591,9 @@ struct QualityRelativeRankTests {
         #expect(results.first { $0.photoId == "p1" }?.relativeRank == 2)
         // p3 不在组内：无相对排名。
         #expect(results.first { $0.photoId == "p3" }?.relativeRank == nil)
+
+        let selected = try service.get(sessionId: session.id, photoIds: ["p3", "p1"])
+        #expect(selected.first { $0.photoId == "p1" }?.relativeRank == 1)
+        #expect(selected.first { $0.photoId == "p3" }?.relativeRank == nil)
     }
 }

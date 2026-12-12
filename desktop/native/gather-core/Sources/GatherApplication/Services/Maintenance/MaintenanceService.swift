@@ -628,8 +628,15 @@ public actor MaintenanceService {
 
     private static func availableBytes(at url: URL) -> Int64 {
         BestEffort.value("available bytes", default: 0) {
-            try url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-                .volumeAvailableCapacityForImportantUsage ?? 0
+            let values = try url.resourceValues(forKeys: [
+                .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey,
+            ])
+            if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+                return important
+            }
+            // Some mounted volumes report zero for important usage while
+            // exposing ordinary writable capacity.
+            return Int64(max(0, values.volumeAvailableCapacity ?? 0))
         }
     }
 

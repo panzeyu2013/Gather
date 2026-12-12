@@ -5,6 +5,8 @@ import GatherProtocol
 
 public protocol FaceRepository {
     func getObservations(_ sessionId: String) throws -> [FaceObservationRow]
+    func hasObservations(_ sessionId: String) throws -> Bool
+    func observationCountsBySignature(_ sessionId: String) throws -> [(photoId: String, analysisSignature: String, count: Int)]
     func countsByPhoto(sessionId: String, photoIds: [String]) throws -> [String: Int]
     func getAnalysisStates(_ sessionId: String) throws -> [String: FaceAnalysisState]
     func reusableObservationsForAssetFile(
@@ -31,6 +33,7 @@ public protocol FaceRepository {
     ) throws -> [Int64]
     func saveClusters(sessionId: String, clusters: [FaceClusterInput]) throws -> [Int64]
     func getClusters(_ sessionId: String, includeMembers: Bool) throws -> [FaceClusterRow]
+    func hasClusters(_ sessionId: String) throws -> Bool
     func getBoundClusters(_ sessionId: String) throws -> [FaceClusterRow]
     func getClusterMatchRows(sessionId: String, clusterIds: [Int64]) throws -> [FaceRepo.FaceClusterMatchRow]
     func getClusterSessionId(_ clusterId: Int64) throws -> String?
@@ -93,8 +96,26 @@ public protocol FaceRepository {
 }
 
 public extension FaceRepository {
+    func hasObservations(_ sessionId: String) throws -> Bool {
+        try !getObservations(sessionId).isEmpty
+    }
+
+    func observationCountsBySignature(_ sessionId: String) throws -> [(photoId: String, analysisSignature: String, count: Int)] {
+        var byPhoto: [String: [String: Int]] = [:]
+        for observation in try getObservations(sessionId) {
+            byPhoto[observation.photoId, default: [:]][observation.analysisSignature, default: 0] += 1
+        }
+        return byPhoto.flatMap { photoId, counts in
+            counts.map { signature, count in (photoId, signature, count) }
+        }
+    }
+
     func getClusters(_ sessionId: String) throws -> [FaceClusterRow] {
         try getClusters(sessionId, includeMembers: false)
+    }
+
+    func hasClusters(_ sessionId: String) throws -> Bool {
+        try !getClusters(sessionId).isEmpty
     }
 
     func getBoundClusters(_ sessionId: String) throws -> [FaceClusterRow] {

@@ -85,7 +85,14 @@ private final class CaptureOneBridgeStorage: @unchecked Sendable {
 
 struct CaptureOneReloadPlan {
     let targets: [CaptureOneReloadTarget]
+    let documentBinding: String?
     let acknowledge: () throws -> Void
+
+    init(targets: [CaptureOneReloadTarget], documentBinding: String? = nil, acknowledge: @escaping () throws -> Void) {
+        self.targets = targets
+        self.documentBinding = documentBinding
+        self.acknowledge = acknowledge
+    }
 }
 
 public final class CaptureOneBridge: CaptureOneBridging, @unchecked Sendable {

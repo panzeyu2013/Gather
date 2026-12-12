@@ -102,6 +102,40 @@ private struct MutationFixture {
 
 @Suite("S5c-2b-3b-2b-2 手动元数据队列")
 struct MetadataMutationServiceTests {
+    @Test("Scoped keyword receipts exclude pending terms and reject changed targets")
+    func scopedKeywordMutationTracksOnlyItsOwnChanges() async throws {
+        let fixture = try MutationFixture()
+        defer { fixture.cleanup() }
+        let repo = PhotoRepo(connection: fixture.db)
+        let lookup = try repo.getLookupByIds([fixture.photoId])
+        let photo = try #require(lookup.first)
+        let existing = "AI|场景|beach"
+        let addition = "AI|场景|sunset"
+        _ = try await fixture.mutations.queueKeywordDelta(
+            sessionId: fixture.sessionId, photoId: fixture.photoId,
+            added: [existing], removed: [], owned: [:])
+        let queued = try await fixture.mutations.queueScopedKeywordDelta(
+            photo: photo, expectedTarget: fixture.xmpPath, added: [existing, addition],
+            removed: [], owned: [:], existingKeywords: nil)
+        #expect(queued?.added == [addition])
+        let revision = try fixture.deliveryRepo.get(fixture.xmpPath)?.revision
+        #expect((queued?.revision).map { Int64($0) } == revision)
+
+        await #expect(throws: GatherError.self) {
+            try await fixture.mutations.queueScopedKeywordDelta(
+                photo: photo, expectedTarget: fixture.xmpPath + ".old", added: [],
+                removed: [addition], owned: [:], existingKeywords: nil)
+        }
+        _ = try fixture.db.prepare("UPDATE photos SET archived_at = '2026-12-10' WHERE id = ?")
+            .run([.text(fixture.photoId)])
+        await #expect(throws: DeliveryRepoError.self) {
+            try await fixture.mutations.queueScopedKeywordDelta(
+                photo: photo, expectedTarget: fixture.xmpPath, added: ["AI|场景|desert"],
+                removed: [], owned: [:], existingKeywords: nil)
+        }
+        #expect(try fixture.deliveryRepo.get(fixture.xmpPath)?.revision == revision)
+    }
+
     @Test("sidecar 存在但读不到指纹：入队 fail-closed，不落交付行")
     func fingerprintReadFailureFailsClosed() throws {
         let fixture = try MutationFixture()

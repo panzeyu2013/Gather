@@ -171,6 +171,21 @@ extension FaceRepo {
         return ids
     }
 
+    // The LEFT JOIN includes legacy members whose photo row is missing.
+    private static let visibleClusterMembers = """
+        FROM face_cluster_members m LEFT JOIN photos p ON p.id = m.photo_id
+        WHERE m.cluster_id = c.id AND \(PhotoVisibility.visiblePredicate(alias: "p"))
+        """
+    private static let hasClusterBinding = "EXISTS (SELECT 1 FROM role_bindings rb WHERE rb.cluster_id = c.id)"
+
+    public func hasClusters(_ sessionId: String) throws -> Bool {
+        try connection.prepare("""
+            SELECT 1 FROM face_clusters c WHERE c.session_id = ?
+              AND (\(Self.hasClusterBinding) OR EXISTS (SELECT 1 \(Self.visibleClusterMembers)))
+            LIMIT 1
+            """).get([.text(sessionId)]) != nil
+    }
+
     /// 会话簇清单。
     /// - memberCount 恒为实时 COUNT(face_cluster_members)；
     /// - 成员清单 LEFT JOIN photos（孤儿成员保留，photoPath 为空）；
@@ -186,12 +201,8 @@ extension FaceRepo {
     private func getClusters(
         _ sessionId: String, includeMembers: Bool, onlyBound: Bool
     ) throws -> [FaceClusterRow] {
-        let visible = PhotoVisibility.visiblePredicate(alias: "p")
-        let memberCount = """
-            (SELECT COUNT(*) FROM face_cluster_members m LEFT JOIN photos p ON p.id = m.photo_id
-             WHERE m.cluster_id = c.id AND \(visible))
-            """
-        let hasBinding = "EXISTS (SELECT 1 FROM role_bindings rb WHERE rb.cluster_id = c.id)"
+        let memberCount = "(SELECT COUNT(*) \(Self.visibleClusterMembers))"
+        let hasBinding = Self.hasClusterBinding
         let eligible = onlyBound ? hasBinding : "(\(memberCount) > 0 OR \(hasBinding))"
         // SELECT 列序由 FaceClusterRow.columns 单点定义；member_count 是实时 COUNT 别名。
         let selectList = FaceClusterRow.columns.map { column in

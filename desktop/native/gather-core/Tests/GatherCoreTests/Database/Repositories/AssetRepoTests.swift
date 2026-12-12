@@ -113,6 +113,45 @@ struct AssetRepoTests {
         #expect(roles.contains { $0.contains("\"rightRole\":\"rendered_tiff\"") })
     }
 
+    @Test func backfillKeepsReversedRejectedLinkInAmbiguousGroup() throws {
+        let (db, repo) = try makeRepo()
+        let dir = try makeTempDir()
+        defer {
+            db.close()
+            try? FileManager.default.removeItem(atPath: dir)
+        }
+        for (id, filename) in [("p1", "CAFÉ_0001.nef"), ("p2", "cafe\u{0301}_0001.arw"), ("p3", "Café_0001.jpg")] {
+            let path = try writeTempFile(in: dir, name: filename)
+            try insertPhoto(db, id: id, sessionId: "s1", filepath: path)
+        }
+        let sibling = dir + "/sibling"
+        try FileManager.default.createDirectory(atPath: sibling, withIntermediateDirectories: false)
+        let unmatched = try writeTempFile(in: sibling, name: "CAFÉ_0001.heic")
+        try insertPhoto(db, id: "p4", sessionId: "s1", filepath: unmatched)
+
+        #expect(try repo.backfillSession("s1").candidates == 2)
+        let original = try repo.listCandidates(sessionId: "s1")
+        #expect(original.allSatisfy { $0.evidence["basename"] == .string("café_0001") })
+        let rejected = try #require(original.first { $0.leftPath.hasSuffix(".nef") })
+        let removed = try #require(original.first { $0.leftPath.hasSuffix(".arw") })
+        _ = try db.prepare("""
+            UPDATE asset_link_candidates SET left_file_id = right_file_id,
+              right_file_id = left_file_id, status = 'rejected' WHERE id = ?
+            """).run([.text(rejected.id)])
+        _ = try db.prepare("DELETE FROM asset_link_candidates WHERE id = ?").run([.text(removed.id)])
+
+        #expect(try repo.backfillSession("s1").candidates == 1)
+        let updated = try repo.listCandidates(sessionId: "s1")
+        #expect(updated.count == 2)
+        let kept = try #require(updated.first { $0.id == rejected.id })
+        #expect(kept.status == .rejected)
+        #expect(kept.leftFileId == rejected.rightFileId && kept.rightFileId == rejected.leftFileId)
+        let recreated = try #require(updated.first { $0.id != rejected.id })
+        #expect(recreated.status == .pending && recreated.confidence == 0.7)
+        #expect(recreated.evidence["unambiguous"] == .bool(false))
+        #expect(try repo.backfillSession("s1").candidates == 0)
+    }
+
     @Test func backfillSessionOfflinePhotos() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }

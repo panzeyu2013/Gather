@@ -25,6 +25,15 @@ public protocol DeliveryReadStore: Sendable {
 /// 会话照片投影只读面（写回计划用）。
 public protocol PhotoReadStore {
     func getBySessionProjection(sessionId: String) throws -> [PhotoProjectionRow]
+    /// 只读所选会话照片，保持会话照片的导入顺序。
+    func getBySessionProjection(sessionId: String, photoIds: Set<String>) throws -> [PhotoProjectionRow]
+}
+
+public extension PhotoReadStore {
+    func getBySessionProjection(sessionId: String, photoIds: Set<String>) throws -> [PhotoProjectionRow] {
+        guard !photoIds.isEmpty else { return [] }
+        return try getBySessionProjection(sessionId: sessionId).filter { photoIds.contains($0.id) }
+    }
 }
 
 /// 元数据缓存三字段回写面（写回收敛用）。

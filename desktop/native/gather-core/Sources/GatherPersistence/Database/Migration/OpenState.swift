@@ -11,8 +11,8 @@ enum OpenState: Sendable, Equatable {
     case empty
     /// user_version == current 且列形/指纹一致。
     case current
-    /// 发布过的 v1 列形，尚无版本化哈希和分组状态表。
-    case needsAnalysisArtifacts
+    /// 已发布的目录需要增加写前凭据，及更早版本缺少的分析产物表。
+    case needsWritebackEvidence(addAnalysisArtifacts: Bool)
     /// 其余一律不兼容：非 SQLite / V0 有表 / 旧版本 / 更高版本 / 形态不符 / 版本读不出。
     case incompatible(CorruptReason)
 }
@@ -74,8 +74,13 @@ enum SchemaInspector {
 
             if version == SchemaCurrent.userVersion {
                 let shape = try SchemaShapeReader.read(connection)
-                if shape.fingerprint == SchemaCurrent.preAnalysisArtifactsFingerprint {
-                    return .needsAnalysisArtifacts
+                switch shape.fingerprint {
+                case SchemaCurrent.preAnalysisArtifactsFingerprint:
+                    return .needsWritebackEvidence(addAnalysisArtifacts: true)
+                case SchemaCurrent.preWritebackEvidenceFingerprint:
+                    return .needsWritebackEvidence(addAnalysisArtifacts: false)
+                default:
+                    break
                 }
                 let issues = SchemaCurrent.shape.issues(against: shape)
                 if !issues.isEmpty {

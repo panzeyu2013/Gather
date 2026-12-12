@@ -169,7 +169,7 @@ public final class FaceMatcher {
     /// 才就绪」）。批量路径只要求这一状态，不要求 LSH；`matchAgainstLibrary`
     /// 再按需补建索引。
     private var libraryRowsPrepared = false
-    /// 实例库的行范数平方（magB）缓存：批量路径只按库行顺序累加一次，与
+    /// 实例库的行范数缓存：批量路径只按库行顺序累加一次，与
     /// cosineSimilarity 的 magB 累加顺序相同（同序 ⇒ 位级同值）。
     private var libraryNorms: [Double]?
 
@@ -296,6 +296,8 @@ public final class FaceMatcher {
         let dim: Int
         let counts: [Int]
         let norms: [Double]
+        let people: [String]
+        let personIndices: [Int]
 
         init(rows: [LibraryEmbedding], flat: [Float]?, norms: [Double]) {
             self.rows = rows
@@ -305,10 +307,20 @@ public final class FaceMatcher {
             self.dim = dim
             self.flat = uniform && dim > 0 && flat?.count == rows.count * dim ? flat : nil
             self.norms = norms
+            var people: [String] = []
+            var indexByPerson: [String: Int] = [:]
+            self.personIndices = rows.map { row in
+                if let index = indexByPerson[row.personId] { return index }
+                let index = people.count
+                people.append(row.personId)
+                indexByPerson[row.personId] = index
+                return index
+            }
+            self.people = people
         }
     }
 
-    /// 行范数平方：与 cosineSimilarity 的 magB 同一累加顺序（逐项、Double）。
+    /// 行范数沿用 cosineSimilarity 的逐项 Double 累加顺序。
     private static func rowNorms(_ library: [LibraryEmbedding]) -> [Double] {
         var norms = [Double](repeating: 0, count: library.count)
         for rowIndex in 0..<library.count {
@@ -318,7 +330,7 @@ public final class FaceMatcher {
                 let value = Double(row[i])
                 magnitude += value * value
             }
-            norms[rowIndex] = magnitude
+            norms[rowIndex] = sqrt(magnitude)
         }
         return norms
     }
@@ -347,27 +359,27 @@ public final class FaceMatcher {
     /// 单行得分：dot 逐项顺序累加（与 cosineSimilarity 同序），范数用预计算值。
     /// queryNorm/rowNorm 任一为 0 → 0（face-matcher.ts:140 的同一短路）。
     private static func score(
-        query: [Float],
+        query: UnsafeBufferPointer<Float>,
         queryNorm: Double,
         rowIndex: Int,
         snapshot: LibrarySnapshot
     ) -> Double {
-        let count = snapshot.counts[rowIndex]
-        var dot = 0.0
-        if let flat = snapshot.flat {
-            let base = rowIndex * snapshot.dim
-            for i in 0..<count {
-                dot += Double(query[i]) * Double(flat[base + i])
-            }
-        } else {
-            let embedding = snapshot.rows[rowIndex].embedding
-            for i in 0..<count {
-                dot += Double(query[i]) * Double(embedding[i])
-            }
-        }
         let rowNorm = snapshot.norms[rowIndex]
         if queryNorm == 0 || rowNorm == 0 { return 0 }
-        return dot / (sqrt(queryNorm) * sqrt(rowNorm))
+        let values = snapshot.flat ?? snapshot.rows[rowIndex].embedding
+        let offset = snapshot.flat == nil ? 0 : rowIndex * snapshot.dim
+        // The caller checked the query dimension against this row, and the
+        // snapshot checked the extent of the optional flat storage.
+        let dot = values.withUnsafeBufferPointer { buffer in
+            let vector = buffer.baseAddress! + offset
+            let input = query.baseAddress!
+            var dot = 0.0
+            for i in 0..<query.count {
+                dot += Double(input[i]) * Double(vector[i])
+            }
+            return dot
+        }
+        return dot / (queryNorm * rowNorm)
     }
 
     /// 批量逐查询 per-person 最佳分。与逐条调用
@@ -378,38 +390,37 @@ public final class FaceMatcher {
         library: [LibraryEmbedding]? = nil
     ) throws -> [[String: Double]] {
         let snapshot = try librarySnapshot(library)
-        return try bestScoresPerPerson(queries: queries, snapshot: snapshot)
+        return try queries.map { query in
+            let scores = try bestScoresByIndex(query, snapshot: snapshot)
+            var best = [String: Double](minimumCapacity: snapshot.people.count)
+            for (index, score) in scores.enumerated() where score > -.infinity {
+                best[snapshot.people[index]] = score
+            }
+            return best
+        }
     }
 
-    private func bestScoresPerPerson(
-        queries: [[Float]],
+    private func bestScoresByIndex(
+        _ query: [Float],
         snapshot: LibrarySnapshot
-    ) throws -> [[String: Double]] {
-        var results: [[String: Double]] = []
-        results.reserveCapacity(queries.count)
-        for query in queries {
-            var queryNorm = 0.0
-            for i in 0..<query.count {
-                let value = Double(query[i])
-                queryNorm += value * value
-            }
-            var best: [String: Double] = [:]
-            for rowIndex in 0..<snapshot.rows.count {
-                guard snapshot.counts[rowIndex] == query.count else {
-                    // 与 bestScoresPerPerson 的 guard 同参数、同一触发点（行序）。
+    ) throws -> [Double] {
+        var magnitude = 0.0
+        for value in query { magnitude += Double(value) * Double(value) }
+        let queryNorm = sqrt(magnitude)
+        var best = [Double](repeating: -.infinity, count: snapshot.people.count)
+        try query.withUnsafeBufferPointer { buffer in
+            for rowIndex in snapshot.rows.indices {
+                guard snapshot.counts[rowIndex] == buffer.count else {
                     throw MatcherError.vectorLengthMismatch(
-                        expected: snapshot.counts[rowIndex], received: query.count)
+                        expected: snapshot.counts[rowIndex], received: buffer.count)
                 }
                 let score = Self.score(
-                    query: query, queryNorm: queryNorm, rowIndex: rowIndex, snapshot: snapshot)
-                let personId = snapshot.rows[rowIndex].personId
-                if score > (best[personId] ?? -Double.infinity) {
-                    best[personId] = score
-                }
+                    query: buffer, queryNorm: queryNorm, rowIndex: rowIndex, snapshot: snapshot)
+                let index = snapshot.personIndices[rowIndex]
+                if score > best[index] { best[index] = score }
             }
-            results.append(best)
         }
-        return results
+        return best
     }
 
     /// 批量匹配（Cut 5 / 5c-1）：一次准备库快照/范数（实例路径只做行校验/平铺，
@@ -434,17 +445,22 @@ public final class FaceMatcher {
         var decisions: [FaceMatchDecision] = []
         decisions.reserveCapacity(clusters.count)
         for cluster in clusters {
-            var scores: [String: [Double]] = [:]
-            for best in try bestScoresPerPerson(queries: cluster.embeddings, snapshot: snapshot) {
-                for (personId, score) in best where !cluster.excludedPersonIds.contains(personId) {
-                    scores[personId, default: []].append(score)
+            let included = snapshot.people.indices.filter {
+                !cluster.excludedPersonIds.contains(snapshot.people[$0])
+            }
+            var scores = [[Double]](repeating: [], count: snapshot.people.count)
+            for query in cluster.embeddings {
+                let best = try bestScoresByIndex(query, snapshot: snapshot)
+                for index in included where best[index] > -.infinity {
+                    scores[index].append(best[index])
                 }
             }
             // 与旧路径同一中位数（逐人样本分升序；偶数取中间两数均值）。
-            let aggregate = scores.mapValues { values -> Double in
-                let sorted = values.sorted()
+            var aggregate: [String: Double] = [:]
+            for index in included where !scores[index].isEmpty {
+                let sorted = scores[index].sorted()
                 let middle = sorted.count / 2
-                return sorted.count % 2 == 0
+                aggregate[snapshot.people[index]] = sorted.count % 2 == 0
                     ? (sorted[middle - 1] + sorted[middle]) / 2
                     : sorted[middle]
             }

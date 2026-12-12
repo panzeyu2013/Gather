@@ -16,13 +16,14 @@ struct AnalysisJobRepoTests {
     private func createParams(
         type: AnalysisJobType = .metadataScan,
         dedupeKey: String = "dedupe-1",
+        scopeId: String = "s1",
         priority: Int? = nil,
         checkpoint: [String: JSONValue]? = nil
     ) -> JobCreateParams {
         JobCreateParams(
             type: type,
             scopeType: "session",
-            scopeId: "s1",
+            scopeId: scopeId,
             dedupeKey: dedupeKey,
             priority: priority,
             inputFingerprint: "fp",
@@ -30,6 +31,39 @@ struct AnalysisJobRepoTests {
             modelVersion: "v1",
             checkpoint: checkpoint
         )
+    }
+
+    @Test func restoredMoveCheckpointsRequireTheOriginalPlan() throws {
+        let (db, repo) = try makeRepo()
+        defer { db.close() }
+        let journalKey = JobCreateParams.ingestMoveJournalKey
+        let sealedIdentity = UUID().uuidString
+        func ingestParams(_ source: String, move: Bool) throws -> JobCreateParams {
+            try .ingestRun(SessionIngestInput(sessionId: "s1", sourcePaths: [source],
+                destinationRoot: "/library", moveInsteadOfCopy: move))
+        }
+        let queued = try repo.create(ingestParams("/queued-card", move: true))
+        let sealed = try repo.create(ingestParams("/sealed-card", move: true))
+        var legacyParams = try ingestParams("/legacy-card", move: true)
+        legacyParams.checkpoint?.removeValue(forKey: journalKey)
+        let legacy = try repo.create(legacyParams)
+        let copy = try repo.create(ingestParams("/copy-card", move: false))
+
+        #expect(try repo.claim(id: sealed.id, leaseOwner: "worker"))
+        var checkpoint = sealed.checkpoint
+        checkpoint[journalKey] = .string(sealedIdentity)
+        #expect(try repo.updateProgress(id: sealed.id, leaseOwner: "worker",
+            update: JobProgressUpdate(checkpoint: checkpoint)))
+        #expect(try repo.updateProgress(id: sealed.id, leaseOwner: "worker",
+            update: JobProgressUpdate(current: 1)))
+
+        try repo.prepareAfterRestore(at: nowISOString())
+        #expect(try repo.retry(queued.id))
+        #expect(try repo.retry(legacy.id))
+        #expect(try repo.get(queued.id)?.checkpoint[journalKey] == .string(JobCreateParams.ingestMoveJournalRequired))
+        #expect(try repo.get(legacy.id)?.checkpoint[journalKey] == .string(JobCreateParams.ingestMoveJournalRequired))
+        #expect(try repo.get(sealed.id)?.checkpoint[journalKey] == .string(sealedIdentity))
+        #expect(try repo.get(copy.id)?.checkpoint[journalKey] == nil)
     }
 
     @Test func createInsertsAndGetReturnsTypedData() throws {
@@ -51,6 +85,27 @@ struct AnalysisJobRepoTests {
         #expect(fetched?.dedupeKey == "dedupe-1")
         #expect(fetched?.checkpoint["count"] == .number(42))
         #expect(try rowCount(db, "SELECT COUNT(*) FROM analysis_jobs") == 1)
+    }
+
+    @Test func lightweightJobReadsKeepScopeOrderAndLatestReplay() throws {
+        let (db, repo) = try makeRepo()
+        defer { db.close() }
+        let payload = ["manifest": JSONValue.string(String(repeating: "x", count: 32_768))]
+        let old = try repo.create(createParams(checkpoint: payload))
+        #expect(try repo.claim(id: old.id, leaseOwner: "worker"))
+        #expect(try repo.finish(id: old.id, leaseOwner: "worker", status: .failed, error: nil))
+        let latest = try repo.create(createParams(checkpoint: payload))
+        let other = try repo.create(createParams(dedupeKey: "other", scopeId: "s2", checkpoint: payload))
+        _ = try db.prepare("UPDATE analysis_jobs SET updated_at = '2026-01-01'").run([])
+
+        let scoped = try repo.list(scopeId: "s1", includeCheckpoint: false)
+        #expect(scoped.map(\.id) == [latest.id, old.id])
+        #expect(scoped.allSatisfy { $0.checkpoint.isEmpty })
+        #expect(try repo.list(includeCheckpoint: false).map(\.id) == [other.id, latest.id, old.id])
+        #expect(try repo.get(latest.id, includeCheckpoint: false)?.checkpoint == [:])
+        #expect(try repo.get(latest.id)?.checkpoint == payload)
+        #expect(try repo.latestJob(dedupeKey: "dedupe-1")?.id == latest.id)
+        #expect(try repo.latestJob(dedupeKey: "dedupe-1")?.checkpoint == [:])
     }
 
     /// activeRow 的活跃状态字面量必须与部分唯一索引

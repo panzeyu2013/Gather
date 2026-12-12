@@ -15,6 +15,7 @@ struct B8SimilarityState {
     var resultValue: SimilarityResult?
     var tiers: [Int: SimilarityResult] = [:]
     var resultError: (any Error)?
+    var resultGate: AsyncGate?
 
     var analyzeResult = true
     var analyzeError: (any Error)?
@@ -81,14 +82,14 @@ final class B8SimilarityAPIStub: SimilarityAPI, @unchecked Sendable {
     }
     func result(_ query: SimilarityResultQuery) async throws -> SimilarityResult? {
         try await delayIfNeeded()
-        let (error, tier, value): ((any Error)?, SimilarityResult?, SimilarityResult?) = box.lock.withLock {
+        let (error, result, gate) = box.lock.withLock {
             box.resultQueries.append(query)
             let tier = query.threshold.flatMap { box.tiers[$0] }
-            return (box.resultError, tier, box.resultValue)
+            return (box.resultError, tier ?? box.resultValue, box.resultGate)
         }
+        if let gate { await gate.wait() }
         if let error { throw error }
-        if let tier { return tier }
-        return value
+        return result
     }
 
     func analyze(_ input: SimilarityAnalyzeInput) async throws -> Bool {

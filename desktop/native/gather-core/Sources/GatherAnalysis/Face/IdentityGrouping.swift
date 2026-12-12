@@ -53,9 +53,11 @@ extension FaceClusterer {
             let core = members.compactMap { entry in
                 entry.quality >= coreQualityFloor && !entry.needsDetectorCorroboration ? IdentityVector(entry) : nil
             }.sorted(by: IdentityVector.precedes)
-            guard !core.isEmpty, Set(members.map(\.photoId)).count == members.count else { continue }
+            guard !core.isEmpty else { continue }
+            let photos = Set(members.map(\.photoId))
+            guard photos.count == members.count else { continue }
             let tags = separationTags.isEmpty ? [] : Set(members.flatMap { separationTags[$0.observationId] ?? [] })
-            groups.append(IdentityGroup(id: id, core: core, photos: Set(members.map(\.photoId)),
+            groups.append(IdentityGroup(id: id, core: core, photos: photos,
                                         separationTags: tags))
         }
 
@@ -169,6 +171,7 @@ private struct RepresentativeScreen {
     private var leaders: [Float] = []
     private var leaderCount = 0
     private var dimension: Int?
+    private var products: [Float] = []
     #endif
 
     /// Groups are appended within one phase. Their first core stays fixed until
@@ -191,20 +194,30 @@ private struct RepresentativeScreen {
         let queries = batch.flatMap(\.values)
         var transposed = [Float](repeating: 0, count: queries.count)
         vDSP_mtrans(queries, 1, &transposed, 1, vDSP_Length(dimension), vDSP_Length(batch.count))
-        var products = [Float](repeating: 0, count: batch.count * groups.count)
-        vDSP_mmul(
-            leaders, 1, transposed, 1, &products, 1,
-            vDSP_Length(groups.count), vDSP_Length(batch.count), vDSP_Length(dimension))
         // Use a permissive screen around the cutoff. Exact cosine still decides
         // the threshold and margin for every surviving group.
         let tolerance = max(1e-5, Double(dimension) * Double(Float.ulpOfOne) * 2)
         let lowerBound = Float(floor - tolerance)
         var matches = [[Int]](repeating: [], count: batch.count)
-        for group in groups.indices {
-            let offset = group * batch.count
-            for sample in matches.indices {
-                let score = products[offset + sample]
-                if !score.isFinite || score >= lowerBound { matches[sample].append(group) }
+        let blockSize = 8_192
+        let blockCapacity = min(groups.count, blockSize) * batch.count
+        if products.count < blockCapacity {
+            products = [Float](repeating: 0, count: min(blockSize * batch.count,
+                                                       max(blockCapacity, products.count * 2)))
+        }
+        for start in stride(from: 0, to: groups.count, by: blockSize) {
+            let count = min(blockSize, groups.count - start)
+            leaders.withUnsafeBufferPointer { buffer in
+                vDSP_mmul(
+                    buffer.baseAddress! + start * dimension, 1, transposed, 1, &products, 1,
+                    vDSP_Length(count), vDSP_Length(batch.count), vDSP_Length(dimension))
+            }
+            for group in 0..<count {
+                let offset = group * batch.count
+                for sample in matches.indices {
+                    let score = products[offset + sample]
+                    if !score.isFinite || score >= lowerBound { matches[sample].append(start + group) }
+                }
             }
         }
         return matches
@@ -219,8 +232,8 @@ private struct IdentityVector {
     let values: [Float]
 
     init?(_ entry: EmbeddingEntry) {
-        guard !entry.embedding.isEmpty, entry.embedding.allSatisfy(\.isFinite) else { return nil }
-        let squareNorm = entry.embedding.reduce(0.0) { $0 + Double($1) * Double($1) }
+        var squareNorm = 0.0
+        for value in entry.embedding { squareNorm += Double(value) * Double(value) }
         guard squareNorm > 0, squareNorm.isFinite else { return nil }
         let norm = squareNorm.squareRoot()
         self.entry = entry
@@ -309,8 +322,9 @@ private struct ConsolidationEvidence {
     }
 
     func support(from other: Self, minimum: Double) -> Double? {
-        var links: [(left: Int, right: Int, score: Double)] = []
-        var bestOnRight = [Double](repeating: -.infinity, count: other.exemplars.count)
+        var links = SIMD16<Double>(repeating: -.infinity)
+        var bestOnRight = SIMD4<Double>(repeating: -.infinity)
+        var strongest = (left: 0, right: 0, score: -Double.infinity)
         var weakestSupport = 1.0
         for (left, exemplar) in exemplars.enumerated() {
             var bestOnLeft = -Double.infinity
@@ -319,21 +333,36 @@ private struct ConsolidationEvidence {
                 guard score >= minimum else { continue }
                 bestOnLeft = max(bestOnLeft, score)
                 bestOnRight[right] = max(bestOnRight[right], score)
-                links.append((left, right, score))
+                links[left * 4 + right] = score
+                if score > strongest.score { strongest = (left, right, score) }
             }
             guard bestOnLeft >= minimum else { return nil }
             weakestSupport = min(weakestSupport, bestOnLeft)
         }
-        guard let rightSupport = bestOnRight.min(), rightSupport >= minimum else { return nil }
-        weakestSupport = min(weakestSupport, rightSupport)
-        // Two independently supported links may not reuse either observation.
-        links.sort { $0.score > $1.score }
-        for (index, link) in links.enumerated() {
-            if links[..<index].contains(where: { $0.left != link.left && $0.right != link.right }) {
-                return min(weakestSupport, link.score)
+        for right in other.exemplars.indices {
+            guard bestOnRight[right] >= minimum else { return nil }
+            weakestSupport = min(weakestSupport, bestOnRight[right])
+        }
+        // Use the strongest link with a disjoint peer, or take the best
+        // alternative from each of its two endpoints.
+        var disjoint = -Double.infinity
+        var sharesLeft = -Double.infinity
+        var sharesRight = -Double.infinity
+        for left in exemplars.indices {
+            for right in other.exemplars.indices {
+                let score = links[left * 4 + right]
+                if left == strongest.left {
+                    if right != strongest.right { sharesLeft = max(sharesLeft, score) }
+                } else if right == strongest.right {
+                    sharesRight = max(sharesRight, score)
+                } else {
+                    disjoint = max(disjoint, score)
+                }
             }
         }
-        return nil
+        let supportedPair = max(disjoint, min(sharesLeft, sharesRight))
+        guard supportedPair >= minimum else { return nil }
+        return min(weakestSupport, supportedPair)
     }
 }
 

@@ -130,6 +130,8 @@ public enum GatherLocalization {
     "EXPORT_WATERMARK_FONT_SIZE_INVALID": "水印字号必须在 1 到 1000 之间",
     "EXPORT_XMP_CONFLICT": "目标 XMP 已存在且内容不同",
     "EXPORT_PATH_INVALID": "照片的导出路径无效",
+    "EXPORT_DESTINATION_CHANGED": "目标成片已存在但内容无法核验。请检查该文件后重试。",
+    "EXPORT_SOURCE_CHANGED": "原片或导出范围已变化。请核对来源后重新导出。",
     "EXPORT_SCOPE_UNSUPPORTED": "暂不支持该导出范围，请导出当前工作区的全部照片。",
     /// D02：全失败曾经被记成「任务成功 + 已导出」，现在按失败上报（与写回同一约定）。
     "EXPORT_ALL_FAILED": "本次导出没有产生任何文件，请在导出结果中查看失败原因。",

@@ -138,6 +138,9 @@ struct DeliveryFilePhase: Sendable {
         if let reason = Self.snapshotMismatch(before, payload: payload) {
             return .changed(reason: reason)
         }
+        if payload.action == .cleanup, !before.hasOriginalTargetEvidence {
+            return .invalidBackup(reason: "XMP_WRITEBACK_ORIGINAL_UNKNOWN")
+        }
         // P2-12：备份路径是 DB 行，restore/remove 之前必须过统一校验；
         // 校验失败 fail-closed，绝不能拿未校验路径碰文件。reason 只带错误码，
         // 完整路径留在调用方的 errors（日志脱敏，错误仍可定位）。
@@ -193,6 +196,7 @@ struct DeliveryFilePhase: Sendable {
         if row.id != payload.deliveryId { return "delivery-id-changed" }
         if row.revision != payload.revision { return "revision-changed" }
         if row.status != payload.status { return "status-changed(\(row.status))" }
+        if row.backupPath != payload.backupPath { return "backup-changed" }
         if !payload.baseFingerprint.isEmpty, row.baseFingerprint != payload.baseFingerprint {
             return "base-fingerprint-changed"
         }
@@ -229,6 +233,10 @@ struct DeliveryFilePhase: Sendable {
             guard xmpPath.lowercased().hasSuffix(".xmp") else {
                 throw DeliveryCoordinatorError.filePhaseInvalidated(
                     xmpPath: xmpPath, reason: "no backup for non-sidecar target")
+            }
+            guard try deliveryRepo.get(xmpPath)?.originalTargetAbsent == true else {
+                throw DeliveryCoordinatorError.filePhaseInvalidated(
+                    xmpPath: xmpPath, reason: "XMP_WRITEBACK_ORIGINAL_UNKNOWN")
             }
             if files.fileExists(xmpPath) {
                 try await files.removeFile(xmpPath)

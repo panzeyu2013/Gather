@@ -8,6 +8,7 @@
 import Foundation
 import Testing
 import CoreGraphics
+import Vision
 @testable import GatherApplication
 @testable import GatherProtocol
 @testable import GatherAnalysis
@@ -155,6 +156,30 @@ struct FaceAlignmentTests {
         // 区域外（如原点）是画布透明底，不能拿"白"来断言。
         let inside = try #require(pixel(output, x: 62, y: 75))
         #expect(inside.r > 200 && inside.g > 200 && inside.b > 200)
+    }
+
+    @Test("只有五点对齐失败时才构造备用裁切")
+    func alignmentCreatesFallbackOnlyWhenNeeded() throws {
+        let original = try #require(makeMarkerImage(marker: (x: 31, y: 27)))
+        let observation = VNFaceObservation(
+            requestRevision: VNDetectFaceLandmarksRequest.currentRevision,
+            boundingBox: CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6)
+        )
+        var fallbackCalls = 0
+        func fallback() -> CGImage {
+            fallbackCalls += 1
+            return original
+        }
+
+        let aligned = try #require(FaceAligner.alignWithFallback(
+            original, observation: observation, size: 112, fallback: fallback))
+        #expect(aligned.crop.width == 112)
+        #expect(fallbackCalls == 0)
+
+        let recovered = try #require(FaceAligner.alignWithFallback(
+            original, observation: observation, size: 0, fallback: fallback))
+        #expect(recovered.crop === original)
+        #expect(fallbackCalls == 1)
     }
 
     @Test("滚转角与缩放从变换中读出")

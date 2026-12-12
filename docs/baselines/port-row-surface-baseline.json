@@ -5,15 +5,15 @@
   "scan": {
     "port_files": 35,
     "ports": 44,
-    "app_sources": 120
+    "app_sources": 123
   },
   "metrics": {
     "ports": 44,
-    "port_methods": 341,
+    "port_methods": 352,
     "ports_without_fake": 16,
     "ports_without_effective_fake": 16,
-    "persistence_public_row_types": 74,
-    "persistence_row_refs_in_application": 48,
+    "persistence_public_row_types": 75,
+    "persistence_row_refs_in_application": 50,
     "dbrow_refs_outside_persistence": 0
   },
   "ports": [
@@ -111,7 +111,7 @@
     {
       "file": "desktop/native/gather-core/Sources/GatherPersistence/Ports/DeliveryWriting.swift",
       "name": "DeliveryWriting",
-      "methods": 22,
+      "methods": 23,
       "has_fake": false,
       "has_effective_fake": false
     },
@@ -146,7 +146,7 @@
     {
       "file": "desktop/native/gather-core/Sources/GatherPersistence/Ports/FaceRepository.swift",
       "name": "FaceRepository",
-      "methods": 48,
+      "methods": 51,
       "has_fake": true,
       "has_effective_fake": true
     },
@@ -160,14 +160,14 @@
     {
       "file": "desktop/native/gather-core/Sources/GatherPersistence/Ports/IndexerRepository.swift",
       "name": "IndexerRepository",
-      "methods": 18,
+      "methods": 19,
       "has_fake": true,
       "has_effective_fake": true
     },
     {
       "file": "desktop/native/gather-core/Sources/GatherPersistence/Ports/JobRepository.swift",
       "name": "JobRepository",
-      "methods": 20,
+      "methods": 23,
       "has_fake": false,
       "has_effective_fake": false
     },
@@ -223,7 +223,7 @@
     {
       "file": "desktop/native/gather-core/Sources/GatherPersistence/Ports/MetadataLifecycleStore.swift",
       "name": "MetadataRetentionStore",
-      "methods": 9,
+      "methods": 10,
       "has_fake": false,
       "has_effective_fake": false
     },
@@ -251,7 +251,7 @@
     {
       "file": "desktop/native/gather-core/Sources/GatherPersistence/Ports/NarrowStores.swift",
       "name": "PhotoReadStore",
-      "methods": 1,
+      "methods": 2,
       "has_fake": true,
       "has_effective_fake": true
     },
@@ -265,7 +265,7 @@
     {
       "file": "desktop/native/gather-core/Sources/GatherPersistence/Ports/QualityRepository.swift",
       "name": "QualityRepository",
-      "methods": 5,
+      "methods": 6,
       "has_fake": true,
       "has_effective_fake": true
     },
@@ -410,6 +410,7 @@
       "PersonPhotoRow",
       "PhotoRow",
       "PhotoSemanticsRow",
+      "PhotoSemanticsLabelRow",
       "ProofFeedbackRow",
       "QualityCachedRow",
       "QualityFaceRecord",
@@ -451,6 +452,7 @@
       "desktop/native/gather-core/Sources/GatherApplication/Services/Face/FaceKwService+Split.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/Face/FaceReviewEngine.swift": 5,
       "desktop/native/gather-core/Sources/GatherApplication/Services/FileOps/PhotoFileOpsService.swift": 1,
+      "desktop/native/gather-core/Sources/GatherApplication/Services/Indexer/IndexerService+Scan.swift": 2,
       "desktop/native/gather-core/Sources/GatherApplication/Services/Keyword/KeywordLibraryService.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/Maintenance/DiagnosticsCollector.swift": 1,
       "desktop/native/gather-core/Sources/GatherApplication/Services/Maintenance/ExternalMetadataMigrationService.swift": 1,

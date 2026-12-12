@@ -18,20 +18,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CORE="$ROOT/desktop/native/gather-core"
 APP="$ROOT/desktop/native/gather-app"
-# 默认把本轮运行的一次性写入面（$TMPDIR / CLANG module cache / 模型编译缓存）搬进一次性内存卷，
-# 避免 SSD 写放大（参考 dsh-chamber 的 scripts/lib/test-ram.mjs）。--clean-temp / --help 只做清理
-# 或打印，不建卷；GATHER_TEST_RAM=0 让整轮回退真实 $TMPDIR。构建产物默认仍留磁盘（增量构建）。
+# 默认把本轮一次性写入搬进内存卷。--clean-temp / --help 不建卷。
 if [ "${GATHER_TEST_RAM_INHERITED:-0}" != "1" ] && [ "${GATHER_TEST_RAM:-1}" != "0" ]; then
     case " $* " in
         *" --clean-temp "*|*" -h "*|*" --help "*) ;;
         *) exec python3 "$ROOT/scripts/lib/test_ram.py" "$0" "$@" ;;
     esac
 fi
-# 模型编译缓存：默认位置是 ~/Library/Caches（沙箱/CI 里可能只读，也不该让测试污染
-# 用户缓存），这里落到仓库 .build/（跨运行复用，同一份权重只编译一次）。故意不注入
-# 内存卷：CoreML 编译会把 ~37 MB e5rt 图缓存写到 ~/Library/Caches/swiftpm-testing-helper
-# （卷外），卷内缓存每轮冷 = 每轮重编译 + 37 MB 盘写；固定 .build 后只写一次。
-export GATHER_MODEL_CACHE_DIR="${GATHER_MODEL_CACHE_DIR:-$ROOT/.build/gather-model-cache}"
 # SWIFT_TEST_FLAGS 是「按空白拆分」的一组默认 flag（不是单个带空格参数）：
 # read -a 只做 IFS 拆分不做 glob；多行先归一为空格；set -u 下必须给默认值，
 # 否则不带该变量的文档化入口会直接 unbound variable（T1）。
@@ -187,6 +180,8 @@ if [ "$CLEAN_TEMP" = 1 ]; then
     exit 0
 fi
 
+source "$ROOT/scripts/lib/swift-test-env.sh"
+
 # 进程级兜底（2026-10-30）：TempHygiene(atexit) 覆盖不到 SIGKILL / Ctrl-C，且个别
 # 跨进程 rendezvous（gather-replay-*.lock）不保证删。这里用「运行开始标记 + mtime」
 # 在退出时清掉本次运行新增的临时条目；gather-models-* 是已删除下载器的历史残留。
@@ -310,10 +305,12 @@ fi
 
 run_core() {
     if [ "$NO_PARALLEL" = 1 ]; then
-        echo "== gather-core：串行主批（--no-parallel，跳过全局状态套件）"
-    else
-        echo "== gather-core：并行主批（跳过全局状态套件）"
+        echo "== gather-core：串行（--no-parallel）"
+        run_swift_test swift test --package-path "$CORE" --no-parallel \
+            --explicit-target-dependency-import-check error ${FLAGS[@]+"${FLAGS[@]}"} "$@" || return $?
+        return
     fi
+    echo "== gather-core：并行主批（跳过全局状态套件）"
     run_swift_test swift test --package-path "$CORE" \
         ${CONCURRENCY_FLAG[@]+"${CONCURRENCY_FLAG[@]}"} \
         --explicit-target-dependency-import-check error \

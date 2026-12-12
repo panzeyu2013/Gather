@@ -119,13 +119,15 @@ struct FileHasherTests {
             == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         #expect(FileHasher.sha256Hex(Data("abc".utf8))
             == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-        for length in [0, 1, 2, 3, 26, 55, 56, 57, 63, 64, 65, 119, 120, 1023, 1024, 1025, 1024 * 1024] {
+        for length in [0, 1, 2, 3, 26, 55, 56, 57, 63, 64, 65, 119, 120, 1023, 1024, 1025] {
             let bytes = pseudoRandomBytes(count: length)
             let actual = FileHasher.sha256Hex(Data(bytes))
             #expect(actual == pureSwiftHex(bytes), "length \(length)：sha256Hex 与纯 Swift 不一致")
             #expect(actual.count == 64)
             #expect(actual == actual.lowercased())
         }
+        #expect(FileHasher.sha256Hex(Data(pseudoRandomBytes(count: 1024 * 1024)))
+            == "a7829fb67e76593e16f902a8b21382ec3d712853ad1eb93007185b9f5bcc4cb8")
         // 内存数据与文件路径两条入口必须同输出（同一算法、同一 hex 编码）。
         let bytes = pseudoRandomBytes(count: 1025)
         let url = try writeTemp(bytes)

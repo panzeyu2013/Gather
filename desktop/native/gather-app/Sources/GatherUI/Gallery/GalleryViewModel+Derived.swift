@@ -115,7 +115,7 @@ extension GalleryViewModel {
         }
         if usesServerCriteria {
             let photos = Self.folded(
-                Self.sorted(loadedPhotos, by: sortMode), index: stackFolds)
+                Self.sorted(loadedPhotos, by: sortMode), index: stackFolds, preferredPhotoId: windowStartPhotoId)
             return storeFilteredPhotos(photos, key: key)
         }
         // 过滤词只小写一次（旧实现写在闭包里 = 每行一次分配）。
@@ -140,7 +140,7 @@ extension GalleryViewModel {
                 }
             }
         let sorted = Self.sorted(photos, by: sortMode)
-        let folded = Self.folded(sorted, index: stackFolds)
+        let folded = Self.folded(sorted, index: stackFolds, preferredPhotoId: windowStartPhotoId)
         return storeFilteredPhotos(folded, key: key)
     }
 
@@ -193,10 +193,10 @@ extension GalleryViewModel {
     /// 回退该堆首个成员）；这里不需要也不应该再做"补行"——补行会把不在当前
     /// 筛选里的成员塞回网格，等于用折叠绕过筛选。
     private static func folded(
-        _ photos: [GalleryPhotoData], index: StackFoldIndex
+        _ photos: [GalleryPhotoData], index: StackFoldIndex, preferredPhotoId: String?
     ) -> [GalleryPhotoData] {
         guard !index.isEmpty else { return photos }
-        let visible = index.visiblePhotoIds(photos.map(\.id))
+        let visible = index.visiblePhotoIds(photos.map(\.id), preferredPhotoId: preferredPhotoId)
         guard visible.count != photos.count else { return photos }
         let byId = Dictionary(uniqueKeysWithValues: photos.map { ($0.id, $0) })
         return visible.compactMap { byId[$0] }

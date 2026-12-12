@@ -1032,41 +1032,44 @@ struct GalleryViewModelTests {
 
     // setVisible(false) 停索引轮询且事件只登记；setVisible(true) 恢复轮询并补刷
     // 隐藏期事件；shutdown 后 setVisible(true) 明确 no-op。
-    @Test func setVisibleStopsPollingDefersEventsAndShutdownSticks() async {
-        // 轮询间隔压到 10ms：隐藏后的负向窗口（100ms）能覆盖 10 个周期，
-        // 轮询没停会立即被发现（默认 15s 间隔下这个窗口什么都证明不了）。
+    @Test func setVisibleStopsPollingDefersEventsAndShutdownSticks() async throws {
         let (viewModel, stub) = makeStubVM(
             activePoll: .milliseconds(10), idlePoll: .milliseconds(10)
         )
+        defer { viewModel.shutdown() }
         await viewModel.load()
 
         let baseStatus = stub.workspaceStatusCalls
         viewModel.setVisible(true)
-        #expect(await waitUntilAsync { stub.workspaceStatusCalls > baseStatus })
+        try #require(await waitUntilAsync { stub.workspaceStatusCalls > baseStatus })
 
+        let polling = try #require(viewModel.statusPollTask)
+        viewModel.scheduleEventRefresh()
+        let scheduled = try #require(viewModel.eventRefreshTask)
         viewModel.setVisible(false)
-        // 隐藏只取消轮询：隐藏前已交给 provider 的一次调用可能仍在途（非隔离
-        // async 调用进入 stub 前有调度窗口）。先等它落定再取基线，窗口内再出现
-        // 新调用才说明轮询没停。
-        let running = await awaitStableCount { stub.workspaceStatusCalls }
-        #expect(await awaitStableCount { stub.workspaceStatusCalls } == running, "隐藏后不得继续轮询 workspace.status")
+        try await requireStopped(polling)
+        try await requireStopped(scheduled)
+        #expect(viewModel.statusPollTask == nil)
+        #expect(viewModel.deferredRefreshWhileHidden)
+        let stopped = stub.workspaceStatusCalls
 
-        // 隐藏期事件只登记，不发取页命令。
         let basePages = stub.pageCalls.count
         viewModel.scheduleEventRefresh()
-        await awaitNegativeWindow(.milliseconds(650))
-        #expect(stub.pageCalls.count == basePages, "隐藏期事件刷新不得发命令")
+        #expect(viewModel.eventRefreshTask == nil)
 
-        // 恢复可见：轮询重启 + 补刷隐藏期登记的事件。
         viewModel.setVisible(true)
-        #expect(await waitUntilAsync { stub.workspaceStatusCalls > running })
-        #expect(await waitUntilAsync { stub.pageCalls.count > basePages }, "恢复可见后必须补刷隐藏期事件")
+        let refresh = try #require(viewModel.eventRefreshTask)
+        await refresh.value
+        #expect(stub.workspaceStatusCalls > stopped)
+        #expect(stub.pageCalls.count > basePages, "恢复可见后必须补刷隐藏期事件")
+        #expect(viewModel.eventRefreshTask == nil)
+        #expect(!viewModel.deferredRefreshWhileHidden)
 
-        // 关闭终态：setVisible(true) 不得重启轮询。
+        let resumed = try #require(viewModel.statusPollTask)
         viewModel.shutdown()
-        // 同隐藏窗口：关闭前已在途的调用先落定，避免把旧请求记成关闭后的新轮询。
-        let shutDown = await awaitStableCount { stub.workspaceStatusCalls }
+        try await requireStopped(resumed)
         viewModel.setVisible(true)
-        #expect(await awaitStableCount { stub.workspaceStatusCalls } == shutDown, "shutdown 后 setVisible(true) 不得重启轮询")
+        #expect(viewModel.statusPollTask == nil)
+        #expect(viewModel.eventRefreshTask == nil)
     }
 }

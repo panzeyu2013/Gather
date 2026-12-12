@@ -95,6 +95,8 @@ public final class CullingViewModel: SessionPageModel {
     public internal(set) var keywordResult: MetadataKeywordApplyResult?
     /// 续页失败后置位：网格底部据此显示重试入口（否则 sentinel 不再 onAppear）。
     public internal(set) var loadMoreFailed = false
+    var gridWindowStartPhotoId: String?
+    var gridScrollRequest = 0
     public internal(set) var errorMessage: CommandError?
     /// Cut 4 / 4b-2a：延迟提示文案（key/计数，渲染期解析；见 CullingNotice）。
     public internal(set) var notice: CullingNotice?
@@ -136,7 +138,7 @@ public final class CullingViewModel: SessionPageModel {
     public private(set) var isShutdown = false
     /// 画质分析 500ms 轮询任务（可随可见性启停；旧实现把循环内联在
     /// analyzeQuality 里，隐藏即永久退出）。
-    private var qualityPollTask: Task<Void, Never>?
+    private(set) var qualityPollTask: Task<Void, Never>?
     /// 生产轮询间隔；测试可注入更短间隔，避免用 1.2s 负向窗口证明轮询已停。
     public static let defaultQualityPollIntervalMilliseconds = 500
     private let qualityPollIntervalMilliseconds: Int
@@ -410,6 +412,7 @@ public final class CullingViewModel: SessionPageModel {
     var pageVersion = 0
     /// 整页加载的 latest-wins 代数：旧请求返回后不得覆盖新筛选/新会话的结果。
     var loadGeneration = 0
+    @ObservationIgnored var conflictRefreshGeneration = 0
     /// refreshSyncStatus 的 latest-wins 代数（事件风暴下只落最后一次）。
     private var syncStatusRequestID = 0
     /// 上次已通知自动 reload 的 written 计数（避免每次刷新重复触发同一批）。
@@ -790,7 +793,8 @@ public final class CullingViewModel: SessionPageModel {
                 }
                 guard !Task.isCancelled, self.isActive else { return }
                 do {
-                    let jobs = try await self.jobAPI.list(JobListFilter(includeCheckpoint: false))
+                    let jobs = try await self.jobAPI.list(JobListFilter(includeCheckpoint: false, scopeId: self.sessionId))
+                    guard !Task.isCancelled else { return }
                     guard let latest = jobs.first(where: { $0.id == job.id }) else { return }
                     self.qualityJob = latest
                     switch latest.status {
@@ -800,7 +804,7 @@ public final class CullingViewModel: SessionPageModel {
                         self.notice = CullingNotice("技术质量分析已完成")
                         await self.loadPage(reset: true)
                         // P2：可选自动生成；默认关闭，避免 20k 会话分析完成时突然重算。
-                        if self.triageEnabled && self.triageAutoGenerate {
+                        if !Task.isCancelled && self.triageEnabled && self.triageAutoGenerate {
                             await self.generateTriage()
                         }
                         return
@@ -814,6 +818,7 @@ public final class CullingViewModel: SessionPageModel {
                         return
                     }
                 } catch {
+                    guard !Task.isCancelled else { return }
                     self.errorMessage = CommandError(error)
                     return
                 }

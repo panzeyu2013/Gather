@@ -151,20 +151,22 @@ extension SimilarityService {
             groupingMode: groupingMode.rawValue
         )
         let convergenceInterval = max(1, settings.int(.similarityClusterConvergenceInterval))
+        let previousState = groupingMode == .global ? snapshot?.state : nil
 
         if groupingMode == .global,
-           let snapshot,
+           let snapshot, let previousState,
+           snapshot.meta.incrementalUpdates < convergenceInterval,
            stateIsReusable(
                 snapshot: snapshot,
+                state: previousState,
                 signature: signature,
                 threshold: threshold,
                 minGroupSize: minGroupSize,
                 groupingMode: groupingMode
-           ),
-           snapshot.meta.incrementalUpdates < convergenceInterval {
+           ) {
             do {
                 let outcome = try IncrementalClusterer.update(
-                    state: snapshot.state,
+                    state: previousState,
                     entries: entries,
                     minGroupSize: minGroupSize,
                     threshold: threshold
@@ -186,7 +188,7 @@ extension SimilarityService {
                         version: snapshot.meta.version + 1,
                         incrementalUpdates: snapshot.meta.incrementalUpdates + 1,
                         state: outcome.state,
-                        diff: ClusterStateDiff(old: snapshot.state, new: outcome.state)
+                        diff: ClusterStateDiff(old: previousState, new: outcome.state)
                     )
                 )
             } catch {
@@ -220,7 +222,7 @@ extension SimilarityService {
                 state: state,
                 // 全量覆盖也走行级 diff：参数不变但内容变化的照片只更新受影响的
                 // 行，未变行不重写（旧实现是两表 DELETE 全表重插）。
-                diff: ClusterStateDiff(old: snapshot?.state, new: state)
+                diff: ClusterStateDiff(old: previousState, new: state)
             )
         )
     }
@@ -230,6 +232,7 @@ extension SimilarityService {
     /// “旧/损坏 state”失效：调用方走全量并覆盖。
     private func stateIsReusable(
         snapshot: SimilarityClusterSnapshot,
+        state: ClusterState,
         signature: String,
         threshold: Int,
         minGroupSize: Int,
@@ -242,9 +245,9 @@ extension SimilarityService {
             )
             return false
         }
-        if snapshot.meta.inputSignature != signature { return false }
-        let digest = ClusterStateVersioning.stateDigest(snapshot.state)
-        if snapshot.meta.stateDigest != digest {
+        guard snapshot.meta.inputSignature == signature else { return false }
+        let digest = ClusterStateVersioning.stateDigest(state)
+        guard snapshot.meta.stateDigest == digest else {
             GatherLogger.log("Similarity cluster state digest mismatch, state invalidated", level: .warn)
             return false
         }

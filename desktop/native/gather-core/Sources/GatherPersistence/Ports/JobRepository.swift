@@ -37,7 +37,10 @@ public struct FailedJobRecord: Equatable, Sendable {
 public protocol JobRepository {
     func create(_ params: JobCreateParams, inheritCheckpoint: Bool) throws -> AnalysisJobData
     func get(_ id: String) throws -> AnalysisJobData?
+    func get(_ id: String, includeCheckpoint: Bool) throws -> AnalysisJobData?
     func list(status: AnalysisJobStatus?, includeCheckpoint: Bool) throws -> [AnalysisJobData]
+    func list(scopeId: String, includeCheckpoint: Bool) throws -> [AnalysisJobData]
+    func latestJob(dedupeKey: String) throws -> AnalysisJobData?
     func latestTerminalCheckpoint(dedupeKey: String) throws -> [String: JSONValue]?
     func requestCancel(_ id: String) throws -> JobCancelOutcome
     func retry(_ id: String) throws -> Bool
@@ -83,6 +86,20 @@ public extension JobRepository {
 
     func list(includeCheckpoint: Bool) throws -> [AnalysisJobData] {
         try list(status: nil, includeCheckpoint: includeCheckpoint)
+    }
+
+    func get(_ id: String, includeCheckpoint: Bool) throws -> AnalysisJobData? {
+        guard var job = try get(id) else { return nil }
+        if !includeCheckpoint { job.checkpoint = [:] }
+        return job
+    }
+
+    func list(scopeId: String, includeCheckpoint: Bool) throws -> [AnalysisJobData] {
+        try list(status: nil, includeCheckpoint: includeCheckpoint).filter { $0.scopeId == scopeId }
+    }
+
+    func latestJob(dedupeKey: String) throws -> AnalysisJobData? {
+        try list(status: nil, includeCheckpoint: false).first { $0.dedupeKey == dedupeKey }
     }
 
     func recoverStale() throws -> Int {

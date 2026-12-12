@@ -33,7 +33,10 @@ public final class LiveJobAPI: JobAPI {
     // MARK: - JobAPI
 
     public func list(_ filter: JobListFilter) async throws -> [AnalysisJobData] {
-        try jobService.list(includeCheckpoint: filter.includeCheckpoint)
+        if let scopeId = filter.scopeId {
+            return try jobService.list(scopeId: scopeId, includeCheckpoint: filter.includeCheckpoint)
+        }
+        return try jobService.list(includeCheckpoint: filter.includeCheckpoint)
     }
 
     public func cancel(_ jobId: String) async throws -> Bool {
@@ -81,8 +84,7 @@ public final class LiveJobAPI: JobAPI {
         }
         // 竞态：极短任务可能在 addObserver 之前就完成。注册后补一次快照，
         // 已是终态则直接补发 finished 并关流。
-        if let snapshot = try? jobService.list(includeCheckpoint: false)
-            .first(where: { $0.id == job.id }),
+        if let snapshot = try? jobService.jobSnapshot(id: job.id),
            terminalAnalysisJobStatuses.contains(snapshot.status) {
             continuation.yield(.finished(snapshot))
             continuation.finish()

@@ -3,11 +3,9 @@
 //（场景标签闭环：采集 → 写回 → facet / 语义检索 / 图库筛选）。
 //
 // 设计约束（与 50-ai-culling.md Top3 ② 对齐）：
-// - 映射是**确定性纯函数**（labelSet → keyword_path 集合），因此：
-//   预览、写回、撤销三处算出的集合天然一致，不需要额外存批次明细；
+// - 预览与写回共用确定性标签映射；
 // - 幂等：写回前用 photo_keywords 的现有路径做差集，同一张重复跑不会重复加词；
-// - 撤销 = 移除 root 子树下的关键词（`remove: true`），只动这一棵子树，
-//   不碰人工/人脸/相似度来源的关键词；
+// - 撤销只移除已核验的批次新增词，绑定原照片和原物理写入目标；
 // - 写盘仍然走既有的关键词交付链（MetadataService.applyKeywordDelta：
 //   预检 → 入队 → flush → 回读回填 cache），本服务不直接碰 XMP。
 import Foundation
@@ -18,11 +16,13 @@ public enum SemanticKeywordError: Error, Equatable, CustomStringConvertible, Sen
     /// 传入的 photoIds 里有不属于该会话/不存在的照片（跨会话会写错 sidecar，必须拒绝）。
     case unknownPhotoIds
     case invalidRoot(String)
+    case invalidUndo
 
     public var description: String {
         switch self {
         case .unknownPhotoIds: "SEMANTIC_KEYWORD_UNKNOWN_PHOTO"
         case .invalidRoot(let root): "SEMANTIC_KEYWORD_INVALID_ROOT(\(root))"
+        case .invalidUndo: "SEMANTIC_KEYWORD_INVALID_UNDO"
         }
     }
 
@@ -109,6 +109,12 @@ public struct SemanticKeywordService {
     public func plan(_ input: SemanticKeywordPlanInput) throws -> SemanticKeywordPlan {
         let root = try validatedRoot(input.root)
         let scope = try resolvePhotos(sessionId: input.sessionId, photoIds: input.photoIds)
+        return try plan(input, root: root, scope: scope)
+    }
+
+    private func plan(
+        _ input: SemanticKeywordPlanInput, root: String, scope: [String]
+    ) throws -> SemanticKeywordPlan {
         guard !scope.isEmpty else {
             return SemanticKeywordPlan(
                 sessionId: input.sessionId, root: root, items: [],
@@ -119,12 +125,13 @@ public struct SemanticKeywordService {
         let labelsByPhoto = Dictionary(
             rows.map { ($0.photoId, SemanticIndex.decodeLabels($0.labelsJson)) },
             uniquingKeysWith: { first, _ in first })
-        return try Self.buildPlan(
+        let currentByPhoto = try keywords.photoKeywordPaths(photoIds: Array(labelsByPhoto.keys))
+        return Self.buildPlan(
             sessionId: input.sessionId,
             root: root,
             scope: scope,
             labelsByPhoto: labelsByPhoto,
-            currentPaths: { try keywords.photoKeywordPaths(photoId: $0) },
+            currentPaths: { currentByPhoto[$0, default: []] },
             maxLabelsPerPhoto: input.maxLabelsPerPhoto,
             maxItems: input.maxItems,
             semanticsAvailable: !rows.isEmpty)
@@ -180,97 +187,72 @@ public struct SemanticKeywordService {
 
     public func apply(_ input: SemanticKeywordApplyInput) async throws -> SemanticKeywordApplyResult {
         let root = try validatedRoot(input.root)
-        let scope = try resolvePhotos(sessionId: input.sessionId, photoIds: input.photoIds)
-        let batchId = UUID().uuidString
+        let groups: [[String]: [String]]
+        let expectedTargets: [String: String]
+        let scopeCount: Int
         if input.remove {
-            return try await remove(scope: scope, sessionId: input.sessionId, root: root, batchId: batchId)
-        }
-        let plan = try plan(SemanticKeywordPlanInput(
-            sessionId: input.sessionId,
-            photoIds: scope,
-            root: root,
-            maxLabelsPerPhoto: input.maxLabelsPerPhoto))
-        // 同关键词集合的照片合并成一次交付（写盘按 sidecar 分组，逐张调用会重复 flush）。
-        var groups: [String: [String]] = [:]
-        for item in plan.items where !item.keywords.isEmpty {
-            let key = item.keywords.joined(separator: "\u{1F}")
-            groups[key, default: []].append(item.photoId)
-        }
-        var applied = 0
-        var added = 0
-        var failed: [String] = []
-        // E2：这批**实际写到**的照片，随结果返回给 UI 作为撤销 scope（真批级撤销）。
-        var appliedPhotoIds: [String] = []
-        for (key, photoIds) in groups {
-            let keywordList = key.split(separator: "\u{1F}").map(String.init)
-            do {
-                _ = try await metadata.applyKeywordDelta(
-                    photoIds: photoIds, added: keywordList, removed: [])
-                for photoId in photoIds {
-                    // 写盘后回填索引（cache 已回读）；失败只影响 facet 的即时性，
-                    // 不把整批标失败（下一次质量分析/回填会收敛）。
-                    _ = try? indexSync.syncFromCache(photoId: photoId)
-                }
-                applied += photoIds.count
-                added += keywordList.count * photoIds.count
-                appliedPhotoIds.append(contentsOf: photoIds)
-            } catch {
-                failed.append(contentsOf: photoIds)
+            guard let changes = input.changes, !changes.isEmpty else {
+                throw SemanticKeywordError.invalidUndo
             }
+            let ids = changes.map(\.photoId)
+            guard Set(ids).count == ids.count,
+                  input.photoIds.map({ Set($0) == Set(ids) }) ?? true,
+                  changes.allSatisfy({ change in
+                      change.targetPath.hasPrefix("/") && !change.keywords.isEmpty
+                          && change.keywords.allSatisfy { $0.hasPrefix(root + "|") }
+                  }) else {
+                throw SemanticKeywordError.invalidUndo
+            }
+            let photos = try photoRepo.getLookupByIds(ids)
+            guard photos.count == ids.count, photos.allSatisfy({ $0.sessionId == input.sessionId }) else {
+                throw SemanticKeywordError.unknownPhotoIds
+            }
+            groups = Dictionary(grouping: changes, by: { $0.keywords.sorted() }).mapValues { $0.map(\.photoId) }
+            expectedTargets = Dictionary(uniqueKeysWithValues: changes.map { ($0.photoId, $0.targetPath) })
+            scopeCount = ids.count
+        } else {
+            let scope = try resolvePhotos(sessionId: input.sessionId, photoIds: input.photoIds)
+            let plan = try plan(
+                SemanticKeywordPlanInput(sessionId: input.sessionId, root: root,
+                                         maxLabelsPerPhoto: input.maxLabelsPerPhoto),
+                root: root, scope: scope)
+            groups = Dictionary(grouping: plan.items.filter { !$0.keywords.isEmpty },
+                                by: { $0.keywords }).mapValues { $0.map(\.photoId) }
+            expectedTargets = [:]
+            scopeCount = scope.count
         }
-        let skipped = max(0, scope.count - applied - failed.count)
-        return SemanticKeywordApplyResult(
-            sessionId: input.sessionId,
-            appliedPhotos: applied,
-            appliedPhotoIds: appliedPhotoIds.sorted(),
-            skippedPhotos: skipped,
-            keywordsAdded: added,
-            keywordsRemoved: 0,
-            batchId: batchId,
-            failedPhotoIds: failed.sorted())
-    }
 
-    private func remove(
-        scope: [String], sessionId: String, root: String, batchId: String
-    ) async throws -> SemanticKeywordApplyResult {
-        var applied = 0
-        var removed = 0
-        var failed: [String] = []
-        var appliedPhotoIds: [String] = []
-        // 按"要移除的路径集合"分组：同集合照片合并成一次交付（与 apply 对称），
-        // 避免大会话 undo 逐张预检 + flush（P2）。
-        var groups: [String: [String]] = [:]
-        for photoId in scope {
-            let owned = try keywords.photoKeywordPaths(photoId: photoId)
-                .filter { Self.isUnder($0, root: root) }
-            guard !owned.isEmpty else { continue }
-            let key = owned.joined(separator: "\u{1F}")
-            groups[key, default: []].append(photoId)
-        }
-        for (key, photoIds) in groups {
-            let removedPaths = key.split(separator: "\u{1F}").map(String.init)
+        var applied: [String: SemanticKeywordChange] = [:]
+        var failed = Set<String>()
+        for (terms, photoIds) in groups.sorted(by: { $0.key.lexicographicallyPrecedes($1.key) }) {
             do {
-                _ = try await metadata.applyKeywordDelta(
-                    photoIds: photoIds, added: [], removed: removedPaths)
-                for photoId in photoIds {
-                    _ = try? indexSync.syncFromCache(photoId: photoId)
+                let outcome = try await metadata.applySemanticKeywordDelta(
+                    photoIds: photoIds, added: input.remove ? [] : terms,
+                    removed: input.remove ? terms : [], expectedTargets: expectedTargets)
+                failed.formUnion(outcome.failed)
+                for change in outcome.changes {
+                    _ = try? indexSync.syncFromCache(photoId: change.photoId)
+                    applied[change.photoId] = SemanticKeywordChange(
+                        photoId: change.photoId, targetPath: change.targetPath,
+                        keywords: KeywordNormalizer.unique(
+                            (applied[change.photoId]?.keywords ?? []) + change.keywords))
                 }
-                applied += photoIds.count
-                removed += removedPaths.count * photoIds.count
-                appliedPhotoIds.append(contentsOf: photoIds)
             } catch {
-                failed.append(contentsOf: photoIds)
+                failed.formUnion(photoIds)
             }
         }
+        let changes = applied.values.sorted { $0.photoId < $1.photoId }
+        let changedCount = changes.reduce(0) { $0 + $1.keywords.count }
         return SemanticKeywordApplyResult(
-            sessionId: sessionId,
-            appliedPhotos: applied,
-            appliedPhotoIds: appliedPhotoIds.sorted(),
-            skippedPhotos: max(0, scope.count - applied - failed.count),
-            keywordsAdded: 0,
-            keywordsRemoved: removed,
-            batchId: batchId,
-            failedPhotoIds: failed.sorted())
+            sessionId: input.sessionId,
+            appliedPhotos: changes.count,
+            appliedPhotoIds: changes.map(\.photoId),
+            skippedPhotos: max(0, scopeCount - changes.count - failed.count),
+            keywordsAdded: input.remove ? 0 : changedCount,
+            keywordsRemoved: input.remove ? changedCount : 0,
+            batchId: UUID().uuidString,
+            failedPhotoIds: failed.sorted(),
+            changes: changes)
     }
 
     // MARK: - 内部
@@ -287,17 +269,20 @@ public struct SemanticKeywordService {
 
     /// 解析作用域照片：nil = 会话全部可见照片；非 nil = 校验都在同一会话。
     private func resolvePhotos(sessionId: String, photoIds: [String]?) throws -> [String] {
-        let all = try photoRepo.getBySessionProjection(sessionId: sessionId)
-            .filter { $0.status != "missing" }
-            .map(\.id)
-        guard let photoIds else { return all }
+        guard let photoIds else {
+            return try photoRepo.getBySessionProjection(sessionId: sessionId)
+                .filter { $0.status != "missing" && PhotoVisibility.isVisible(archivedAt: $0.archivedAt) }
+                .map(\.id)
+        }
         let requested = Set(photoIds)
         guard !requested.isEmpty else { return [] }
-        let scoped = all.filter { requested.contains($0) }
+        let scoped = try photoRepo.getLookupByIds(Array(requested)).filter {
+            $0.sessionId == sessionId && $0.status != "missing" && PhotoVisibility.isVisible(archivedAt: $0.archivedAt)
+        }
         guard scoped.count == requested.count else {
             // 跨会话/不存在的 id 都在这里拒绝：写错 sidecar 比不写更糟。
             throw SemanticKeywordError.unknownPhotoIds
         }
-        return scoped
+        return scoped.map(\.id).sorted()
     }
 }

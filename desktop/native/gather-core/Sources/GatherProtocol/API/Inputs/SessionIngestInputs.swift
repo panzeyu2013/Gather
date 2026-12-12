@@ -219,6 +219,9 @@ public struct SessionIngestInput: Codable, Sendable, Equatable {
     public let renameTemplate: String
     public let secondDestinationRoot: String?
     public let verifyChecksum: Bool
+    private let requestedMove: Bool?
+    /// Move is explicit. Old requests and saved ingest settings continue to copy.
+    public var moveInsteadOfCopy: Bool { requestedMove == true }
     /// Wave2：跨会话重复的处置策略（缺省 skip，旧载荷解码同样落到 skip）。
     public let duplicatePolicy: IngestDuplicatePolicy
 
@@ -229,7 +232,8 @@ public struct SessionIngestInput: Codable, Sendable, Equatable {
         renameTemplate: String = "{yyyy}/{MM}/{dd}/{orig}-{seq:4}.{ext}",
         secondDestinationRoot: String? = nil,
         verifyChecksum: Bool = true,
-        duplicatePolicy: IngestDuplicatePolicy = .skip
+        duplicatePolicy: IngestDuplicatePolicy = .skip,
+        moveInsteadOfCopy: Bool = false
     ) throws {
         self.sessionId = try APIValidation.nonBlank(sessionId, field: "sessionId", maxLength: 128)
         self.sourcePaths = try APIValidation.nonEmpty(sourcePaths, field: "sourcePaths")
@@ -238,7 +242,8 @@ public struct SessionIngestInput: Codable, Sendable, Equatable {
         self.secondDestinationRoot = try secondDestinationRoot.map {
             try APIValidation.path($0, field: "secondDestinationRoot")
         }
-        self.verifyChecksum = verifyChecksum
+        self.verifyChecksum = moveInsteadOfCopy || verifyChecksum
+        self.requestedMove = moveInsteadOfCopy ? true : nil
         self.duplicatePolicy = duplicatePolicy
     }
 
@@ -253,13 +258,15 @@ public struct SessionIngestInput: Codable, Sendable, Equatable {
             secondDestinationRoot: try container.decodeIfPresent(String.self, forKey: .secondDestinationRoot),
             verifyChecksum: try container.decodeIfPresent(Bool.self, forKey: .verifyChecksum) ?? true,
             duplicatePolicy: try container.decodeIfPresent(
-                IngestDuplicatePolicy.self, forKey: .duplicatePolicy) ?? .skip
+                IngestDuplicatePolicy.self, forKey: .duplicatePolicy) ?? .skip,
+            moveInsteadOfCopy: try container.decodeIfPresent(Bool.self, forKey: .requestedMove) ?? false
         )
     }
 
     private enum CodingKeys: String, CodingKey {
         case sessionId, sourcePaths, destinationRoot, renameTemplate, secondDestinationRoot,
              verifyChecksum, duplicatePolicy
+        case requestedMove = "moveInsteadOfCopy"
     }
 }
 

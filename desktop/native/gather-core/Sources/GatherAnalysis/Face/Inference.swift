@@ -12,17 +12,32 @@
 //   - 批语义与 TS 一致：单张图失败不影响整批（per-image error 记录到
 //     item.error），编码失败计数保留（encodingFailures）；
 //   - 与 face-kw.service 的语义对齐点：
-//       · 输入为 JPEG/PNG 等解码字节（上层已 getPreview 解码，对应
-//         preview.buffer）；
+//       · 生产输入为已按方向摆正的源像素，兼容 ImageIO 可解码字节；
 //       · 每图独立 try（corrupt frame 不拖垮批次）；
 //       · 进度 current: 已处理张数, total: 总张数（face.detect 阶段）；
 //       · 取消检查发生在每张图处理边界（TS 的 signal.aborted 检查点）。
 //   - Vision 无「会话初始化」概念（无模型加载），init 恒成功；provider/
 //     fallbackToOnnx 开关保留在 FaceInferenceConfig 供上层路由。
 
-#if canImport(Vision)
 import Foundation
+#if canImport(Vision)
+import CoreGraphics
 import Vision
+#endif
+
+package enum FaceInferenceInput: Sendable {
+    case encoded(Data)
+    #if canImport(Vision)
+    case orientedPixels(CGImage, cameraRAW: Bool)
+    #endif
+
+    package var encodedData: Data? {
+        if case .encoded(let data) = self { return data }
+        return nil
+    }
+}
+
+#if canImport(Vision)
 
 /// 单张图片的人脸推理结果（对齐 TS FaceInferenceBatchItem）。
 public struct FaceInferenceBatchItem: Equatable, Sendable {
@@ -46,6 +61,7 @@ public struct FaceInferenceBatchItem: Equatable, Sendable {
 /// 排队 + 池化的语义）。
 public actor FaceInferenceEngine {
     private let config: FaceInferenceConfig
+    private let visionBuffers = FaceVisionBuffers()
     /// 服务层注入的嵌入实例（nil = 按 config 自行解析）。
     private let injectedEmbedder: FaceEmbeddingProvider?
 
@@ -67,6 +83,16 @@ public actor FaceInferenceEngine {
         systemFaces: [[SystemFace]]? = nil,
         onProgress: ((current: Int, total: Int)) -> Void = { _ in }
     ) async throws -> [FaceInferenceBatchItem] {
+        try analyzeBatch(inputs: images.map(FaceInferenceInput.encoded),
+                         systemFaces: systemFaces, onProgress: onProgress)
+    }
+
+    package func analyzeBatch(
+        inputs: [FaceInferenceInput],
+        systemFaces: [[SystemFace]]? = nil,
+        isAborted: (@Sendable () -> Bool)? = nil,
+        onProgress: ((current: Int, total: Int)) -> Void = { _ in }
+    ) throws -> [FaceInferenceBatchItem] {
         // 嵌入实例：优先用服务层注入的（与 analysis_signature 同源）；否则按配置解析
         // （空路径 = 内置 Vision 特征；配置了模型却不可加载 → 抛错，绝不静默回退：
         // 混用两套向量空间会让后续所有阈值失去意义且不报错）。
@@ -75,22 +101,21 @@ public actor FaceInferenceEngine {
             modelVersion: config.faceEmbeddingModelVersion
         )
         var results: [FaceInferenceBatchItem] = []
-        results.reserveCapacity(images.count)
-        for (index, image) in images.enumerated() {
+        results.reserveCapacity(inputs.count)
+        for (index, input) in inputs.enumerated() {
             try Task.checkCancellation()
+            if isAborted?() == true { throw CancellationError() }
             let item: FaceInferenceBatchItem
             do {
                 // 用带失败计数的入口：失败数要一路带到服务层（判断"这张照片编码全失败"，
                 // 从而不写 analysis_state、不删旧簇与绑定——见 Encoder.FaceEncodeBatch）。
-                let batch = try FaceEncoder.encodeFacesDetailed(
-                    in: image,
-                    confidenceThreshold: config.confidenceThreshold,
-                    maxDetections: config.maxDetections,
-                    embeddingDim: config.embeddingDim,
-                    embedder: embedder,
-                    nmsThreshold: config.nmsThreshold,
-                    systemFaces: systemFaces?.indices.contains(index) == true ? systemFaces?[index] ?? [] : []
-                )
+                let hints = systemFaces?.indices.contains(index) == true ? systemFaces?[index] ?? [] : []
+                let batch = try autoreleasepool {
+                    try input.encodeFaces(
+                        confidenceThreshold: config.confidenceThreshold, maxDetections: config.maxDetections,
+                        embedder: embedder, nmsThreshold: config.nmsThreshold, systemFaces: hints,
+                        buffers: visionBuffers)
+                }
                 item = FaceInferenceBatchItem(
                     observations: batch.faces, encodingFailures: batch.encodeFailures)
             } catch is CancellationError {
@@ -99,9 +124,40 @@ public actor FaceInferenceEngine {
                 item = FaceInferenceBatchItem(error: "\(error)")
             }
             results.append(item)
-            onProgress((index + 1, images.count))
+            onProgress((index + 1, inputs.count))
         }
         return results
+    }
+}
+
+extension FaceInferenceInput {
+    package static func decodeOrientedPixels(path: String, maxDimension: Int) throws -> Self {
+        if let preview = NikonNEFPreview.image(path: path, maxDimension: maxDimension) {
+            return .orientedPixels(preview, cameraRAW: true)
+        }
+        let (image, source) = try RAWDecoder.imageWithSource(path: path, maxDimension: maxDimension)
+        let ext = (path as NSString).pathExtension
+        return .orientedPixels(image, cameraRAW: RAWDecoder.isCameraRAW(source: source, extension: ext))
+    }
+
+    package func encodeFaces(
+        confidenceThreshold: Double = 0.5, maxDetections: Int = 100,
+        embedder: FaceEmbeddingProvider? = nil, nmsThreshold: Double = 0.4,
+        systemFaces: [SystemFace] = [], buffers: FaceVisionBuffers
+    ) throws -> FaceEncoder.FaceEncodeBatch {
+        let image: CGImage
+        let reuse: FaceVisionBuffers?
+        switch self {
+        case .orientedPixels(let pixels, let cameraRAW):
+            image = pixels
+            reuse = cameraRAW ? buffers : nil
+        case .encoded(let bytes):
+            image = try FaceEncoder.decodeImage(bytes)
+            reuse = nil
+        }
+        return try FaceEncoder.encodeFacesDetailed(
+            in: image, confidenceThreshold: confidenceThreshold, maxDetections: maxDetections,
+            embedder: embedder, nmsThreshold: nmsThreshold, systemFaces: systemFaces, buffers: reuse)
     }
 }
 #endif

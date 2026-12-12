@@ -287,8 +287,9 @@ extension FaceKwService {
             var rejected = Set<String>()
             var rejectsWholeCluster = false
             for member in members {
+                guard let corrections = rejectedByPhoto[member.photoId] else { continue }
                 let bbox = parseBbox(member.bbox)
-                for correction in rejectedByPhoto[member.photoId] ?? []
+                for correction in corrections
                     where FaceIdentityPolicy.overlap(bbox, correction.bbox) >= 0.5 {
                     guard let personId = correction.personId else {
                         // 无 personId 的 rejected（"不是人脸"）整簇不猜（旧行为 continue）。

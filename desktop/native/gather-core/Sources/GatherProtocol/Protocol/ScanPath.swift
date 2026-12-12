@@ -17,14 +17,20 @@ private func lstatBuf() -> stat {
 
 /// 全链路唯一的路径归一化函数族（扫描、导入、Repo 共用）。
 ///
-/// 口径（三步，纯字符串、无系统调用、幂等）：
+/// 口径（三步）：
 ///   1. TSPath.resolve —— 词法绝对化 + 折叠 . / ..；
 ///   2. TSPath.normalize；
 ///   3. 系统前缀折叠 —— /private/var → /var、/private/tmp → /tmp。
 public enum ScanPath {
     /// 全链路唯一的归一化函数（唯一名字，不设别名）。
     public static func canonical(_ path: String) -> String {
-        let resolved = TSPath.normalize(TSPath.resolve(path))
+        var candidate = path
+        if candidate.withUTF8({ isStandardAbsolutePath($0) }) { return candidate }
+
+        var resolved = TSPath.normalize(TSPath.resolve(path))
+        // Foundation can return an NSString-backed path. Transcode it once
+        // before hashing, comparing, and storing it as a Swift path key.
+        resolved.makeContiguousUTF8()
         if resolved == "/private/var" || resolved.hasPrefix("/private/var/") {
             return String(resolved.dropFirst("/private".count))
         }
@@ -32,6 +38,38 @@ public enum ScanPath {
             return String(resolved.dropFirst("/private".count))
         }
         return resolved
+    }
+
+    /// The common absolute path needs no Foundation rewrite. Keep Foundation
+    /// in charge of parent components and filesystem-dependent system aliases.
+    private static func isStandardAbsolutePath(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        let slash = UInt8(ascii: "/")
+        guard bytes.count > 1, bytes[0] == slash,
+              !bytes.starts(with: "/private".utf8),
+              !bytes.starts(with: "/var/automount".utf8)
+        else { return false }
+
+        var start = 1
+        for index in 1..<bytes.count {
+            let byte = bytes[index]
+            if byte == 0 { return false }
+            if byte != slash { continue }
+            guard isRegularComponent(bytes, from: start, to: index) else { return false }
+            start = index + 1
+        }
+        return isRegularComponent(bytes, from: start, to: bytes.count)
+    }
+
+    private static func isRegularComponent(
+        _ bytes: UnsafeBufferPointer<UInt8>, from start: Int, to end: Int
+    ) -> Bool {
+        let dot = UInt8(ascii: ".")
+        switch end - start {
+        case 0: return false
+        case 1: return bytes[start] != dot
+        case 2: return bytes[start] != dot || bytes[start + 1] != dot
+        default: return true
+        }
     }
 
     /// 候选路径是否落在根之内（含根自身）。

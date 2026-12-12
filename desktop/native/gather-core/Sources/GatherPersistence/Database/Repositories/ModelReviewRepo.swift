@@ -12,6 +12,7 @@ public struct ModelReviewInsert: Equatable, Sendable {
     public let warningsJson: String
     public let fingerprint: String
     public let updatedAt: String
+    public let source: PhotoAnalysisSource?
 
     public init(
         photoId: String,
@@ -19,7 +20,8 @@ public struct ModelReviewInsert: Equatable, Sendable {
         resultJson: String,
         warningsJson: String,
         fingerprint: String,
-        updatedAt: String
+        updatedAt: String,
+        source: PhotoAnalysisSource? = nil
     ) {
         self.photoId = photoId
         self.assetFileId = assetFileId
@@ -27,6 +29,7 @@ public struct ModelReviewInsert: Equatable, Sendable {
         self.warningsJson = warningsJson
         self.fingerprint = fingerprint
         self.updatedAt = updatedAt
+        self.source = source
     }
 }
 
@@ -38,29 +41,36 @@ public final class ModelReviewRepo {
         self.connection = connection
     }
 
-    /// 单事务批量写入（与 QualityRepo 的 INSERT OR REPLACE 同形）。
+    /// Publish current inputs together. Return false if the catalog superseded any input.
+    @discardableResult
     public func insertResults(
         _ inserts: [ModelReviewInsert],
         modelId: String,
         modelVersion: String
-    ) throws {
-        guard !inserts.isEmpty else { return }
-        try connection.transaction {
+    ) throws -> Bool {
+        guard !inserts.isEmpty else { return true }
+        return try connection.transaction {
             let statement = try connection.prepare("""
                 INSERT OR REPLACE INTO asset_analysis (
                   photo_id, asset_file_id, analysis_type, result_json, warnings_json,
                   model_id, model_version, input_fingerprint, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                )
+                SELECT p.id, p.asset_file_id, ?, ?, ?, ?, ?, ?, ?, ?
+                FROM photos p WHERE p.id = ? AND p.asset_file_id = ?
+                  AND \(PhotoAnalysisSource.currentPredicate)
                 """)
             let now = nowISOString()
+            var accepted = 0
             for insert in inserts {
-                _ = try statement.run([
-                    .text(insert.photoId), .text(insert.assetFileId), .text(Self.analysisType),
+                accepted += try statement.run([
+                    .text(Self.analysisType),
                     .text(insert.resultJson), .text(insert.warningsJson),
                     .text(modelId), .text(modelVersion), .text(insert.fingerprint),
                     .text(now), .text(insert.updatedAt),
-                ])
+                    .text(insert.photoId), .text(insert.assetFileId),
+                ] + PhotoAnalysisSource.bindings(insert.source))
             }
+            return accepted == inserts.count
         }
     }
 

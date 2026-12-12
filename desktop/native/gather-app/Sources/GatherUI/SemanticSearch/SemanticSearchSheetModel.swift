@@ -48,13 +48,10 @@ final class SemanticSearchSheetModel {
     var isBusy = false
     var error: (any Error)?
     var notice: String?
-    /// 写回后建议的撤销入口是否可用（有写入才显示）。
-    var canUndoWriteback = false
-    /// 上一次"写回"实际落到的照片 id（服务端返回，E2）：撤销时作为 photoIds 回传，
-    /// 让"撤销本批"只清本批写过的照片，而不是整个会话的 AI 场景子树。
-    private(set) var lastWriteScopePhotoIds: [String] = []
-    /// 上一次写回批次的持久化保存时间（Wave4c：从磁盘加载时来自记录；nil = 没写过）。
-    private(set) var lastBatchSavedAt: String?
+    var canUndoWriteback: Bool { !lastWriteScopePhotoIds.isEmpty }
+    var lastWriteScopePhotoIds: [String] { lastWriteBatch?.changes?.map(\.photoId) ?? [] }
+    var lastBatchSavedAt: String? { lastWriteBatch?.savedAt }
+    private var lastWriteBatch: SemanticKeywordBatchRecord?
     /// 撤销 scope 的会话级持久化（重开面板 / 重启 App 后仍可撤销上一次写回）。
     let batchStore: any SemanticKeywordBatchStoring
     private let timestamp: () -> String
@@ -73,11 +70,8 @@ final class SemanticSearchSheetModel {
         self.seedPhotoIds = seedPhotoIds
         self.batchStore = batchStore ?? FileSemanticKeywordBatchStore()
         self.timestamp = timestamp
-        // 启动即恢复上一次写回批次：面板重开/App 重启后"撤销"入口仍可用。
-        if let record = self.batchStore.load(sessionId: sessionId), !record.photoIds.isEmpty {
-            self.lastWriteScopePhotoIds = record.photoIds
-            self.canUndoWriteback = true
-            self.lastBatchSavedAt = record.savedAt
+        if let record = self.batchStore.load(sessionId: sessionId), record.changes?.isEmpty == false {
+            self.lastWriteBatch = record
         }
     }
 
@@ -225,12 +219,9 @@ final class SemanticSearchSheetModel {
     }
 
     /// 写回/撤销（调用方已确认；Confirmed 在调用点构造，API 不得自己补确认）。
-    ///
-    /// 写回 = 会话范围（与预览一致）；撤销 = **上一次写回实际改动的照片集合**（服务端回传
-    /// `appliedPhotoIds`），不再清整个会话的 root 子树（E2 破坏性误删修复）。
     func applyWriteback(_ action: WritebackAction, l10n: L10n) async {
-        let undoScope = lastWriteScopePhotoIds
-        if action == .undo && undoScope.isEmpty {
+        let undoChanges = lastWriteBatch?.changes ?? []
+        if action == .undo && undoChanges.isEmpty {
             notice = l10n("没有可撤销的写回批次（先写回一次）。")
             return
         }
@@ -239,7 +230,8 @@ final class SemanticSearchSheetModel {
                 sessionId: self.sessionId,
                 remove: action == .undo)
             if action == .undo {
-                applyInput.photoIds = undoScope
+                applyInput.photoIds = undoChanges.map(\.photoId)
+                applyInput.changes = undoChanges
             }
             let result = try await self.api.applySemanticKeywords(Confirmed(applyInput))
             // 写回/撤销改的是关键词数据：发 metadata 域事件让已挂载页刷新。
@@ -249,25 +241,32 @@ final class SemanticSearchSheetModel {
             GatherEventCenter.postDomainChange(
                 .culling, sessionId: self.sessionId, origin: "semantic-keywords")
             if action == .undo {
-                self.lastWriteScopePhotoIds = []
-                self.lastBatchSavedAt = nil
-                self.canUndoWriteback = false
-                // 撤销成功（或本批已无可移除词）：持久化批次一并清掉，避免旧入口复活。
-                self.batchStore.clear(sessionId: self.sessionId)
-                self.notice = l10n.format(
-                    "已撤销 %lld 个场景关键词", Int64(result.keywordsRemoved))
-            } else if !result.appliedPhotoIds.isEmpty {
-                // 只有真正写到了照片才更新"上一次写回"：空写不能覆盖上一批的撤销入口。
-                self.lastWriteScopePhotoIds = result.appliedPhotoIds
-                self.canUndoWriteback = true
+                let failed = Set(result.failedPhotoIds)
+                let remaining = undoChanges.filter { failed.contains($0.photoId) }
+                if !remaining.isEmpty, var record = self.lastWriteBatch {
+                    record.photoIds = remaining.map(\.photoId)
+                    record.changes = remaining
+                    self.lastWriteBatch = record
+                    self.batchStore.save(record, sessionId: self.sessionId)
+                    self.notice = l10n.format(
+                        "已撤销 %lld 个场景关键词（%lld 张失败）",
+                        Int64(result.keywordsRemoved), Int64(remaining.count))
+                } else {
+                    self.lastWriteBatch = nil
+                    self.batchStore.clear(sessionId: self.sessionId)
+                    self.notice = l10n.format(
+                        "已撤销 %lld 个场景关键词", Int64(result.keywordsRemoved))
+                }
+            } else if let changes = result.changes, !changes.isEmpty {
                 let record = SemanticKeywordBatchRecord(
-                    photoIds: result.appliedPhotoIds,
+                    photoIds: changes.map(\.photoId),
                     batchId: result.batchId,
                     savedAt: self.timestamp(),
                     keywordsAdded: result.keywordsAdded,
-                    keywordsRemoved: 0)
+                    keywordsRemoved: 0,
+                    changes: changes)
+                self.lastWriteBatch = record
                 self.batchStore.save(record, sessionId: self.sessionId)
-                self.lastBatchSavedAt = record.savedAt
             }
             if action == .write {
                 if result.failedPhotoIds.isEmpty {

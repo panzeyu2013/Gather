@@ -24,6 +24,7 @@ public struct MetadataKeywordWriter: Sendable {
     private let retryFlush: MetadataQueueFlush?
     private let origins: MetadataKeywordOriginRepo?
     private let assetResolver: (any PhotoAssetResolving)?
+    private let writeTarget: (@Sendable (String) -> MetadataTarget)?
 
     public init(
         photoRepo: any PhotoRepository,
@@ -33,7 +34,8 @@ public struct MetadataKeywordWriter: Sendable {
         flushPending: MetadataQueueFlush?,
         retryFlush: MetadataQueueFlush?,
         origins: MetadataKeywordOriginRepo?,
-        assetResolver: (any PhotoAssetResolving)?
+        assetResolver: (any PhotoAssetResolving)?,
+        writeTarget: (@Sendable (String) -> MetadataTarget)? = nil
     ) {
         self.photoRepo = photoRepo
         self.xmpStore = xmp
@@ -43,6 +45,7 @@ public struct MetadataKeywordWriter: Sendable {
         self.retryFlush = retryFlush
         self.origins = origins
         self.assetResolver = assetResolver
+        self.writeTarget = writeTarget
     }
 
     public func sessionId(forPhotoIds photoIds: [String]) throws -> String? {
@@ -237,8 +240,57 @@ public struct MetadataKeywordWriter: Sendable {
         added: [String],
         removed: [String]
     ) async throws -> WritebackResult {
+        try await writeKeywordDelta(
+            photoIds: photoIds, added: added, removed: removed, expectedTargets: nil
+        ).result
+    }
+
+    func applySemanticKeywordDelta(
+        photoIds: [String], added: [String], removed: [String], expectedTargets: [String: String]
+    ) async throws -> (changes: [SemanticKeywordChange], failed: [String]) {
+        let outcome = try await writeKeywordDelta(
+            photoIds: photoIds, added: added, removed: removed, expectedTargets: expectedTargets)
+        var changes: [SemanticKeywordChange] = []
+        var failed = outcome.excluded
+        let excluded = Set(outcome.excluded)
+        let receipts = Dictionary(grouping: outcome.result.keywordReceipts ?? [], by: \.xmpPath)
+        let failedPaths = Set(outcome.result.failedItems.map(\.xmpPath))
+        for target in outcome.targets where !excluded.contains(target.photo.id) {
+            guard let issued = outcome.queued[target.xmpPath] else {
+                continue
+            }
+            if failedPaths.contains(target.xmpPath) {
+                failed.append(contentsOf: target.photoIds)
+            } else if let writeReceipts = receipts[target.xmpPath]?.filter({ $0.revision == issued.revision }),
+                      !writeReceipts.isEmpty {
+                let requested = Set((removed.isEmpty ? issued.added : issued.removed).map(KeywordNormalizer.fold))
+                let terms = writeReceipts.flatMap { removed.isEmpty ? $0.added : $0.removed }
+                let delta = KeywordNormalizer.unique(terms).filter {
+                    requested.contains(KeywordNormalizer.fold($0))
+                }
+                if !delta.isEmpty {
+                    changes.append(SemanticKeywordChange(
+                        photoId: target.photo.id, targetPath: target.xmpPath, keywords: delta))
+                }
+            } else {
+                failed.append(contentsOf: target.photoIds)
+            }
+        }
+        return (changes, failed)
+    }
+
+    private struct KeywordWriteOutcome {
+        var result: WritebackResult
+        var targets: [KeywordTarget] = []
+        var queued: [String: WritebackKeywordReceipt] = [:]
+        var excluded: [String] = []
+    }
+
+    private func writeKeywordDelta(
+        photoIds: [String], added: [String], removed: [String], expectedTargets: [String: String]?
+    ) async throws -> KeywordWriteOutcome {
         let photos = try photoRepo.getLookupByIds(photoIds)
-        guard !photos.isEmpty else { return emptyKeywordResult() }
+        guard !photos.isEmpty else { return KeywordWriteOutcome(result: emptyKeywordResult()) }
         guard Set(photoIds).count == photoIds.count else {
             throw GatherError.invalidParameter(field: "photoIds", reason: "must be unique")
         }
@@ -252,13 +304,32 @@ public struct MetadataKeywordWriter: Sendable {
             throw GatherError.invalidParameter(
                 field: "photoIds", reason: "must belong to one session")
         }
+        var outcome = KeywordWriteOutcome(result: emptyKeywordResult())
+        let targets: [KeywordTarget]
+        if let expectedTargets {
+            let candidates = try keywordTargets(photos.filter {
+                PhotoVisibility.isVisible(archivedAt: $0.archivedAt) && $0.status != "missing"
+            })
+            targets = candidates.filter { target in
+                target.photoIds.allSatisfy { id in
+                    expectedTargets[id].map { $0 == target.xmpPath } ?? true
+                }
+            }
+            let eligible = Set(targets.flatMap(\.photoIds))
+            outcome.excluded = photoIds.filter { !eligible.contains($0) }
+            guard !targets.isEmpty else { return outcome }
+        } else {
+            targets = try keywordTargets(photos)
+        }
+        outcome.targets = targets
         // 全量预检：任一 target 因来源保护/读取失败不可写时，先整体拒绝。
         // 预览面同时提供结构化阻断信息与盘上快照，避免二次读盘/字符串解析。
         var snapshots: [String: [String]] = [:]
         var ownedByXmp: [String: [String: Set<MetadataMutationSource>]] = [:]
         if !removed.isEmpty {
             let preflight = try await keywordPreview(
-                photoIds: photoIds, added: added, removed: removed, conflictedXmpPaths: [])
+                photoIds: targets.flatMap(\.photoIds), added: added, removed: removed,
+                conflictedXmpPaths: [])
             for item in preflight.preview.items {
                 if let before = item.preview?.before.keywords {
                     snapshots[item.photoId] = before
@@ -278,21 +349,27 @@ public struct MetadataKeywordWriter: Sendable {
             }
             ownedByXmp = preflight.ownedByXmp
         }
-        let targets = try keywordTargets(photos)
         for target in targets {
             // RAW/JPEG 共享 sidecar：每个 sidecar 只入队一次（首张照片作为 item 身份）。
-            _ = try await mutations.queueKeywordDelta(
-                sessionId: target.photo.sessionId,
-                photoId: target.photo.id,
-                added: added,
-                removed: removed,
-                owned: ownedByXmp[target.xmpPath] ?? [:],
-                existingKeywords: snapshots[target.photo.id]
-            )
+            let currentKeywords = snapshots[target.photo.id]
+            let owned = ownedByXmp[target.xmpPath] ?? [:]
+            guard expectedTargets != nil else {
+                _ = try await mutations.queueKeywordDelta(
+                    sessionId: target.photo.sessionId, photoId: target.photo.id,
+                    added: added, removed: removed, owned: owned, existingKeywords: currentKeywords)
+                continue
+            }
+            do {
+                outcome.queued[target.xmpPath] = try await mutations.queueScopedKeywordDelta(
+                    photo: target.photo, expectedTarget: target.xmpPath, added: added, removed: removed,
+                    owned: owned, existingKeywords: currentKeywords)
+            } catch {
+                outcome.excluded.append(contentsOf: target.photoIds)
+            }
         }
         // 没有新入队也必须 flush：上一次入队可能停在 pending/failed，
         // 否则第二次“确认写入”会拿 0/0 当成功并清掉草稿、丢失重试入口。
-        guard let flushPending else { return emptyKeywordResult() }
+        guard let flushPending else { return outcome }
         let result = try await flushPending(sid)
         // 写后回读并回填 cache（读不到保留旧 cache，不拿空值覆盖）。
         // 同一 sidecar 可能还有不在本次请求里的兄弟变体（只选 RAW 写词时 JPEG 不在
@@ -300,7 +377,8 @@ public struct MetadataKeywordWriter: Sendable {
         var siblingIds: [String: [String]] = [:]
         do {
             for row in try photoRepo.getBySessionProjection(sessionId: sid) {
-                let xmpPath = TSPath.normalize(TSPath.xmpSidecarPath(row.filepath))
+                let xmpPath = TSPath.normalize(
+                    writeTarget?(row.filepath).writePath ?? TSPath.xmpSidecarPath(row.filepath))
                 siblingIds[xmpPath, default: []].append(row.id)
             }
         } catch {
@@ -317,7 +395,8 @@ public struct MetadataKeywordWriter: Sendable {
                 continue
             }
         }
-        return result
+        outcome.result = result
+        return outcome
     }
 
     public func retryKeywordWriteback(sessionId: String) async throws -> WritebackResult {
@@ -381,7 +460,8 @@ public struct MetadataKeywordWriter: Sendable {
         for photo in photos {
             let asset = resolved[photo.id]
             let filepath = asset?.filepath ?? photo.filepath
-            let xmpPath = TSPath.normalize(asset?.xmpPath ?? TSPath.xmpSidecarPath(filepath))
+            let xmpPath = TSPath.normalize(
+                writeTarget?(filepath).writePath ?? asset?.xmpPath ?? TSPath.xmpSidecarPath(filepath))
             if first[xmpPath] == nil {
                 order.append(xmpPath)
                 first[xmpPath] = (photo, filepath)

@@ -153,6 +153,7 @@ public final class MetadataLifecycleRepo: Sendable {
             FROM deliveries d
             WHERE d.status = 'synced'
               AND d.updated_at < ?
+              AND (d.backup_path <> '' OR d.original_target_absent = 1)
               AND NOT EXISTS (
                 SELECT 1 FROM delivery_intents i
                 WHERE i.xmp_path = d.xmp_path AND i.phase <> 'applied'
@@ -275,6 +276,16 @@ public final class MetadataLifecycleRepo: Sendable {
             """).query().compactMap { row -> String? in
                 guard let path = row[0].textValue, !path.isEmpty else { return nil }
                 return TSPath.normalize(path)
+            })
+    }
+
+    public func backupTargetsRequiringReview() throws -> Set<String> {
+        Set(try connection.prepare("""
+            SELECT xmp_path FROM deliveries
+            WHERE backup_path = '' AND original_target_absent = 0
+              AND status IN ('writing', 'written', 'synced', 'failed', 'conflict')
+            """).query().compactMap { row in
+                row[0].textValue.map { XMPBackupNaming.fold(TSPath.normalize($0)) }
             })
     }
 

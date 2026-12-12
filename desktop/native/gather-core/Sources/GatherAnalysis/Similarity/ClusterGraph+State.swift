@@ -98,7 +98,7 @@ public struct ClusterWorkspace: Sendable, Equatable {
 public struct ClusterGraphOutcome: Sendable, Equatable {
     public let result: ClusterResult
     public let state: ClusterState?
-    /// 本次是否走了 streaming 回退；供测试/诊断观察分支选择。
+    /// 全量哈希图是否超过位集规模门槛，供测试与诊断使用。
     public let usedStreaming: Bool
 
     public init(result: ClusterResult, state: ClusterState?, usedStreaming: Bool = false) {
@@ -135,7 +135,25 @@ public enum ClusterStateVersioning {
 
     /// 状态内容摘要（规范序，与行序/输入序无关；FNV-1a 64 十六进制）。
     public static func stateDigest(_ state: ClusterState) -> String {
-        fingerprint(canonicalText(state))
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for component in canonicalComponents(state) {
+            append(UInt8(ascii: "c"), to: &hash)
+            for photoId in component { appendField(photoId, to: &hash) }
+            append(UInt8(ascii: ";"), to: &hash)
+        }
+        for group in canonicalGroups(state) {
+            append(UInt8(ascii: "g"), to: &hash)
+            for photoId in group { appendField(photoId, to: &hash) }
+            append(UInt8(ascii: ";"), to: &hash)
+        }
+        for (photoId, value) in state.hashes.sorted(by: { $0.key < $1.key }) {
+            append(UInt8(ascii: "h"), to: &hash)
+            appendField(photoId, to: &hash)
+            appendField(value, to: &hash)
+            append(UInt8(ascii: ";"), to: &hash)
+        }
+        let raw = String(hash, radix: 16)
+        return "fnv1a64:" + String(repeating: "0", count: 16 - raw.count) + raw
     }
 
     /// 规范序分量：成员按 photoId 升序，分量按首成员升序（忽略空分量）。
@@ -157,42 +175,16 @@ public enum ClusterStateVersioning {
             .sorted { left, right in left[0] < right[0] }
     }
 
-    /// 无歧义的规范文本：长度前缀编码，避免分隔符出现在 id 中造成摘要碰撞。
-    private static func canonicalText(_ state: ClusterState) -> String {
-        var text = ""
-        for component in canonicalComponents(state) {
-            text += "c"
-            for photoId in component { appendField(photoId, to: &text) }
-            text += ";"
-        }
-        for group in canonicalGroups(state) {
-            text += "g"
-            for photoId in group { appendField(photoId, to: &text) }
-            text += ";"
-        }
-        for (photoId, hash) in state.hashes.sorted(by: { left, right in left.key < right.key }) {
-            text += "h"
-            appendField(photoId, to: &text)
-            appendField(hash, to: &text)
-            text += ";"
-        }
-        return text
+    /// Hash the existing length-prefixed UTF-8 format without building one large String.
+    private static func appendField(_ value: String, to hash: inout UInt64) {
+        let bytes = value.utf8
+        for byte in String(bytes.count).utf8 { append(byte, to: &hash) }
+        append(UInt8(ascii: ":"), to: &hash)
+        for byte in bytes { append(byte, to: &hash) }
     }
 
-    private static func appendField(_ value: String, to text: inout String) {
-        text += String(value.utf8.count)
-        text += ":"
-        text += value
-    }
-
-    private static func fingerprint(_ text: String) -> String {
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in text.utf8 {
-            hash ^= UInt64(byte)
-            hash = hash &* 0x0000_0100_0000_01B3
-        }
-        let raw = String(hash, radix: 16)
-        return "fnv1a64:" + String(repeating: "0", count: max(0, 16 - raw.count)) + raw
+    private static func append(_ byte: UInt8, to hash: inout UInt64) {
+        hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01B3
     }
 }
 

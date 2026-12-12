@@ -69,50 +69,36 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
 
 - `scripts/test.sh` 只做编排：core 中 `LoggerTests` / `TraceLoggingTests` /
   `LogFileSinkTests` / `ReadPoolTests` 改动进程级日志或慢事务阈值，脚本自动扫描后放进
-  第二遍串行跑（`--skip-build`）；其余并行，app 也并行。`scripts/test.sh` 与 CI 共用
+  第二遍串行跑（`--skip-build`）。其余默认并行，`--no-parallel` 则单次串行运行整包。`scripts/test.sh` 与 CI 共用
   `scripts/run-swift-tests.sh` 的参数/日志/看门狗口径（拒绝本地绿、CI 红）。
 - `test.sh all` **默认两个包并行**（core ∥ app，各自 `.build`；总墙钟 ≈ max(core, app) + 督导开销，
   实测 14.2–14.4 s → 11.4–11.7 s）。回退串行：`GATHER_TEST_SERIAL_PACKAGES=1`（或 `--no-parallel`）。
   两包同时在跑时 `GATHER_TEST_TEMP_MULTIPROCESS=1` 会让 `TempHygiene` 的退出清理只删本进程登记项，
   避免先退出的包误删另一包正在用的临时目录；未登记残留由 `test.sh` 的 EXIT trap 兜底。
 - 单例或共享状态排障用 `./scripts/test.sh <core|app> --no-parallel`（或 `TEST_SERIAL=1`），不必记两套命令。
-- **默认跑在一次性内存卷里**（2026-12-08 起，参考 dsh-chamber 的 `scripts/lib/test-ram.mjs`）：
-  `scripts/test.sh` / `scripts/run-swift-tests.sh` / `scripts/test-shard.sh` / `scripts/profile-tests.sh`
-  （手工验收入口 `scripts/validation/run-v1-fixtures.sh` 同口径）先把入口整体交给 `scripts/lib/test_ram.py` 督导——macOS 上建一块 APFS 内存盘（默认 256 MiB），把
-  `$TMPDIR` / `TMP` / `TEMP`、`CLANG_MODULE_CACHE_PATH` 与 `GATHER_TEMP_ROOT` 指进去；正常退出与
-  Ctrl-C 都会强制 detach（最多重试 5 次），因此本轮**一次性写入面**
-  （clang 模块缓存、测试临时目录、跨进程锁/导出钩子/打印预览等运行时临时文件）零落盘、零残留。
-  模型编译缓存**固定落 `.build/gather-model-cache`**（跨轮复用）：CoreML 每编译一次会把约 37 MB
-  e5rt 图缓存写到 `~/Library/Caches/swiftpm-testing-helper`（卷外），卷内缓存每轮冷 = 每轮重编译；
-  固定磁盘后只写一次（详见 docs/design/coreml-cache-analysis-2026-12-08.md）。
-  `GATHER_TEMP_ROOT` 是 2026-12-08 补的口子：macOS Foundation 的 `FileManager.default.temporaryDirectory`
-  不读 `TMPDIR`（恒为 `/var/folders/.../T`），所以生产与测试统一走 `GatherProtocol.TemporaryPaths.directory()`
-  （测试侧再包一层 `GatherTestSupport.testTempRoot()`；已迁移 152 处测试调用与 5 处生产临时路径），
-  `/var/folders` 下的写入因此也进卷。仍不可重定向的：CoreML/Espresso 图缓存
-  （`~/Library/Caches/swiftpm-testing-helper`）、UserDefaults plist、AppKit 系统缓存。Gather 受控的
-  临时路径（测试临时目录 + `TemporaryPaths`）零落盘；工具链 scratch 与 CoreML 仍会写系统盘。
-  CI 的 gather-core/gather-app 默认设 `GATHER_TEST_RAM=0`（runner 磁盘一次性、收益≈0，且 hosted
-  runner 的 hdiutil 权限未验证）；本地默认开卷，CI 需要复现内存卷时改回 `1`。细则：
-  - 回退：`GATHER_TEST_RAM=0 ./scripts/test.sh core`（整轮走真实 `$TMPDIR`）。
-  - 扩容：`GATHER_TEST_RAM_MIB=1024 ./scripts/test.sh core`（必须为正整数且小于物理内存；并行套件
-    报 ENOSPC 时调大）。
-  - 构建产物（两个包的 `.build`）**固定留磁盘**：完整构建/全量重建永不进内存卷（256 MiB 也装不下
-    1 GB 级构建；增量构建的写入远小于全量重建）。督导器只搬一次性写入面。
-  - 只打印/只清理不建卷：`--clean-temp`、`--help`、`--dry-run`、`--self-test`。
-  - 自测：`python3 scripts/lib/test_ram.py --self-test`（32 项断言：解析/校验/继承负样本/信号退出码/采样线程/构建不注入卷/临时根注入/模型缓存不注入卷；不建卷；已在 Python 3.9.6 与 3.14.5 验证）。
-  - 峰值：督导器每次退出打印 `[test-ram] peak X MiB / Y MiB（Z%）`。实测（2026-12-08，18 核
-    M 系列）：core 全量 38–72 MiB、app 2–34 MiB、`test.sh all` 13–70 MiB——默认 256 MiB 下约
-    15–28% / 1–14% / 5–28%，仍有 3–4× 余量；峰值 ≥80% 时督导器自动提示扩容。
-  - 失败日志：内存卷会随督导卸载，缺省日志（`test.sh` 的 TEST_LOG 缺省、`run-swift-tests.sh` 无
-    `RUNNER_TEMP`、`test-shard.sh` 失败保留、`profile-tests.sh` 保留现场）统一落
-    `$ROOT/.gather/{test-logs,shard-logs,profile-logs}/`（已 gitignore），失败后仍可复核。
-    `test.sh all` 并行时显式 `TEST_LOG` 会派生 `<name>-core.log` / `<name>-app.log`；
-    非督导（`GATHER_TEST_RAM=0`）并行会在两包退出后兜底一次系统 temp/plist 清理；该兜底会扫
-    共享系统 temp，同机并发非督导 run 不推荐（可能互删，需串行或改用内存卷）。
-  - 残留恢复（SIGKILL 等无法清理时）：`hdiutil info | grep GatherTests` 找设备后
+- **一次性测试文件默认使用内存卷**。本地和 CI 的 Swift 测试入口复用 `scripts/lib/test_ram.py`。
+  它在 macOS 上创建 256 MiB 的 APFS RAM 卷并隐藏挂载，向子进程传递
+  `TMPDIR`、`TMP`、`TEMP` 和 `GATHER_TEMP_ROOT`。嵌套入口复用当前卷。
+  `TemporaryPaths.directory()` 和 `GatherTestSupport.testTempRoot()` 使用
+  `GATHER_TEMP_ROOT`，使临时 SQLite、夹具、导出和预览文件进入该卷。
+  进程组退出后督导器卸载卷，并打印峰值用量。Ctrl-C 会传给受督导的整个进程组。
+  直接调用 `swift test` 时使用当前进程的临时目录配置。
+  - SwiftPM 构建产物、覆盖率产物、Clang 模块和编译过的模型保存在磁盘，可跨轮复用。
+    两处共享缓存默认使用 `.build/clang-module-cache` 和 `.build/gather-model-cache`，
+    可分别用 `CLANG_MODULE_CACHE_PATH` 和 `GATHER_MODEL_CACHE_DIR` 覆盖。
+    Core ML、UserDefaults 和 AppKit 管理的系统缓存仍可能写系统盘。
+  - `GATHER_TEST_RAM=0 ./scripts/test.sh core` 可使用系统临时目录。
+    `GATHER_TEST_RAM_MIB=1024` 可调整容量，值须为小于物理内存的正整数。
+    `--clean-temp`、`--help`、`--dry-run` 和 `--self-test` 不建卷。
+  - `run-swift-tests.sh` 默认在卷上写本轮日志，失败时复制到 CI 的 `$RUNNER_TEMP`
+    或本地的 `.gather/test-logs/`。显式 `TEST_LOG` 仍保存完整日志。`test.sh all`
+    并行时会为该路径派生 `<name>-core.log` 和 `<name>-app.log`。
+    分片和剖析工具在失败时分别保留原始文件到 `.gather/shard-logs/` 和 `.gather/profile-logs/`。
+  - `python3 scripts/lib/test_ram.py --self-test` 验证设备解析、挂载校验、嵌套继承和退出路径。
+    督导器被强制终止后，可先用 `hdiutil info` 核对残留卷和设备，再对对应设备运行
     `hdiutil detach <device> -force`。
 - **CI 与本地共用同一个测试执行器**：CI 两步只调 `scripts/run-swift-tests.sh core|app`（固定串行 +
-  `--explicit-target-dependency-import-check error` + 日志落盘 + 20 分钟看门狗 + 失败摘要）；
+  `--explicit-target-dependency-import-check error` + 20 分钟看门狗 + 失败摘要）；
   `scripts/test.sh` 复用同一套 env 口径。CI 串行的原因：macOS runner 只有 3–4 vCPU，进程内
   并行 + 阻塞型锁会耗尽协作线程池（2026-10-29 复盘见 ci.yml Core tests 步骤注释）。`warnings`
   （Sources `-warnings-as-errors`，2026-12-08 从测试 job 拆出）、gather-core / gather-app 三个 job
@@ -132,8 +118,11 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
 - **性能剖析（macOS）**：`scripts/profile-tests.sh core|app [--parallel] [--top N]` 跑一次
   `swift test`，同时采集 `/usr/bin/time -l`（real/user/sys/max RSS）与 Swift Testing 事件流，
   输出每测试耗时 Top N、按 suite 聚合耗时与总耗时/RSS；`PROFILE_KEEP=1` 保留现场。
+  `./scripts/profile-tests.sh core --coverage` 同时输出按模块统计的生产源码行覆盖率及盲区。
+  默认使用独立的 `.build/coverage-core` 或 `.build/coverage-app`，保留普通的增量构建缓存。
+  覆盖率以当前测试二进制纳入的生产源码为分母，Core 和 App 的报告各自独立。
   分片：`scripts/test-shard.sh core|app <N>` 按顶层 @Suite/@Test 单元轮转生成 `--filter`，
-  每片串行执行并汇总耗时（用于大套件拆分与 CI 并行评估）。两个工具在 Linux 只支持
+  每片串行执行，后续分片复用首片构建并汇总耗时。两个工具在 Linux 只支持
   `--dry-run/--self-test`（参数装配与解析器/分片器负样本自测），真实剖析需 macOS。
   CI 通过 `TEST_EVENT_STREAM=<path>` 可让 `scripts/run-swift-tests.sh` 产出事件流（默认关闭）；
   `scripts/audit-test-costs.py`（report-only，非门禁）静态扫描测试成本代理（真实库打开/临时

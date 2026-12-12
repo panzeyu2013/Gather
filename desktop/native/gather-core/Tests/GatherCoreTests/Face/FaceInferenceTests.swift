@@ -166,6 +166,13 @@ struct FaceInferenceTests {
         func embed(alignedFace: CGImage) throws -> [Double] { [1, 0, 0, 0] }
     }
 
+    @Test func inferenceChecksAbortAfterEnteringTheWorker() async {
+        let engine = FaceInferenceEngine(embedder: NoopEmbedder())
+        await #expect(throws: CancellationError.self) {
+            _ = try await engine.analyzeBatch(inputs: [.encoded(Data())], isAborted: { true })
+        }
+    }
+
     // skip-owner: face-model
     // 到期：2027-06-30
     // 原因：构造 500 张图验证 Vision 批处理取消，属手动集成档。

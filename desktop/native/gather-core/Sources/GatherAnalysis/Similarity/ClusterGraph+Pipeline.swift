@@ -32,7 +32,12 @@ public enum ClusterGraphPipeline {
         let table = try HashGraphTable(hashes: entries.map { entry in entry.hash })
         var workspace = ClusterWorkspace(nodeCount: entries.count)
 
-        if entries.count <= maxBitsetEntries {
+        if !entries.isEmpty, threshold >= table.pairDistanceUpperBound {
+            let component = Array(entries.indices)
+            workspace.setComponents([component])
+            if entries.count >= minGroupSize { workspace.setGroups([component]) }
+            onProgress?(entries.count, entries.count)
+        } else if entries.count <= maxBitsetEntries {
             let graph = HashNeighborhoodGraph(
                 table: table, threshold: threshold, onProgress: onProgress)
             _ = DegreeGatedBFS.components(of: graph, into: &workspace)
@@ -76,14 +81,23 @@ public enum ClusterGraphPipeline {
         guard !entries.isEmpty else { return empty }
 
         let ids = entries.map { entry in entry.photoId }
-        let unique = Array(Set(thresholds)).sorted()
         let table = try HashGraphTable(hashes: entries.map { entry in entry.hash })
+        let unique = Set(thresholds).sorted()
+        let unresolved = Array(unique.prefix { $0 < table.pairDistanceUpperBound })
         var byThreshold: [Int: ClusterResult] = [:]
+        if unresolved.count < unique.count {
+            let complete = ids.count >= minGroupSize
+                ? ClusterResult(groups: [ids], ungrouped: [])
+                : ClusterResult(groups: [], ungrouped: ids)
+            for tier in unique.dropFirst(unresolved.count) { byThreshold[tier] = complete }
+        }
 
-        if entries.count <= maxBitsetEntries {
+        if unresolved.isEmpty {
+            onProgress?(entries.count, entries.count)
+        } else if entries.count <= maxBitsetEntries {
             let graph = MultiThresholdHashGraph(
-                table: table, thresholds: unique, onProgress: onProgress)
-            for (index, tier) in unique.enumerated() {
+                table: table, thresholds: unresolved, onProgress: onProgress)
+            for (index, tier) in unresolved.enumerated() {
                 let groups = DegreeGatedBFS.groups(
                     of: graph.tierGraph(at: index), minGroupSize: minGroupSize)
                 byThreshold[tier] = result(from: groups, ids: ids)
@@ -92,8 +106,8 @@ public enum ClusterGraphPipeline {
             // A normal precompute has up to four tiers. Bound working memory
             // for callers supplying a larger threshold list.
             let batchSize = 4
-            for start in stride(from: 0, to: unique.count, by: batchSize) {
-                let batch = Array(unique[start..<min(start + batchSize, unique.count)])
+            for start in stride(from: 0, to: unresolved.count, by: batchSize) {
+                let batch = Array(unresolved[start..<min(start + batchSize, unresolved.count)])
                 let summaries = table.streamingSummaries(
                     thresholds: batch, onProgress: start == 0 ? onProgress : nil)
                 for (tier, summary) in zip(batch, summaries.tiers) {

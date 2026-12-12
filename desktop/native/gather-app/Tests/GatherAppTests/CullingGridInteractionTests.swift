@@ -30,6 +30,47 @@ private func makeCullingVMWithStub() -> (vm: CullingViewModel, api: B8CullingAPI
 @MainActor
 @Suite("G0 网格交互")
 struct CullingGridInteractionTests {
+    @Test("Semantic jump makes one anchored request, then continues with the returned cursor")
+    func semanticJumpUsesAnchoredPageAndContinuesForward() async {
+        let (vm, api) = makeCullingVMWithStub()
+        vm.page = CullingPage(assets: [b8CullingAsset("first")], total: 50_000)
+        vm.currentPhotoId = "first"
+        vm.scopeMode = .filtered
+        vm.filterState.rating = 4
+        let cursor = CullingPageCursor(sort: .importOrder, rowId: 40_001)
+        api.pageResult = CullingPage(
+            assets: [b8CullingAsset("raw-anchor"), b8CullingAsset("after")],
+            total: 50_000, nextCursor: cursor, startRepresentativeId: "raw-anchor")
+        #expect(await vm.locateSemanticHit("jpeg-variant") == .located)
+        #expect(api.pageQueries.map(\.startAtPhotoId) == ["jpeg-variant"])
+        #expect(api.pageQueries.last?.filters?.ratings == [4])
+        #expect(vm.currentPhotoId == "raw-anchor")
+        #expect(vm.selectedPhotoIds == ["raw-anchor"])
+        #expect(vm.gridWindowStartPhotoId == "jpeg-variant")
+        api.pageResult = CullingPage(assets: [b8CullingAsset("next")], total: 50_000)
+        await vm.loadMore()
+        #expect(api.pageQueries.last?.cursor == cursor)
+        #expect(api.pageQueries.last?.startAtPhotoId == nil)
+        #expect(vm.page?.assets.map(\.photo.id) == ["raw-anchor", "after", "next"])
+        api.pageResult = CullingPage(assets: [b8CullingAsset("first")], total: 50_000)
+        await vm.returnToGridStart()
+        #expect(vm.gridWindowStartPhotoId == nil)
+        #expect(vm.currentPhotoId == "first")
+    }
+
+    @Test("An unavailable hit leaves the current selection and page in place")
+    func missingSemanticResultDoesNotSelectFallback() async {
+        let (vm, api) = makeCullingVMWithStub()
+        vm.page = CullingPage(assets: [b8CullingAsset("selected")], total: 1)
+        vm.currentPhotoId = "selected"
+        vm.selectedPhotoIds = ["selected"]
+        api.pageResult = CullingPage(assets: [b8CullingAsset("wrong-page")], total: 1)
+        #expect(await vm.locateSemanticHit("missing") == .outsideScope)
+        #expect(vm.currentAsset?.photo.id == "selected")
+        #expect(vm.selectedPhotoIds == ["selected"])
+        #expect(vm.gridWindowStartPhotoId == nil)
+    }
+
     @Test("键盘映射：评分/决策/色标/全选")
     func keyMapper() {
         #expect(CullingGridKeyMapper.action(characters: "0", command: false, option: false) == .rating(0))

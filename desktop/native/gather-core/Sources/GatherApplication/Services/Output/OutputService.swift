@@ -78,6 +78,7 @@ public final class OutputService: @unchecked Sendable {
         isCancelled: () -> Bool = { false },
         resume: [String: OutputRecipeResume] = [:],
         onRecipeResume: ((String, OutputRecipeResume) -> Void)? = nil,
+        persistRecipeResume: ((String, OutputRecipeResume) throws -> Void)? = nil,
         onProgress: ((OutputProgress) -> Void)? = nil
     ) throws -> OutputRunSummary {
         guard !input.recipes.isEmpty else { throw OutputServiceError.noRecipes }
@@ -85,8 +86,9 @@ public final class OutputService: @unchecked Sendable {
               input.destinationRoot.hasPrefix("/") else {
             throw OutputServiceError.invalidRoot(input.destinationRoot)
         }
-        let root = URL(fileURLWithPath: input.destinationRoot).standardizedFileURL
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let requestedRoot = URL(fileURLWithPath: input.destinationRoot).standardizedFileURL
+        try FileManager.default.createDirectory(at: requestedRoot, withIntermediateDirectories: true)
+        let root = URL(fileURLWithPath: try MoveJournal.canonicalPath(requestedRoot.path), isDirectory: true)
         let runId = runId ?? UUID().uuidString.lowercased()
         let createdAt = ISO8601DateFormatter().string(from: Date())
         let destinations = try resolveDestinations(
@@ -134,36 +136,57 @@ public final class OutputService: @unchecked Sendable {
                 // 不能作为死字段：否则批量交付默认 includeXmp=false 会丢 caption/关键词。
                 includeXmp: recipe.includeXmp || recipe.includeMetadata,
                 destination: destination)
-            var exported = 0
-            var failed = 0
-            var skipped = 0
-            var errors: [String] = []
-            // 产物清单由 execute 回调给出：不再另建一份计划（两份计划会漂移，
-            // 且每张照片多两次 stat）。续跑跳过但文件仍在的也回调，保证画廊完整。
+            var recipeResult = OutputRecipeResult(
+                recipeId: recipe.id, name: recipe.name, destination: destination,
+                exported: 0, failed: 0, skipped: 0)
             var written: [(photoId: String, url: URL, name: String)] = []
-            // 指纹 = 配方参数（不含 artifacts）+ 范围 + 源内容摘要。
-            // 源摘要复用单导出路径的 deliveryFingerprint（含 checksum/size/mtime/命名/sidecar 版本），
-            // 否则「改了源片再交付」会因 completedPhotoIds 命中而整批跳过、manifest 谎报成功。
-            let sourceDigest = (try? exportService.deliveryFingerprint(
-                sessionId: input.sessionId, options: options)) ?? ""
+            var artifactFiles: [OutputFileEntry] = []
+            // Register the current recipe even when building a derived artifact
+            // is interrupted. Photos were already installed at this point.
+            defer {
+                recipeResult.files = written.compactMap { output in
+                    guard FileManager.default.fileExists(atPath: output.url.path) else { return nil }
+                    return Self.fileEntry(at: output.url, name: output.name)
+                } + artifactFiles
+                if didCancel { recipeResult.errors.append("cancelled") }
+                results.append(recipeResult)
+            }
+
+            let sourceDigest = try? exportService.deliveryFingerprint(
+                sessionId: input.sessionId, options: options, namingDate: Date(timeIntervalSince1970: 0))
             let recipeFingerprint = Self.recipeFingerprint(
-                recipe: recipe, scope: input.scope, sourceDigest: sourceDigest)
-            // 参数变更后旧完成清单不可复用（否则会跳过“旧参数产物”并在 manifest 里谎报成功）。
-            let seed = resume[recipe.id].flatMap {
-                $0.recipeFingerprint == recipeFingerprint ? $0 : nil
+                recipe: recipe, scope: input.scope, sourceDigest: sourceDigest ?? "")
+            let seed = resume[recipe.id].flatMap { previous -> OutputRecipeResume? in
+                guard sourceDigest != nil else { return nil }
+                if previous.recipeFingerprint == recipeFingerprint { return previous }
+                // Older checkpoints included the current naming date. Accept
+                // them only if their original fingerprint still matches.
+                guard previous.publicationID == nil,
+                      let legacy = try? exportService.deliveryFingerprint(
+                          sessionId: input.sessionId, options: options),
+                      previous.recipeFingerprint == Self.recipeFingerprint(
+                          recipe: recipe, scope: input.scope, sourceDigest: legacy)
+                else { return nil }
+                return previous
             }
             let accumulator = OutputResumeAccumulator(
-                recipeId: recipe.id,
-                seed: seed,
-                recipeFingerprint: recipeFingerprint,
-                emit: { recipeId, state in onRecipeResume?(recipeId, state) })
+                recipeId: recipe.id, seed: seed, recipeFingerprint: recipeFingerprint,
+                publicationID: seed?.publicationID ?? runId + ":" + recipeFingerprint,
+                emit: onRecipeResume)
+            let persist: (() throws -> Void)? = persistRecipeResume.map { save in
+                { try save(recipe.id, accumulator.snapshot()) }
+            }
             let resumeState = NativeExportResumeState(
                 destinations: accumulator.destinations,
                 completedPhotoIds: accumulator.completed,
                 sidecarVersions: accumulator.versions,
+                fileDigests: accumulator.digests,
+                publicationID: accumulator.publicationID,
                 onPlanned: { photoId, name in accumulator.planned(photoId, name) },
                 onPlanReady: { accumulator.flush() },
-                onCompleted: { photoId, version in accumulator.completedPhoto(photoId, version) })
+                onFileVerified: { photoId, digest in accumulator.digests[photoId] = digest },
+                onCompleted: { photoId, version in accumulator.completedPhoto(photoId, version) },
+                persistCheckpoint: persist)
             do {
                 let result = try exportService.execute(
                     sessionId: input.sessionId,
@@ -175,7 +198,7 @@ public final class OutputService: @unchecked Sendable {
                             recipeName: recipe.name,
                             current: progress.current, total: progress.total))
                     },
-                    resume: resumeState,
+                    resume: resumeState, shouldCancel: isCancelled,
                     onWritten: { photoId, url in
                         // Wave2：子目录规则下，manifest 的 name 必须是**相对配方目录**
                         // 的路径（否则同一批交付里两个子目录的同名文件在清单上重名）。
@@ -183,102 +206,84 @@ public final class OutputService: @unchecked Sendable {
                             photoId: photoId, url: url,
                             name: Self.relativeOutputName(url: url, destination: destination)))
                     })
-                exported = result.exported
-                failed = result.failed
-                skipped = result.skipped
-                errors += result.errors
-            } catch is CancellationError {
-                didCancel = true; throw CancellationError()
+                recipeResult.exported = result.exported
+                recipeResult.failed = result.failed
+                recipeResult.skipped = result.skipped
+                recipeResult.errors += result.errors
+            } catch where error is CancellationError || error is JobCancelledError {
+                recipeResult.exported = written.count
+                didCancel = true
+                throw CancellationError()
+            } catch let error as ExportCheckpointError {
+                throw error
             } catch {
-                failed = 1
-                errors = [String(describing: error)]
+                recipeResult.exported = written.count
+                recipeResult.failed = 1
+                recipeResult.errors.append(String(describing: error))
             }
             accumulator.flush()
             if isCancelled() {
-                // 当前配方已写出的部分也要进 partial manifest（否则审计缺一半）。
-                results.append(OutputRecipeResult(
-                    recipeId: recipe.id, name: recipe.name, destination: destination,
-                    exported: exported, failed: failed, skipped: skipped,
-                    errors: errors + ["cancelled"]))
-                didCancel = true; throw CancellationError()
+                didCancel = true
+                throw CancellationError()
             }
 
-            // 联系表/画廊只收真正写出的产物（导出失败或文件缺失的照片不入册）。
             let outputs = written.filter { FileManager.default.fileExists(atPath: $0.url.path) }
-            // 一次 JOIN 取全批元数据（N+1 会随张数线性劣化）；失败只降级并计入
-            // metadataMissing，绝不能因为"没扫元数据"把整批交付判失败。
             let presentations = loadPresentations(
-                sessionId: input.sessionId, outputs: outputs, errors: &errors)
+                sessionId: input.sessionId, outputs: outputs, errors: &recipeResult.errors)
+            recipeResult.metadataMissing = presentations.metadataMissing
 
-            var galleryPath: String?
-            var galleryItems: Int?
-            var gallerySkipped: Int?
-            // Wave2：配方级参数优先，nil 回落 run 级（旧配方/旧 checkpoint 兼容）。
             let recipeGallery = recipe.gallery ?? input.gallery
-            let recipeContactSheet = recipe.contactSheet ?? input.contactSheet
             if recipe.artifacts.contains(.gallery), let gallery = recipeGallery {
                 if outputs.isEmpty {
-                    errors.append("gallery: no exported files")
+                    recipeResult.errors.append("gallery: no exported files")
                 } else {
                     do {
                         let built = try makeGallery(
-                            presentations: presentations,
-                            destination: destination,
+                            presentations: presentations, destination: destination,
                             gallery: gallery, isCancelled: isCancelled)
-                        galleryPath = built.indexPath
-                        galleryItems = built.itemCount
-                        gallerySkipped = built.skipped
+                        recipeResult.galleryPath = built.indexPath
+                        recipeResult.galleryItems = built.itemCount
+                        recipeResult.gallerySkipped = built.skipped
+                        artifactFiles.append(Self.fileEntry(
+                            at: URL(fileURLWithPath: built.indexPath), name: "gallery/index.html"))
                     } catch is CancellationError {
-                        didCancel = true; throw CancellationError()
+                        didCancel = true
+                        throw CancellationError()
                     } catch {
-                        errors.append("gallery: " + String(describing: error))
+                        recipeResult.errors.append("gallery: " + String(describing: error))
                     }
                 }
             }
-            if isCancelled() { didCancel = true; throw CancellationError() }
+            if isCancelled() {
+                didCancel = true
+                throw CancellationError()
+            }
 
-            var contactSheetPath: String?
-            var contactSheetFailed: Int?
+            let recipeContactSheet = recipe.contactSheet ?? input.contactSheet
             if recipe.artifacts.contains(.contactSheet), let sheet = recipeContactSheet {
                 if outputs.isEmpty {
-                    errors.append("contact sheet: no exported files")
+                    recipeResult.errors.append("contact sheet: no exported files")
                 } else {
                     do {
                         let built = try makeContactSheet(
-                            presentations: presentations,
-                            destination: destination,
+                            presentations: presentations, destination: destination,
                             sheet: sheet, isCancelled: isCancelled)
-                        contactSheetPath = built.path
-                        contactSheetFailed = built.failedImages
+                        recipeResult.contactSheetPath = built.path
+                        recipeResult.contactSheetFailedImages = built.failedImages
+                        let url = URL(fileURLWithPath: built.path)
+                        artifactFiles.append(Self.fileEntry(at: url, name: url.lastPathComponent))
                     } catch is CancellationError {
-                        didCancel = true; throw CancellationError()
+                        didCancel = true
+                        throw CancellationError()
                     } catch {
-                        errors.append("contact sheet: " + String(describing: error))
+                        recipeResult.errors.append("contact sheet: " + String(describing: error))
                     }
                 }
             }
-            // manifest 的成品清单：名称 + 字节数（不写绝对路径）。
-            // 包含成片、联系表与画廊入口，支撑「交付了什么」的离线审计。
-            var files = outputs.map { output in
-                Self.fileEntry(at: output.url, name: output.name)
+            if isCancelled() {
+                didCancel = true
+                throw CancellationError()
             }
-            if let contactSheetPath {
-                files.append(Self.fileEntry(
-                    at: URL(fileURLWithPath: contactSheetPath),
-                    name: URL(fileURLWithPath: contactSheetPath).lastPathComponent))
-            }
-            if let galleryPath {
-                files.append(Self.fileEntry(
-                    at: URL(fileURLWithPath: galleryPath), name: "gallery/index.html"))
-            }
-            results.append(OutputRecipeResult(
-                recipeId: recipe.id, name: recipe.name, destination: destination,
-                exported: exported, failed: failed, skipped: skipped,
-                contactSheetPath: contactSheetPath,
-                contactSheetFailedImages: contactSheetFailed,
-                galleryPath: galleryPath, galleryItems: galleryItems,
-                gallerySkipped: gallerySkipped, files: files,
-                metadataMissing: presentations.metadataMissing, errors: errors))
         }
 
         var manifestError: String?
@@ -364,7 +369,7 @@ public final class OutputService: @unchecked Sendable {
                 }
                 raw = expanded
             }
-            let normalized = URL(fileURLWithPath: raw).standardizedFileURL.path
+            let normalized = try MoveJournal.canonicalPath(URL(fileURLWithPath: raw).standardizedFileURL.path)
             guard !seen.contains(normalized) else {
                 throw OutputServiceError.recipeConflict(recipe.name)
             }
@@ -483,7 +488,9 @@ private final class OutputResumeAccumulator {
     var destinations: [String: String]
     var completed: Set<String>
     var versions: [String: String]
-    private let emit: (String, OutputRecipeResume) -> Void
+    var digests: [String: String]
+    let publicationID: String
+    private let emit: ((String, OutputRecipeResume) -> Void)?
     private var pendingChanges = 0
     private var lastEmit = Date.distantPast
 
@@ -493,20 +500,21 @@ private final class OutputResumeAccumulator {
         recipeId: String,
         seed: OutputRecipeResume?,
         recipeFingerprint: String,
-        emit: @escaping (String, OutputRecipeResume) -> Void
+        publicationID: String,
+        emit: ((String, OutputRecipeResume) -> Void)?
     ) {
         self.recipeId = recipeId
         self.destinations = seed?.destinations ?? [:]
         self.completed = Set(seed?.completedPhotoIds ?? [])
         self.versions = seed?.sidecarVersions ?? [:]
+        self.digests = seed?.fileDigests ?? [:]
+        self.publicationID = publicationID
         self.recipeFingerprint = recipeFingerprint
         self.emit = emit
     }
 
     func planned(_ photoId: String, _ name: String) {
         destinations[photoId] = name
-        pendingChanges += 1
-        maybeEmit()
     }
 
     func completedPhoto(_ photoId: String, _ version: String) {
@@ -519,7 +527,7 @@ private final class OutputResumeAccumulator {
     func flush() {
         pendingChanges = 0
         lastEmit = Date()
-        emit(recipeId, snapshot())
+        emit?(recipeId, snapshot())
     }
 
     private func maybeEmit() {
@@ -529,12 +537,13 @@ private final class OutputResumeAccumulator {
         }
     }
 
-    private func snapshot() -> OutputRecipeResume {
+    func snapshot() -> OutputRecipeResume {
         OutputRecipeResume(
             destinations: destinations,
             completedPhotoIds: Array(completed).sorted(),
             sidecarVersions: versions,
-            recipeFingerprint: recipeFingerprint)
+            recipeFingerprint: recipeFingerprint, fileDigests: digests,
+            publicationID: publicationID)
     }
 }
 

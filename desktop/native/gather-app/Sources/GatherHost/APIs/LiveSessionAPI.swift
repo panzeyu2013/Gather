@@ -58,10 +58,26 @@ public final class LiveSessionAPI: SessionAPI, @unchecked Sendable {
         let params = try map { try JobCreateParams.ingestRun(payload) }
         // 摄取是显式用户动作：允许在 JobService 尚未 start（测试/冷启动）时拉起调度。
         jobService.start()
-        let job = try map { try jobService.create(params) }
+        let previous: AnalysisJobData? = try map {
+            guard payload.moveInsteadOfCopy else { return nil }
+            return try jobService.latestJob(dedupeKey: params.dedupeKey)
+        }
+        let jobID: String
+        if let previous, previous.status != .succeeded {
+            // A matching submission is the same unfinished operation. An
+            // already active row can be awaited as-is.
+            if previous.status.isTerminal {
+                try await mapAsync {
+                    _ = try await jobService.retryAfterSettling(previous.id)
+                }
+            }
+            jobID = previous.id
+        } else {
+            jobID = try map { try jobService.create(params).id }
+        }
         return try await mapAsync {
-            guard let result: SessionIngestResult = try await jobService.waitForResult(jobId: job.id) else {
-                throw JobServiceError.jobFailed(job.id, "ingest result missing")
+            guard let result: SessionIngestResult = try await jobService.waitForResult(jobId: jobID) else {
+                throw JobServiceError.jobFailed(jobID, "ingest result missing")
             }
             return result
         }

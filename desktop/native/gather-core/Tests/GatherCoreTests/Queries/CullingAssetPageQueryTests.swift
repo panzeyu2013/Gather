@@ -91,6 +91,48 @@ struct CullingAssetPageQueryBoundaryTests {
         #expect(zero.cursor == nil)
     }
 
+    @Test("筛选按首选可见变体匹配和分页，全范围排序仍取整组最大值")
+    func representativeSelectionPreservesVariantOrdering() throws {
+        let db = try makeQueryTestDB()
+        try queryInsertSession(db, id: "s")
+        try queryInsertAsset(db, id: "paired")
+        for (id, filename, rating) in [
+            ("jpeg", "render.jpg", 5), ("archived", "old.nef", 5),
+            ("raw", "oldest-visible.NEF", 2), ("later", "later.nef", 4)
+        ] {
+            try queryInsertPhoto(db, id: id, sessionId: "s", filepath: "/s/\(filename)", assetId: "paired")
+            try queryInsertCache(db, photoId: id, sessionId: "s", rating: rating)
+        }
+        try db.exec("UPDATE photos SET archived_at = '2026-12-01' WHERE id = 'archived'")
+        try queryInsertPhoto(db, id: "single", sessionId: "s")
+        try queryInsertCache(db, photoId: "single", sessionId: "s", rating: 2)
+
+        let query = CullingAssetPageQuery(connection: db)
+        let matching = CullingPageFilter(ratings: [2])
+        let all = try query.pageSorted(
+            sessionId: "s", scope: .all, filter: .init(), similarity: nil,
+            sort: .ratingDesc, cursor: nil, limit: 1)
+        #expect(all.cursor?.numberKey == 5)
+        #expect(all.cursor?.rowId == 1)
+
+        let first = try query.pageSorted(
+            sessionId: "s", scope: .filtered, filter: matching, similarity: nil,
+            sort: .ratingDesc, cursor: nil, limit: 1, startAtPhotoId: "jpeg")
+        #expect(first.rows.map(\.id) == ["jpeg", "raw", "later"])
+        let cursor = try #require(first.cursor)
+        #expect(cursor.numberKey == 2)
+        #expect(cursor.rowId == 3)
+        let next = try query.pageSorted(
+            sessionId: "s", scope: .filtered, filter: matching, similarity: nil,
+            sort: .ratingDesc, cursor: cursor, limit: 1)
+        #expect(next.rows.map(\.id) == ["single"])
+        #expect(try query.countFiltered(sessionId: "s", filter: matching) == 2)
+        #expect(try query.countFiltered(sessionId: "s", filter: .init(ratings: [4, 5])) == 0)
+        let ids = try query.representativeIds(
+            sessionId: "s", scope: .filtered, filter: matching, similarity: nil, limit: 4)
+        #expect(ids.ids == ["raw", "single"])
+    }
+
     @Test("空数组/false 选项不下推；缺失决策按 pending，rating/label 用 COALESCE 兜底")
     func filterNullAndEmptySemantics() throws {
         let db = try makeQueryTestDB()

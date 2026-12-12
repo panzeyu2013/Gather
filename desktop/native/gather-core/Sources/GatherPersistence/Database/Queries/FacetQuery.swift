@@ -139,40 +139,22 @@ public final class FacetQuery {
         let sessionFilter = sessionId == "__global__" ? "1=1" : "p.session_id = ?"
         let projection = dimensions.enumerated()
             .map { "\($0.element.expression) AS v\($0.offset)" }.joined(separator: ", ")
-        let values = dimensions.indices.map { "v\($0)" }.joined(separator: ", ")
         let visible = "\(sessionFilter) AND \(PhotoVisibility.visiblePredicate())"
         let joinMetadata = "LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id"
-        let representatives: String
-        if clause.sql.isEmpty {
-            // Pick one rowid per asset before looking up its metadata. An early RAW
-            // wins over any JPEG, and MIN(rowid) resolves ties in either class.
-            representatives = """
-                SELECT \(projection)
-                FROM (
-                  SELECT COALESCE(
-                    MIN(CASE WHEN \(PhotoRepo.rawPreferenceSQL(alias: "p")) = 1 THEN p.rowid END),
-                    MIN(p.rowid)) AS photo_rowid
-                  FROM photos p
-                  WHERE \(visible)
-                  GROUP BY COALESCE(NULLIF(p.asset_id, ''), p.id)
-                ) picked CROSS JOIN photos p ON p.rowid = picked.photo_rowid
-                \(joinMetadata)
-                """
-        } else {
-            // Criteria apply to variants before the preferred row is selected.
-            representatives = """
-                SELECT \(values) FROM (
-                  SELECT \(projection),
-                         ROW_NUMBER() OVER (
-                           PARTITION BY COALESCE(NULLIF(p.asset_id, ''), p.id)
-                           ORDER BY \(PhotoRepo.preferredRowOrderSQL(alias: "p"))
-                         ) AS rn
-                  FROM photos p
-                  \(joinMetadata)
-                  WHERE \(visible) AND (\(clause.sql))
-                ) ranked WHERE rn = 1
-                """
-        }
+        let filter = clause.sql.isEmpty ? "" : " AND (\(clause.sql))"
+        // Filter variants before choosing the earliest matching RAW or photo.
+        // Grouping rowids avoids ranking and projecting every matching variant.
+        let representatives = """
+            SELECT \(projection)
+            FROM (
+              SELECT \(PhotoRepo.preferredGroupRowIDSQL(alias: "p")) AS photo_rowid
+              FROM photos p
+              \(clause.sql.contains("pmc.") ? joinMetadata : "")
+              WHERE \(visible)\(filter)
+              GROUP BY COALESCE(NULLIF(p.asset_id, ''), p.id)
+            ) picked CROSS JOIN photos p ON p.rowid = picked.photo_rowid
+            \(joinMetadata)
+            """
         let queries = dimensions.indices.map { index in
             let column = "v\(index)"
             return """
@@ -251,55 +233,62 @@ public final class FacetQuery {
         let scoped = Self.pruningKeywordPathRules(criteria, mode: pruning)
         let clause = try filterQuery.whereClause(scoped)
         let sessionFilter = sessionId == "__global__" ? "1=1" : "p.session_id = ?"
-        let metadataJoin = clause.sql.isEmpty ? "" : "LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id"
-        // 下钻桶的表达式：rest = substr(path, length(prefix) + 2)，取 rest 的首段。
-        // 用 length(?) 让 SQLite 算字符数（与 substr 同口径），不让 Swift 传长度。
+        let metadataJoin = clause.sql.contains("pmc.") ? "LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id" : ""
+        // Appending a delimiter also terminates the last segment. SQLite's
+        // length and substr count prefix characters in the same units.
         let bucketExpr = """
-            CASE WHEN instr(substr(pk.keyword_path, length(?) + 2), '|') > 0
-                 THEN substr(substr(pk.keyword_path, length(?) + 2), 1,
-                             instr(substr(pk.keyword_path, length(?) + 2), '|') - 1)
-                 ELSE substr(pk.keyword_path, length(?) + 2) END
+            substr(pk.keyword_path, length(?) + 2,
+                   instr(substr(pk.keyword_path, length(?) + 2) || '|', '|') - 1)
             """
         let topExpr = """
             CASE WHEN instr(pk.keyword_path, '|') > 0
                  THEN substr(pk.keyword_path, 1, instr(pk.keyword_path, '|') - 1)
                  ELSE pk.keyword_path END
             """
-        let hasPrefix = !(prefix ?? "").isEmpty
-        let prefixFilter = hasPrefix
-            ? " AND (pk.keyword_path = ? OR (pk.keyword_path >= ? AND pk.keyword_path < ?))"
+        let prefix = prefix.flatMap { $0.isEmpty ? nil : $0 }
+        let prefixBounds = prefix.map {
+            [DBValue.text(KeywordPathSQL.subtreeLowerBound($0)), .text(KeywordPathSQL.subtreeUpperBound($0))]
+        } ?? []
+        // The exact node has no next segment. Scan the descendant range directly.
+        let prefixFilter = prefix != nil
+            ? " AND pk.keyword_path >= ? AND pk.keyword_path < ?"
             : ""
+        var source = "photo_keywords pk JOIN photos p ON p.id = pk.photo_id"
+        if sessionId == "__global__", clause.sql.isEmpty, prefix == nil || prefix == SemanticKeywordPath.scene {
+            // For a dense subtree, visit the photo rows in order and seek its
+            // keywords by (photo_id, keyword_path). An indexed probe bounds the
+            // work. Drill-downs already use the range scan for their prefix.
+            let dense = try connection.prepare("""
+                SELECT EXISTS (
+                  SELECT 1 FROM photo_keywords pk WHERE 1=1\(prefixFilter)
+                  LIMIT 1 OFFSET (SELECT COUNT(*) * 2 / 3 FROM photos)
+                )
+                """).get(prefixBounds)?[0].intValue == 1
+            if dense { source = "photos p CROSS JOIN photo_keywords pk ON pk.photo_id = p.id" }
+        }
+        // Sort the empty segment after every real bucket. This avoids evaluating
+        // the bucket expression again for each association just to reject it.
         let sql = """
             SELECT v, COUNT(DISTINCT asset_key) AS n FROM (
-              SELECT \(hasPrefix ? bucketExpr : topExpr) AS v,
+              SELECT \(prefix != nil ? bucketExpr : topExpr) AS v,
                      COALESCE(NULLIF(p.asset_id, ''), p.id) AS asset_key
-              FROM photo_keywords pk
-              JOIN photos p ON p.id = pk.photo_id
+              FROM \(source)
               \(metadataJoin)
               WHERE \(sessionFilter) AND (\(clause.sql.isEmpty ? "1=1" : clause.sql))
                 AND \(PhotoVisibility.visiblePredicate(alias: "p"))\(prefixFilter)
             )
-            WHERE v IS NOT NULL AND v <> ''
             GROUP BY v
-            ORDER BY n DESC, v ASC
+            ORDER BY v = '' ASC, n DESC, v ASC
             LIMIT ?
             """
-        // 绑定顺序必须与 SQL 文本里的出现顺序一致：
-        // bucketExpr 的 4 个 length(?) → sessionId → clause 参数 → 前缀范围 3 参 → LIMIT。
-        var params: [DBValue] = []
-        if let prefix, hasPrefix {
-            for _ in 0..<4 { params.append(.text(prefix)) }
-        }
+        var params: [DBValue] = prefix.map { [.text($0), .text($0)] } ?? []
         if sessionId != "__global__" { params.append(.text(sessionId)) }
         params.append(contentsOf: clause.params)
-        if let prefix, hasPrefix {
-            params.append(.text(prefix))
-            params.append(.text(KeywordPathSQL.subtreeLowerBound(prefix)))
-            params.append(.text(KeywordPathSQL.subtreeUpperBound(prefix)))
-        }
+        params.append(contentsOf: prefixBounds)
         params.append(.int(Int64(max(1, limit))))
-        return try connection.prepare(sql).query(params).map { row in
-            FacetBucket(value: row[0].textValue ?? "", count: Int(row[1].intValue ?? 0))
+        return try connection.prepare(sql).query(params).compactMap { row in
+            guard let value = row[0].textValue, !value.isEmpty else { return nil }
+            return FacetBucket(value: value, count: Int(row[1].intValue ?? 0))
         }
     }
 
@@ -355,7 +344,7 @@ public final class FacetQuery {
         let scoped = criteria.removing(field: FacetDimension.person.field)
         let clause = try filterQuery.whereClause(scoped)
         let sessionFilter = sessionId == "__global__" ? "1=1" : "p.session_id = ?"
-        let metadataJoin = clause.sql.isEmpty ? "" : "LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id"
+        let metadataJoin = clause.sql.contains("pmc.") ? "LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id" : ""
         let sql = """
             SELECT per.name AS v,
                    COUNT(DISTINCT COALESCE(NULLIF(p.asset_id, ''), p.id)) AS n

@@ -547,33 +547,61 @@ public actor PhotoDecodeGate {
     private let limit: Int
     private var running = 0
     private var inFlight: [String: PhotoDecodeTaskBox] = [:]
+    private var waiters: [Int: CheckedContinuation<Bool, Never>] = [:]
+    private var firstWaiterID = 0
+    private var nextWaiterID = 0
 
     init(limit: Int) { self.limit = max(1, limit) }
 
-    /// 取名额；返回 false = 等待期间被取消（调用方必须放弃解码且不释放名额）。
-    ///
-    /// 用「可取消睡眠 + 退避」而不是 checked continuation 排队：continuation 在
-    /// 等待期间**不会**因任务取消而 resume（取消的等待者会永久挂起，并让 inFlight
-    /// 永不清理）。退避把空转的 actor hop 从固定 20ms 降到 2→4→…→20ms。
+    /// 释放时直接转交名额。取消从队列移除等待项，避免等到下一次释放。
     func acquire() async -> Bool {
-        var backoff = Duration.milliseconds(2)
-        while !Task.isCancelled {
-            if running < limit {
-                running += 1
-                return true
-            }
-            do {
-                try await Task.sleep(for: backoff)
-            } catch {
-                return false   // 已取消
-            }
-            backoff = backoff < .milliseconds(20) ? backoff * 2 : .milliseconds(20)
+        guard !Task.isCancelled else { return false }
+        if running < limit {
+            running += 1
+            return true
         }
-        return false
+        let id = nextWaiterID
+        nextWaiterID += 1
+        let granted = await withTaskCancellationHandler {
+            await withCheckedContinuation { waiter in
+                guard !Task.isCancelled else {
+                    waiter.resume(returning: false)
+                    return
+                }
+                if waiters.isEmpty { firstWaiterID = id }
+                waiters[id] = waiter
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id) }
+        }
+        if granted, Task.isCancelled {
+            release()
+            return false
+        }
+        return granted
     }
 
     func release() {
-        running = max(0, running - 1)
+        guard running > 0 else { return }
+        while !waiters.isEmpty {
+            let id = firstWaiterID
+            firstWaiterID += 1
+            guard let waiter = waiters.removeValue(forKey: id) else { continue }
+            waiter.resume(returning: true)
+            return
+        }
+        running -= 1
+    }
+
+    private func cancelWaiter(_ id: Int) {
+        waiters.removeValue(forKey: id)?.resume(returning: false)
+    }
+
+    func withSlot<Result: Sendable>(_ operation: @Sendable () async throws -> Result) async throws -> Result {
+        guard await acquire() else { throw CancellationError() }
+        defer { release() }
+        try Task.checkCancellation()
+        return try await operation()
     }
 
     /// Reserve before returning from the actor so another subscriber cannot
@@ -627,23 +655,15 @@ public enum PhotoThumbnailDecoder {
                 if let entry, let cached = ThumbnailDiskCache.data(at: entry) {
                     return cached
                 }
-                try Task.checkCancellation()
-                guard await PhotoDecodeGate.shared.acquire() else { throw CancellationError() }
-                let data: Data
-                do {
-                    try Task.checkCancellation()
-                    data = try await withCheckedThrowingContinuation { continuation in
+                let data = try await PhotoDecodeGate.shared.withSlot {
+                    try await withCheckedThrowingContinuation { continuation in
                         DispatchQueue.global(qos: .userInitiated).async {
                             continuation.resume(with: Result {
                                 try decodeUncached(path: path, size: size, preview: preview)
                             })
                         }
                     }
-                } catch {
-                    await PhotoDecodeGate.shared.release()
-                    throw error
                 }
-                await PhotoDecodeGate.shared.release()
                 try Task.checkCancellation()
                 if let entry, entry == ThumbnailDiskCache.entryURL(path: path, size: size, preview: preview) {
                     ThumbnailDiskCache.store(data, at: entry)
@@ -661,16 +681,12 @@ public enum PhotoThumbnailDecoder {
         normalizedRect: CGRect,
         maxPixel: Int
     ) async throws -> ImageRegionDecodeResult {
-        let acquired = await PhotoDecodeGate.region.acquire()
-        guard acquired else { throw CancellationError() }
-        defer { Task { await PhotoDecodeGate.region.release() } }
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ImageRegionDecodeResult, Error>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let decoded = try decodeRegion(path: path, normalizedRect: normalizedRect, maxPixel: maxPixel)
-                    continuation.resume(returning: decoded)
-                } catch {
-                    continuation.resume(throwing: error)
+        try await PhotoDecodeGate.region.withSlot {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(with: Result {
+                        try decodeRegion(path: path, normalizedRect: normalizedRect, maxPixel: maxPixel)
+                    })
                 }
             }
         }

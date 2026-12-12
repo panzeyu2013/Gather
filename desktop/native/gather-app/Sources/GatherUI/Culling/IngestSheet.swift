@@ -20,6 +20,9 @@ struct IngestSheet: View {
     @State private var renameTemplate = "{yyyy}/{MM}/{dd}/{orig}-{seq:4}.{ext}"
     @State private var secondRoot = ""
     @State private var verifyChecksum = true
+    @State private var moveInsteadOfCopy = false
+    @State private var confirmMove = false
+    @State private var lastIngestWasMove = false
     /// Wave4a-L1：跨工作区重复的处置策略（随摄取输入下传，缺省与旧行为一致 = skip）。
     @State private var duplicatePolicy: IngestDuplicatePolicy = .skip
     /// Wave4a-L1：预检结果（只读；不复制文件）与进行中状态。
@@ -113,7 +116,16 @@ struct IngestSheet: View {
                 C1HotFolderNotice()
             }
 
-            Toggle(l10n("复制后校验校验和"), isOn: $verifyChecksum)
+            Toggle(l10n("移动导入"), isOn: $moveInsteadOfCopy)
+                .disabled(isPreviewing || isRunning)
+                .onChange(of: moveInsteadOfCopy) { _, _ in preview = nil }
+            if moveInsteadOfCopy {
+                Text(l10n("校验并登记后移除源文件。中断后可在任务中心按原计划续跑。"))
+                    .font(GatherFont.secondary)
+                    .foregroundStyle(GatherTheme.secondaryText)
+            } else {
+                Toggle(l10n("复制后校验校验和"), isOn: $verifyChecksum)
+            }
 
             // Wave4a-L1：重复处置三选一 + 只读预检（此前把库内重复静默跳过，用户看不到）。
             LabeledContent(l10n("重复处置")) {
@@ -249,7 +261,8 @@ struct IngestSheet: View {
                 // Wave5 batch3：第二目的地成功数也要可见（不再只报"跳过"）。
                 if let secondCopied = result.secondDestinationCopied, secondCopied > 0 {
                     Text(l10n.format("第二目的地已复制 %lld 张（%@）", secondCopied,
-                                     verifyChecksum ? l10n("已校验") : l10n("未校验")))
+                                     (lastIngestWasMove || verifyChecksum)
+                                         ? l10n("已校验") : l10n("未校验")))
                         .font(GatherFont.secondary)
                         .foregroundStyle(GatherTheme.secondaryText)
                 }
@@ -281,11 +294,13 @@ struct IngestSheet: View {
                             }
                             .gatherButton(.tertiary, size: .small)
                         }
-                        Button(l10n("只重试失败项")) {
-                            Task { await retryFailedItems() }
+                        if !lastIngestWasMove {
+                            Button(l10n("只重试失败项")) {
+                                Task { await retryFailedItems() }
+                            }
+                            .gatherButton(.secondary, size: .small)
+                            .disabled(isRunning)
                         }
-                        .gatherButton(.secondary, size: .small)
-                        .disabled(isRunning)
                     }
                 }
                 if let retryNotice {
@@ -300,7 +315,13 @@ struct IngestSheet: View {
                 Button(l10n("取消")) { dismiss() }
                     .gatherButton(.secondary)
                     .disabled(isRunning)
-                Button(l10n("开始摄取")) { Task { await run() } }
+                Button(l10n("开始摄取")) {
+                    if moveInsteadOfCopy {
+                        confirmMove = true
+                    } else {
+                        Task { await run() }
+                    }
+                }
                     .gatherButton(.primary)
                     .disabled(isRunning || sources.isEmpty || destinationRoot.isEmpty || rootMissing)
             }
@@ -339,6 +360,14 @@ struct IngestSheet: View {
         .onChange(of: secondRoot) { _, _ in markPresetAsCustomIfNeeded() }
         .onChange(of: verifyChecksum) { _, _ in markPresetAsCustomIfNeeded() }
         .onChange(of: duplicatePolicy) { _, _ in markPresetAsCustomIfNeeded() }
+        .confirmationDialog(l10n("移动源文件？"), isPresented: $confirmMove, titleVisibility: .visible) {
+            Button(l10n("移动并登记"), role: .destructive) {
+                Task { await run() }
+            }
+            Button(l10n("取消"), role: .cancel) {}
+        } message: {
+            Text(l10n("校验并登记后移除源文件。中断后可在任务中心按原计划续跑。"))
+        }
         .alert(
             l10n.format("删除预设「%@」？", selectedPresetName),
             isPresented: $showDeletePresetAlert
@@ -578,7 +607,8 @@ struct IngestSheet: View {
                 renameTemplate: renameTemplate,
                 secondDestinationRoot: secondRoot.isEmpty ? nil : secondRoot,
                 verifyChecksum: verifyChecksum,
-                duplicatePolicy: duplicatePolicy
+                duplicatePolicy: duplicatePolicy,
+                moveInsteadOfCopy: moveInsteadOfCopy
             )
             preview = try await sessionAPI.previewIngest(input)
         } catch {
@@ -593,6 +623,7 @@ struct IngestSheet: View {
         result = nil
         progress = nil
         retryNotice = nil
+        lastIngestWasMove = moveInsteadOfCopy && !isRetryFailed
         startProgressPolling()
         defer {
             progressTask?.cancel()
@@ -608,7 +639,8 @@ struct IngestSheet: View {
                 renameTemplate: renameTemplate,
                 secondDestinationRoot: secondRoot.isEmpty ? nil : secondRoot,
                 verifyChecksum: verifyChecksum,
-                duplicatePolicy: duplicatePolicy
+                duplicatePolicy: duplicatePolicy,
+                moveInsteadOfCopy: lastIngestWasMove
             )
             guard let sessionAPI = viewModel.sessionAPI else {
                 errorText = l10n("摄取未接线（缺少 session API）")
@@ -630,7 +662,10 @@ struct IngestSheet: View {
                 errorText = l10n("已取消摄取；取消前已登记的照片会保留")
                 await viewModel.loadPage(reset: true)
             } else {
-                errorText = CommandErrorText.resolve(CommandError(error), with: l10n)
+                let message = CommandErrorText.resolve(CommandError(error), with: l10n)
+                errorText = lastIngestWasMove
+                    ? message + "\n" + l10n("在任务中心重试可沿用原计划。")
+                    : message
             }
         }
     }
@@ -673,7 +708,8 @@ struct IngestSheet: View {
         let jobs: [AnalysisJobData]
         do {
             // isIngestRun 只读 dedupeKey；不需要 checkpoint（导出 job 可达 MB）。
-            jobs = try await viewModel.jobAPI.list(JobListFilter(includeCheckpoint: false))
+            jobs = try await viewModel.jobAPI.list(
+                JobListFilter(includeCheckpoint: false, scopeId: viewModel.sessionId))
         } catch {
             return nil
         }

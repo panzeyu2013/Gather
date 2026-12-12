@@ -114,13 +114,17 @@ public enum FaceEncoder {
         nmsThreshold: Double = 0.4,
         systemFaces: [SystemFace] = []
     ) throws -> FaceEncodeBatch {
-        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
-            let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        return try encodeFacesDetailed(
+            in: decodeImage(imageData), confidenceThreshold: confidenceThreshold, maxDetections: maxDetections,
+            embedder: embedder, nmsThreshold: nmsThreshold, systemFaces: systemFaces, buffers: nil)
+    }
+
+    static func decodeImage(_ data: Data) throws -> CGImage {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw FaceEncoderError.cannotCreateImageSource
         }
-        return try encodeFacesDetailed(
-            in: image, confidenceThreshold: confidenceThreshold, maxDetections: maxDetections,
-            embeddingDim: embeddingDim, embedder: embedder, nmsThreshold: nmsThreshold, systemFaces: systemFaces)
+        return image
     }
 
     /// 编码 CGImage 中的人脸（供上层复用已解码像素）。
@@ -149,16 +153,36 @@ public enum FaceEncoder {
         nmsThreshold: Double = 0.4,
         systemFaces: [SystemFace] = []
     ) throws -> FaceEncodeBatch {
+        try encodeFacesDetailed(
+            in: image, confidenceThreshold: confidenceThreshold, maxDetections: maxDetections,
+            embedder: embedder, nmsThreshold: nmsThreshold, systemFaces: systemFaces, buffers: nil)
+    }
+
+    static func encodeFacesDetailed(
+        in image: CGImage,
+        confidenceThreshold: Double,
+        maxDetections: Int,
+        embedder: FaceEmbeddingProvider?,
+        nmsThreshold: Double,
+        systemFaces: [SystemFace],
+        buffers: FaceVisionBuffers?
+    ) throws -> FaceEncodeBatch {
+        guard maxDetections > 0 else { return FaceEncodeBatch(faces: [], encodeFailures: 0) }
+        let visionBuffers = FaceVisionBuffers.accepts(image) ? buffers : nil
+        func makeHandler(_ frame: CGImage) -> VNImageRequestHandler {
+            visionBuffers?.handler(for: frame) ?? VNImageRequestHandler(cgImage: frame, options: [:])
+        }
+        // Use the same immutable source for full-image landmarks and quality.
+        let handler = makeHandler(image)
         let detections = try VisionFaceDetector.detect(
             image: image, confidence: confidenceThreshold, nmsThreshold: nmsThreshold, limit: maxDetections,
-            systemFaces: systemFaces)
+            systemFaces: systemFaces, handler: handler, makeTileHandler: makeHandler)
         guard !detections.isEmpty else { return FaceEncodeBatch(faces: [], encodeFailures: 0) }
         let embedder = try embedder ?? FaceEmbeddingModelFactory.make(modelPath: "", modelVersion: "")
         let captureRequest = VNDetectFaceCaptureQualityRequest()
         captureRequest.inputFaceObservations = detections.map {
             VNFaceObservation(requestRevision: VNDetectFaceLandmarksRequest.currentRevision, boundingBox: $0.sourceBox)
         }
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
         let captureObservations = (try? handler.perform([captureRequest])) != nil
             ? captureRequest.results ?? [] : []
 
@@ -181,11 +205,11 @@ public enum FaceEncoder {
             let pixelH = box.size.height * height
             let cropRect = CGRect(x: pixelX, y: pixelY, width: pixelW, height: pixelH)
                 .intersection(CGRect(x: 0, y: 0, width: width, height: height))
-            guard cropRect.width >= 1, cropRect.height >= 1, let alignment = FaceAligner.align(
+            guard cropRect.width >= 1, cropRect.height >= 1, let alignment = FaceAligner.alignWithFallback(
                 detectionImage,
                 observation: observation,
                 size: alignedFaceSize,
-                bboxCrop: detectionImage.cropping(to: cropRect)
+                fallback: { detectionImage.cropping(to: cropRect) }
             ) else {
                 encodeFailures += 1
                 continue
@@ -213,7 +237,19 @@ public enum FaceEncoder {
                 embedding = []
             } else {
                 do {
-                    embedding = try embedder.embed(alignedFace: alignment.crop)
+                    // The native input reduces residency on the pooled RAW
+                    // path. Raster images keep the existing Vision request.
+                    let native: [Double]?
+                    #if canImport(CoreML)
+                    if visionBuffers != nil, let coreML = embedder as? CoreMLFaceEmbedder {
+                        native = try? coreML.embedUsingNativePixels(alignment.crop)
+                    } else {
+                        native = nil
+                    }
+                    #else
+                    native = nil
+                    #endif
+                    embedding = try native ?? embedder.embed(alignedFace: alignment.crop)
                     guard embedding.count == embedder.spec.dimension,
                           embedding.allSatisfy(\.isFinite),
                           embedding.contains(where: { $0 != 0 }) else { throw FaceEncoderError.invalidEmbedding }

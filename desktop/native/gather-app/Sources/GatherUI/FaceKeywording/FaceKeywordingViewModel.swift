@@ -343,7 +343,7 @@ public final class FaceKeywordingViewModel: SessionPageModel {
     }
 
     private func recoverAnalysis() async {
-        let jobs = (try? await jobs.list(JobListFilter(includeCheckpoint: false))) ?? []
+        let jobs = (try? await jobs.list(JobListFilter(includeCheckpoint: false, scopeId: sessionId))) ?? []
         applyRecoveredJobs(jobs)
     }
 

@@ -153,7 +153,9 @@ public final class TriageService {
 
     // MARK: - 生成 / 摘要
 
-    public func generate(sessionId: String, force: Bool = false) throws -> TriageSummary {
+    public func generate(
+        sessionId: String, force: Bool = false, validateInputs: () throws -> Void = {}
+    ) throws -> TriageSummary {
         guard isEnabled else {
             throw TriageServiceError.policyInvalid("triage is disabled in settings")
         }
@@ -164,12 +166,14 @@ public final class TriageService {
         // 人工已决策的资产不再保留建议行：即使指纹未变（manual 不进指纹），
         // “generate 不建行”也必须在下次生成时落地，而不是靠 UI 过滤。
         try transactions.transaction {
+            try validateInputs()
             try repository.deleteSuggestionsForManualAssets(sessionId: sessionId)
         }
         let eligible = try repository.eligibleSuggestionCount(sessionId: sessionId)
         // 全部候选都已被人工决策（或无照片）：清空旧行，避免 `stale` 永远为真。
         if eligible == 0 {
             try transactions.transaction {
+                try validateInputs()
                 guard try gate(sessionId: sessionId) == currentGate else { throw TriageServiceError.stale }
                 try repository.replaceSuggestions(sessionId: sessionId, suggestions: [])
             }
@@ -189,6 +193,7 @@ public final class TriageService {
                    $0.inputFingerprint == currentGate.fingerprint
                        && $0.policyVersion == currentGate.policyVersion
                }) {
+                try validateInputs()
                 return try repository.summary(
                     sessionId: sessionId,
                     policyVersion: currentGate.policyVersion,
@@ -220,6 +225,7 @@ public final class TriageService {
         }
 
         try transactions.transaction {
+            try validateInputs()
             guard try gate(sessionId: sessionId) == currentGate else { throw TriageServiceError.stale }
             try repository.replaceSuggestions(sessionId: sessionId, suggestions: suggestions)
         }
@@ -258,7 +264,9 @@ public final class TriageService {
 
     // MARK: - 应用
 
-    public func apply(_ input: Confirmed<TriageApplyInput>) throws -> TriageApplyResult {
+    public func apply(
+        _ input: Confirmed<TriageApplyInput>, validateInputs: () throws -> Void = {}
+    ) throws -> TriageApplyResult {
         guard isEnabled else {
             throw TriageServiceError.policyInvalid("triage is disabled in settings")
         }
@@ -330,6 +338,10 @@ public final class TriageService {
         var feedbackEntries: [TriageFeedbackEntry] = []
 
         try transactions.transaction {
+            try validateInputs()
+            guard try gate(sessionId: payload.sessionId, policy: policy) == currentGate else {
+                throw TriageServiceError.stale
+            }
             for suggestion in selected {
                 guard let target = targets[suggestion.photoId] else {
                     skippedMissing += 1

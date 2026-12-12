@@ -15,7 +15,8 @@ public protocol CullingPageReading {
         similarity: CullingSimilarityScope?,
         sort: CullingSort,
         cursor: CullingPageCursor?,
-        limit: Int
+        limit: Int,
+        startAtPhotoId: String?
     ) throws -> (rows: [PhotoPageRow], cursor: CullingPageCursor?)
     func countFiltered(sessionId: String, filter: CullingPageFilter) throws -> Int
     func countSimilarity(sessionId: String, similarity: CullingSimilarityScope) throws -> Int

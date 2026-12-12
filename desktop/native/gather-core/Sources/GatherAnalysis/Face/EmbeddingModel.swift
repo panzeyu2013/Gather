@@ -25,6 +25,7 @@ import CryptoKit
 import Vision
 #if canImport(CoreML)
 import CoreML
+import CoreVideo
 #endif
 
 /// 嵌入模型规格（写入 face_observations.model_id/model_version 并参与分析签名）。
@@ -371,7 +372,7 @@ public enum FaceEmbeddingFingerprint {
 
 /// 专用人脸嵌入模型（ArcFace/SFace/AdaFace 等转换出的 CoreML 模型）。
 /// 支持 .mlmodel（运行时编译）与 .mlmodelc（已编译）；要求 112×112 **图像输入**、
-/// 单张人脸向量输出；推理在 Vision 的 VNCoreMLRequest 中执行（自动处理图像缩放）。
+/// 单张人脸向量输出。RAW 推理可将内置 SFace 的对齐像素直接送入 Core ML。
 ///
 /// 加载策略（2026-10-30，目标是**不重复写盘**）：
 ///   · `.mlmodelc`：直接 `MLModel(contentsOf:)`，只读、零写入；
@@ -390,16 +391,17 @@ public enum FaceEmbeddingFingerprint {
 /// 随包分发（代价是编译产物与 OS 版本耦合）。
 /// 模型实例本身按文件指纹缓存，批内不会重复加载。若将来接入的模型要求非 112 边长输入，
 /// 需同时扩模板与设置。
-/// `@unchecked Sendable` 依据：存储属性只有 `spec`（值类型，不可变）与 `model`（MLModel，
-/// 加载后不可变，CoreML 支持多线程并发 prediction）；每次 `embed` 都新建
-/// VNCoreMLRequest/VNImageRequestHandler，不共享可变状态，故无需加锁。
+/// Each call prepares its own pixels and request. Copies share the prediction
+/// lock because both the direct and Vision routes use the same Core ML model.
 public struct CoreMLFaceEmbedder: FaceEmbeddingProvider, @unchecked Sendable {
     public let spec: FaceEmbeddingSpec
     private let model: MLModel
     private let visionModel: VNCoreMLModel
+    private let predictionLock = NSLock()
     /// 被选中的输出名（VNCoreMLFeatureValueObservation.featureName 用它挑结果，
     /// 多输出模型下不能靠 results.first 的顺序）。
     private let outputName: String
+    private let nativePixelInputName: String?
 
     public init(modelURL: URL, modelVersion: String, computeUnits: String = "auto") throws {
         let fileManager = FileManager.default
@@ -435,9 +437,9 @@ public struct CoreMLFaceEmbedder: FaceEmbeddingProvider, @unchecked Sendable {
         default:
             throw FaceEmbeddingError.unsupportedModelFormat(modelURL.pathExtension)
         }
-        let imageInputs = model.modelDescription.inputDescriptionsByName.values.filter { $0.type == .image }
-        guard imageInputs.count == 1, model.modelDescription.inputDescriptionsByName.count == 1,
-              let constraint = imageInputs.first?.imageConstraint,
+        let inputs = model.modelDescription.inputDescriptionsByName
+        guard inputs.count == 1, let (inputName, input) = inputs.first, input.type == .image,
+              let constraint = input.imageConstraint,
               constraint.pixelsWide == 112, constraint.pixelsHigh == 112 else {
             throw FaceEmbeddingError.unsupportedInput("需要唯一的 112×112 图像输入")
         }
@@ -454,6 +456,11 @@ public struct CoreMLFaceEmbedder: FaceEmbeddingProvider, @unchecked Sendable {
             weightHash: hash
         )
         self.outputName = selected.name
+        // The bundled model and default compute path have bitwise parity on
+        // the prepared face format. Keep custom models on the Vision path.
+        self.nativePixelInputName = computeUnits == "auto" && constraint.pixelFormatType == kCVPixelFormatType_32BGRA
+            && modelURL.resolvingSymlinksInPath() == FaceEmbeddingModelFactory.bundledModelURL?.resolvingSymlinksInPath()
+            ? inputName : nil
         self.model = model
         do { self.visionModel = try VNCoreMLModel(for: model) }
         catch { throw FaceEmbeddingError.modelLoadFailed("\(error)") }
@@ -536,20 +543,44 @@ public struct CoreMLFaceEmbedder: FaceEmbeddingProvider, @unchecked Sendable {
     }
 
     public func embed(alignedFace: CGImage) throws -> [Double] {
-        let request = VNCoreMLRequest(model: visionModel)
-        request.imageCropAndScaleOption = .scaleFill
-        let handler = VNImageRequestHandler(cgImage: alignedFace, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            throw FaceEmbeddingError.visionRequestFailed(error.localizedDescription)
+        try predictionLock.withLock {
+            let request = VNCoreMLRequest(model: visionModel)
+            request.imageCropAndScaleOption = .scaleFill
+            let handler = VNImageRequestHandler(cgImage: alignedFace, options: [:])
+            do {
+                try handler.perform([request])
+            } catch {
+                throw FaceEmbeddingError.visionRequestFailed(error.localizedDescription)
+            }
+            // Pick the named output independently of observation order.
+            let observations = (request.results ?? []).compactMap { $0 as? VNCoreMLFeatureValueObservation }
+            let observation = observations.first { $0.featureName == outputName }
+            return try normalizedOutput(observation?.featureValue.multiArrayValue)
         }
-        // 按输出名挑结果：多输出模型的 results 顺序不保证，first 可能拿到 logits。
-        let observations = (request.results ?? []).compactMap { $0 as? VNCoreMLFeatureValueObservation }
-        let observation = observations.first { $0.featureName == outputName }
-        guard let multiArray = observation?.featureValue.multiArrayValue else {
-            throw FaceEmbeddingError.emptyOutput
+    }
+
+    func embedUsingNativePixels(_ image: CGImage) throws -> [Double]? {
+        let side = FaceAlignmentTemplate.size
+        guard let nativePixelInputName, image.width == side, image.height == side,
+              image.bitsPerComponent == 8, image.bitsPerPixel == 32, image.alphaInfo == .premultipliedLast,
+              let colorSpace = image.colorSpace, let name = colorSpace.name,
+              CFEqual(name, CGColorSpace.sRGB) else { return nil }
+        var pixelBuffer: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
+        guard CVPixelBufferCreate(nil, side, side, kCVPixelFormatType_32BGRA, attributes, &pixelBuffer)
+              == kCVReturnSuccess, let pixelBuffer,
+              FaceVisionBuffers.drawBGRA(image, into: pixelBuffer, colorSpace: colorSpace) else { return nil }
+        let features = try MLDictionaryFeatureProvider(dictionary: [
+            nativePixelInputName: MLFeatureValue(pixelBuffer: pixelBuffer),
+        ])
+        return try predictionLock.withLock {
+            let output = try model.prediction(from: features)
+            return try normalizedOutput(output.featureValue(for: outputName)?.multiArrayValue)
         }
+    }
+
+    private func normalizedOutput(_ output: MLMultiArray?) throws -> [Double] {
+        guard let multiArray = output else { throw FaceEmbeddingError.emptyOutput }
         let floats = try Self.floats(from: multiArray)
         // 维度守卫：用错输出/模型被替换时宁可报错，也不把错长度的向量写进库。
         guard floats.count == spec.dimension else {

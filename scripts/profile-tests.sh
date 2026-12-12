@@ -9,7 +9,8 @@
 # （解析器自测）；真实运行模式在 Linux 上明确报错退出 2。
 #
 # >>> usage
-#   scripts/profile-tests.sh core|app [--parallel] [--filter REGEX] [--top N] [--dry-run]
+#   scripts/profile-tests.sh core|app [--parallel] [--filter REGEX] [--top N]
+#       [--skip-build] [--scratch-path PATH] [--coverage] [--dry-run] [-- swift test flags]
 #   scripts/profile-tests.sh --self-test
 #   scripts/profile-tests.sh --help
 #
@@ -17,6 +18,9 @@
 #   --parallel    透传 swift test --parallel（默认 --no-parallel，保耗时可比）
 #   --filter X    只剖析匹配 X 的测试（swift test --filter，正则）
 #   --top N       每测试耗时榜单条数（默认 30）
+#   --coverage    采集本仓生产源码行覆盖率，默认使用独立的 .build/coverage-<target>
+#   --skip-build  复用已构建的测试二进制
+#   --scratch-path PATH  覆盖 SwiftPM 构建目录
 #   --dry-run     只打印将执行/解析的命令，不真正运行（Linux 可验证参数装配）
 #   --self-test   运行解析器自测（scripts/lib/test-profile.py --self-test）
 #
@@ -55,6 +59,9 @@ FILTER=""
 TOP=30
 DRY_RUN=0
 SELF_TEST=0
+COVERAGE=0
+SKIP_BUILD=0
+SCRATCH=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --parallel) PARALLEL=1; shift ;;
@@ -71,6 +78,13 @@ while [ "$#" -gt 0 ]; do
             ;;
         --top=*) TOP="${1#--top=}"; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
+        --coverage) COVERAGE=1; shift ;;
+        --skip-build) SKIP_BUILD=1; shift ;;
+        --scratch-path)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die "--scratch-path 需要路径"
+            SCRATCH="$2"
+            shift 2
+            ;;
         --self-test) SELF_TEST=1; shift ;;
         -h|--help) usage; exit 0 ;;
         --) shift; break ;;
@@ -82,10 +96,9 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
-[ "$#" -eq 0 ] || die "多余参数：$*"
 
 if [ "$SELF_TEST" = 1 ]; then
-    [ -z "$TARGET" ] || die "--self-test 不接受目标参数"
+    [ -z "$TARGET" ] && [ "$#" -eq 0 ] || die "--self-test 不接受额外参数"
     command -v python3 >/dev/null 2>&1 || die "缺少 python3（解析器自测需要）"
     [ -f "$PROFILE_PY" ] || die "缺少解析器 $PROFILE_PY"
     exec python3 "$PROFILE_PY" --self-test
@@ -96,6 +109,9 @@ case "$TARGET" in
     app) PKG="$ROOT/desktop/native/gather-app" ;;
     *) die "未知目标 ${TARGET:-<空>}（core|app）" ;;
 esac
+if [ "$COVERAGE" = 1 ] && [ -z "$SCRATCH" ]; then
+    SCRATCH="$ROOT/.build/coverage-$TARGET"
+fi
 case "$TOP" in
     ''|*[!0-9]*) die "--top 必须是正整数（当前 '$TOP'）" ;;
 esac
@@ -141,8 +157,12 @@ cleanup() {
 trap cleanup EXIT
 
 # 命令装配（--dry-run 与真实运行共用，避免两套口径漂移）。
-SWIFT_CMD=(swift test --package-path "$PKG"
-    --explicit-target-dependency-import-check error)
+SWIFT_BASE=(swift test --package-path "$PKG" --explicit-target-dependency-import-check error)
+if [ -n "$SCRATCH" ]; then SWIFT_BASE+=(--scratch-path "$SCRATCH"); fi
+SWIFT_BASE+=("$@")
+SWIFT_CMD=("${SWIFT_BASE[@]}")
+if [ "$COVERAGE" = 1 ]; then SWIFT_CMD+=(--enable-code-coverage); fi
+if [ "$SKIP_BUILD" = 1 ]; then SWIFT_CMD+=(--skip-build); fi
 if [ "$PARALLEL" = 1 ]; then
     SWIFT_CMD+=(--parallel)
 else
@@ -160,6 +180,9 @@ fi
 CMD+=("${SWIFT_CMD[@]}")
 REPORT_CMD=(python3 "$PROFILE_PY" --events "$EVENTS" --time-stats "$TIME_FILE"
     --top "$TOP")
+if [ "$COVERAGE" = 1 ]; then
+    COVERAGE_CMD=("${SWIFT_BASE[@]}" --show-codecov-path)
+fi
 
 if [ "$DRY_RUN" = 1 ]; then
     echo "== profile-tests.sh --dry-run（不执行；Linux 可验证参数装配）=="
@@ -183,6 +206,11 @@ if [ "$DRY_RUN" = 1 ]; then
     printf '  '
     printf '%q ' "${REPORT_CMD[@]}"
     printf '\n'
+    if [ "$COVERAGE" = 1 ]; then
+        printf '覆盖率输入: '
+        printf '%q ' "${COVERAGE_CMD[@]}"
+        printf '\n'
+    fi
     rmdir "$WORK" 2>/dev/null || true
     exit 0
 fi
@@ -196,6 +224,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 command -v swift >/dev/null 2>&1 \
     || die "缺少 swift（macOS 需安装 Xcode 或 Command Line Tools）"
+source "$ROOT/scripts/lib/swift-test-env.sh"
 command -v python3 >/dev/null 2>&1 || die "缺少 python3（报告解析需要）"
 [ -x /usr/bin/time ] || die "缺少 /usr/bin/time（macOS 自带；本脚本用它取 -l 统计）"
 [ -f "$PROFILE_PY" ] || die "缺少解析器 $PROFILE_PY"
@@ -242,13 +271,16 @@ if [ ! -s "$EVENTS" ]; then
     echo "  请确认本机 Swift Testing 支持 --event-stream-output-path（Swift 6.2+ 的 SwiftPM 会转发）" >&2
     exit 1
 fi
-set +e
-python3 "$PROFILE_PY" --events "$EVENTS" --time-stats "$TIME_FILE" --top "$TOP"
-REPORT_RC=$?
-set -e
-if [ "$REPORT_RC" -ne 0 ]; then
+if [ "$COVERAGE" = 1 ]; then
+    if ! COVERAGE_FILE=$("${COVERAGE_CMD[@]}") || [ ! -s "$COVERAGE_FILE" ]; then
+        CLEAN=0
+        die "SwiftPM 未生成覆盖率 JSON（请核对当前构建目录与覆盖率构建选项）"
+    fi
+    REPORT_CMD+=(--coverage-json "$COVERAGE_FILE" --workspace-root "$ROOT")
+fi
+if ! "${REPORT_CMD[@]}"; then
     CLEAN=0
-    echo "profile-tests.sh: 剖析报告生成失败（exit ${REPORT_RC}）；事件流/计时/日志保留在 $WORK" >&2
+    echo "profile-tests.sh: 剖析报告生成失败；事件流/计时/日志保留在 $WORK" >&2
     exit 1
 fi
 

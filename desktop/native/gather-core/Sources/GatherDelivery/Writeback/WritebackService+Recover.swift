@@ -6,6 +6,7 @@ import GatherPersistence
 import GatherProtocol
 
 extension WritebackService {
+    private static let missingWritebackEvidence = "XMP_WRITEBACK_ORIGINAL_UNKNOWN"
     // MARK: - 交付写租约 trace（P2）
 
     /// 写租约事件：`trace=delivery:<id>/rev:<revision>/lease` + op/phase/reason。
@@ -54,6 +55,7 @@ extension WritebackService {
     /// cleaned（审计终态）或 CAS 失配返回 nil，由调用方把本交付的项标 failed。
     func beginDeliveryWrite(xmpPath: String) throws -> DeliveryRow? {
         guard let current = try deliveryRepo.get(xmpPath) else { return nil }
+        if current.errorMessage == Self.missingWritebackEvidence { return nil }
         switch current.typedStatus {
         case .some(.writing):
             // 崩溃遗留或并发写者：只有本 owner 续租、或旧 heartbeat 过期才能接管。
@@ -131,7 +133,26 @@ extension WritebackService {
                 result.errors.append("DELIVERY_WRITE_CAS_FAILED: \(path)")
                 continue
             }
-            if group.contains(where: { $0.item.typedStatus == .written }) {
+            let itemWasWritten = group.contains { $0.item.typedStatus == .written }
+            let unknownOriginal = itemWasWritten && !row.hasOriginalTargetEvidence
+            // An unreceipted file at a previously absent target could be ours or an external edit.
+            let unreceiptedSidecar = !itemWasWritten && row.backupPath.isEmpty
+                && xmp.fileExists(path)
+            if unknownOriginal || unreceiptedSidecar {
+                do {
+                    if try stateWriter.markConflict(
+                        xmpPath: path, revision: row.revision,
+                        errorMessage: Self.missingWritebackEvidence,
+                        leaseOwner: leaseOwner) != nil {
+                        result.failed += 1
+                    }
+                    result.errors.append("\(Self.missingWritebackEvidence): \(path)")
+                } catch {
+                    result.errors.append("DELIVERY_WRITE_FAILED: \(path): \(error)")
+                }
+                continue
+            }
+            if itemWasWritten {
                 var baseValues = stale.baseValues
                 let photoId = group.first?.item.photoId ?? ""
                 let photoPath = recoveryPhotoPath(
@@ -168,7 +189,6 @@ extension WritebackService {
                         xmpPath: path, revision: row.revision,
                         leaseOwner: leaseOwner,
                         baseFingerprint: fingerprint, baseValues: baseValues,
-                        backupPath: stale.backupPath,
                         timestamp: nowISOString()) != nil {
                         result.written += 1
                     } else {

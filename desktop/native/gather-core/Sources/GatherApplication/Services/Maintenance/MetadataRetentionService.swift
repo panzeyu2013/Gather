@@ -474,10 +474,12 @@ public struct MetadataRetentionService: Sendable {
     private func purgeOrphanBackups(sessionId: String?, result: inout MetadataRetentionResult) {
         let roots: [String]
         let referenced: Set<String>
+        let awaitingReview: Set<String>
         do {
             roots = try lifecycle.orphanRoots(sessionId: sessionId)
             // 引用集合不分作用域——见上面的说明，这是"删错方向"的唯一防线。
             referenced = try lifecycle.referencedBackupPaths()
+            awaitingReview = try lifecycle.backupTargetsRequiringReview()
         } catch {
             result.errors.append(
                 "METADATA_RETENTION_ORPHAN_QUERY_FAILED: \(String(describing: error))")
@@ -499,8 +501,12 @@ public struct MetadataRetentionService: Sendable {
                 // 校验"的受控备份（.gather-backup-/.gather-header-）才进备份口径；
                 // 崩溃残留的 .<photo>.gather-embedded-<uuid> 照片拷贝走独立口径
                 // （同目录原照片仍在）。两种都不再按"名字含标记"盲删。
-                let isBackup = DeliveryBackupPath.anchoredXMPPath(
-                    forBackupName: name, inDirectory: root) != nil
+                let backupTarget = DeliveryBackupPath.anchoredXMPPath(
+                    forBackupName: name, inDirectory: root)
+                if let backupTarget, awaitingReview.contains(XMPBackupNaming.fold(backupTarget)) {
+                    continue
+                }
+                let isBackup = backupTarget != nil
                 let isEmbeddedTemp = !isBackup
                     && DeliveryBackupPath.isRecoverableEmbeddedTemp(
                         name: name, inDirectory: root)

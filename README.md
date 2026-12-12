@@ -74,19 +74,16 @@ decisions back through metadata.
 # Or both: ./scripts/test.sh all
 ```
 
-All four test entries default to a disposable APFS RAM volume: `$TMPDIR`,
-`GATHER_TEMP_ROOT` and the clang module cache live in memory; `.build` and the
-model compile cache stay on disk (incremental). Set `GATHER_TEST_RAM=0` to opt
-out for one run.
+The local and CI test runners default to a disposable APFS RAM volume for
+`$TMPDIR` and `GATHER_TEMP_ROOT`. Scratch databases and fixtures use the volume.
+Build products, Clang modules and compiled models stay in `.build` for reuse.
+Set `GATHER_TEST_RAM=0` to opt out for one run.
 
-The split is implemented in `scripts/test.sh` (local parallel main batch plus a
-serial batch for tests that touch process-global logger/SQLite state). CI runs
-the same logic through `scripts/run-swift-tests.sh`, serial with a log file and a
-20-minute watchdog: in-process parallelism plus blocking locks starved the 3–4
-vCPU CI runner's cooperative pool (2026-10-29, documented in the workflow's
-`Core tests` step). Use `./scripts/test.sh <core|app> --no-parallel` as the single
-diagnostic command; the separate test-runtime audit document was removed in the
-2026-11-18 docs cleanup.
+The local Core runner puts tests that touch process-global logger or SQLite
+state in a separate serial batch. Use `./scripts/test.sh <core|app> --no-parallel`
+for a single serial pass. CI uses `scripts/run-swift-tests.sh` with a 20-minute
+watchdog and retains the full log on failure. Serial execution prevents blocking
+locks from starving the CI runner's cooperative thread pool.
 
 The default suites are correctness-only. Quality/recall/F1 baselines and
 CoreML/Vision model inference are opt-in and run manually (the scheduled nightly

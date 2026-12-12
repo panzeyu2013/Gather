@@ -39,6 +39,10 @@ public final class SessionService {
     private let dimensionsProvider: (String) throws -> (width: Int, height: Int)
 
     private let sessionRepo: any SessionRepository
+
+    func indexSequence(sessionId: String) throws -> Int {
+        try sessionRepo.getIndexSeq(id: sessionId)
+    }
     private let photoRepo: any PhotoRepository
     private let faceRepo: any FaceRepository
     private let personRepo: any PersonRepository
@@ -225,6 +229,16 @@ public final class SessionService {
         )
     }
 
+    /// Confirm the current session contains the exact output paths before
+    /// durable move ingest is allowed to release its originals.
+    func visibleIngestPaths(sessionId: String, paths: Set<String>) throws -> Set<String> {
+        Set(try photoRepo.getBySessionProjection(sessionId: sessionId).compactMap { row in
+            guard paths.contains(row.filepath), row.status != "missing",
+                  PhotoVisibility.isVisible(archivedAt: row.archivedAt) else { return nil }
+            return row.filepath
+        })
+    }
+
     /// P1 / D：会话内已有照片的校验和（摄取去重）。只取已回填的行。
     /// - Parameter matchingSizes: 非空时只对文件大小命中的未回填照片现算哈希；
     ///   避免一次摄取把整库未回填照片全部读一遍。
@@ -351,12 +365,17 @@ public final class SessionService {
     func refreshPhotoFingerprints(
         sessionId: String, filepaths: [String]
     ) throws -> Int {
-        guard !filepaths.isEmpty else { return 0 }
+        try refreshPhotoFingerprintPaths(sessionId: sessionId, filepaths: filepaths).count
+    }
+
+    /// Return the paths actually refreshed so move cleanup can gate each replacement.
+    func refreshPhotoFingerprintPaths(sessionId: String, filepaths: [String]) throws -> Set<String> {
+        guard !filepaths.isEmpty else { return [] }
         var photoIdByPath: [String: String] = [:]
         for row in try photoRepo.getBySessionProjection(sessionId: sessionId) {
             photoIdByPath[row.filepath] = row.id
         }
-        var refreshed = 0
+        var refreshed = Set<String>()
         for filepath in Set(filepaths) {
             guard let photoId = photoIdByPath[filepath] else { continue }
             do {
@@ -367,7 +386,7 @@ public final class SessionService {
                 let sum = try FileHasher.sha256File(filepath)
                 try photoRepo.updateChecksum(
                     photoId: photoId, checksum: sum, fileSize: size, fileMtimeMs: mtimeMs)
-                refreshed += 1
+                refreshed.insert(filepath)
             } catch {
                 GatherLogger.log(
                     "refreshPhotoFingerprints skipped \(filepath): \(error)", level: .warn)

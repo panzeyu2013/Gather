@@ -125,30 +125,28 @@ public final class ModelReviewService: @unchecked Sendable {
         isCancelled: () -> Bool = { false },
         onProgress: ((Int, Int) -> Void)? = nil
     ) async throws -> [ModelReviewResult] {
-        let allPhotos = try photoRepo.getBySessionProjection(sessionId: sessionId)
-        let requested = photoIds.map(Set.init)
-        let photos = requested.map { set in allPhotos.filter { set.contains($0.id) } }
-            ?? PhotoAssets.collapse(allPhotos)
+        let projection = try photoIds.map {
+            try photoRepo.getBySessionProjection(sessionId: sessionId, photoIds: Set($0))
+        } ?? photoRepo.getBySessionProjection(sessionId: sessionId)
+        let visible = projection.filter { PhotoVisibility.isVisible(archivedAt: $0.archivedAt) }
+        let photos = photoIds == nil ? PhotoAssets.collapse(visible) : visible
         guard !photos.isEmpty else { return [] }
 
         let facesByPhoto = Dictionary(grouping: try faceBoxes(sessionId, photos.map(\.id)),
                                       by: \.photoId)
         let cached = try modelReviewRepo.latest(photoIds: photos.map(\.id))
 
-        var inserts: [ModelReviewInsert] = []
-        inserts.reserveCapacity(photos.count)
         var resultsByIndex = [ModelReviewResult?](repeating: nil, count: photos.count)
-        var collectedSemantics: [PhotoSemanticsInsert] = []
 
         // §3.11.5：语义索引默认关闭（semantic_index_enabled=0）。开启时在同一次解码上
         // 顺手采集；已建过语义行的照片不重复采集（升级/回填只补缺失的那些）。
         let semanticsStore = collectSemantics ? semantics : nil
-        var indexedPhotoIds: Set<String> = []
+        var coveredSemanticPhotoIds: Set<String> = []
         if let semanticsStore {
             // Only successfully evaluated replacements supersede older semantics.
             let semanticsVersion = ImageSemanticsExtractor.modelVersion
             do {
-                indexedPhotoIds = try semanticsStore.indexedPhotoIds(
+                coveredSemanticPhotoIds = try semanticsStore.indexedPhotoIds(
                     sessionId: sessionId, modelVersion: semanticsVersion)
             } catch {
                 // 读语义索引失败不该阻断初审：本批按"未建索引"处理（可能重复采集）。
@@ -175,7 +173,7 @@ public final class ModelReviewService: @unchecked Sendable {
             work.append(WorkItem(
                 index: index, photo: photo, faces: faces,
                 fingerprint: fingerprint, cached: cachedResult,
-                needSemantics: semanticsStore != nil && !indexedPhotoIds.contains(photo.id)))
+                needSemantics: semanticsStore != nil && !coveredSemanticPhotoIds.contains(photo.id)))
         }
 
         var completed = 0
@@ -222,29 +220,29 @@ public final class ModelReviewService: @unchecked Sendable {
                 }
                 // 失败行不落库：否则本地化瞬时失败会被 REPLACE 刷新 updated_at，
                 // 让 triage 指纹（count+max updated_at）反复变化、建议永久 stale。
-                guard result.status == .succeeded else { continue }
-                if let assetFileId = photos[item.index].assetFileId,
-                   let insert = makeInsert(result: result, assetFileId: assetFileId) {
+                guard result.status == .succeeded, work[item.index].cached == nil else { continue }
+                if let insert = makeInsert(result: result, photo: photos[item.index]) {
                     batchInserts.append(insert)
                 }
             }
             // 每批落库：取消/崩溃时已完成的批次不丢，下次只补剩余照片。
-            if !batchInserts.isEmpty {
-                try modelReviewRepo.insertResults(
-                    batchInserts, modelId: Self.modelId, modelVersion: Self.modelVersion)
-            }
+            if isCancelled() { throw CancellationError() }
+            let inputsAreCurrent = try modelReviewRepo.insertResults(
+                batchInserts, modelId: Self.modelId, modelVersion: Self.modelVersion)
             // 语义行与模型行分开落库：语义失败不影响初审结果（+ 便于灰度和清空）。
             writeSemantics(batchSemantics)
-            collectedSemantics.append(contentsOf: batchSemantics)
+            guard inputsAreCurrent else {
+                throw DBError.message("模型初审期间照片已变化，请重新运行模型初审")
+            }
+            coveredSemanticPhotoIds.formUnion(batchSemantics.lazy.map(\.photoId))
             completed += batch.count
             onProgress?(completed, photos.count)
         }
         // 语义回填：模型结果命中缓存（不需要重跑初审）但缺语义行的照片，
         // 单独补一次解码。只在"刚开启语义索引"时发生一次，不改变初审结果。
         if let semanticsStore {
-            let covered = Set(collectedSemantics.map(\.photoId)).union(indexedPhotoIds)
             try await backfillSemantics(
-                work.filter { $0.needSemantics && !covered.contains($0.photo.id) },
+                work.filter { $0.needSemantics && !coveredSemanticPhotoIds.contains($0.photo.id) },
                 store: semanticsStore,
                 isCancelled: isCancelled)
         }
@@ -417,7 +415,8 @@ public final class ModelReviewService: @unchecked Sendable {
         }
     }
 
-    func makeInsert(result: ModelReviewResult, assetFileId: String) -> ModelReviewInsert? {
+    func makeInsert(result: ModelReviewResult, photo: PhotoProjectionRow) -> ModelReviewInsert? {
+        guard let assetFileId = photo.assetFileId else { return nil }
         let json: Data
         do {
             json = try jsonEncoder.encode(result)
@@ -436,7 +435,8 @@ public final class ModelReviewService: @unchecked Sendable {
             resultJson: String(data: json, encoding: .utf8) ?? "{}",
             warningsJson: warnings,
             fingerprint: result.inputFingerprint,
-            updatedAt: result.updatedAt)
+            updatedAt: result.updatedAt,
+            source: .init(photo: photo))
     }
 
     // MARK: - 语义（photo_semantics）

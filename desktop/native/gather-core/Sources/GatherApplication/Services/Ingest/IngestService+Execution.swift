@@ -311,7 +311,7 @@ extension IngestService {
         return (secondRoot as NSString).appendingPathComponent(String(target.dropFirst(root.count + 1)))
     }
 
-    private func failure(_ path: String, error: any Error, context: String? = nil) -> IngestFailure {
+    func failure(_ path: String, error: any Error, context: String? = nil) -> IngestFailure {
         let message = context.map { "\($0)：\(error)" } ?? String(describing: error)
         let code = (error as? any CodedError)?.code ?? .INGEST_TRANSFER_FAILED
         return IngestFailure(sourcePath: path, message: message, code: code.rawValue,
@@ -319,12 +319,22 @@ extension IngestService {
     }
 }
 
-private struct FileVersion: Equatable {
+struct FileVersion: Codable, Equatable {
     let device: dev_t
     let inode: ino_t
     let size: off_t
     let modifiedSeconds: Int
     let modifiedNanoseconds: Int
+    let birthSeconds: Int
+    let birthNanoseconds: Int
+
+    static func existing(at path: String) throws -> FileVersion? {
+        do {
+            return try FileVersion(path)
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            return nil
+        }
+    }
 
     init(_ path: String) throws {
         var info = stat()
@@ -337,6 +347,8 @@ private struct FileVersion: Equatable {
         size = info.st_size
         modifiedSeconds = info.st_mtimespec.tv_sec
         modifiedNanoseconds = info.st_mtimespec.tv_nsec
+        birthSeconds = info.st_birthtimespec.tv_sec
+        birthNanoseconds = info.st_birthtimespec.tv_nsec
     }
 
     func requireUnchanged(at path: String) throws {
@@ -372,7 +384,7 @@ private func pathExists(_ path: String) -> Bool {
     return lstat(path, &info) == 0
 }
 
-private func renameExclusively(_ source: String, to destination: String) throws {
+func renameExclusively(_ source: String, to destination: String) throws {
     guard renamex_np(source, destination, UInt32(RENAME_EXCL)) == 0 else {
         let failure = errno
         if failure == EEXIST { throw IngestService.IngestError.destinationExists(destination) }
@@ -386,6 +398,6 @@ private func renameExclusively(_ source: String, to destination: String) throws 
     }
 }
 
-private func fileError(_ error: Int32, path: String) -> NSError {
+func fileError(_ error: Int32, path: String) -> NSError {
     NSError(domain: NSPOSIXErrorDomain, code: Int(error), userInfo: [NSFilePathErrorKey: path])
 }

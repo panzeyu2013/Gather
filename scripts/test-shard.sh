@@ -512,6 +512,14 @@ while [ "$index" -lt "$N" ]; do
     index=$((index + 1))
 done
 
+shard_command() {
+    local index="$1"
+    SHARD_CMD=(swift test --package-path "$PKG"
+        --explicit-target-dependency-import-check error --no-parallel)
+    if [ "$index" -gt 0 ]; then SHARD_CMD+=(--skip-build); fi
+    SHARD_CMD+=(--filter "${SHARD_ALT[$index]}")
+}
+
 if [ "$DRY_RUN" = 1 ]; then
     echo "== test-shard.sh --dry-run（不执行；Linux 可验证分片）=="
     echo "目标: ${TARGET}（${PKG}）"
@@ -522,8 +530,10 @@ if [ "$DRY_RUN" = 1 ]; then
     while [ "$shard" -lt "$SHARDS" ]; do
         echo ""
         echo "shard $((shard + 1))/${SHARDS}：覆盖单元 ${SHARD_UNITS[$shard]} 个 / @Test ${SHARD_TESTS[$shard]} 个"
-        printf "  swift test --package-path %s --filter '%s'\n" \
-            "$PKG" "${SHARD_ALT[$shard]}"
+        shard_command "$shard"
+        printf '  '
+        printf '%q ' "${SHARD_CMD[@]}"
+        printf '\n'
         shard=$((shard + 1))
     done
     exit 0
@@ -532,6 +542,7 @@ fi
 # 真实运行（平台闸门已在前面通过）：swift 就绪即可。
 command -v swift >/dev/null 2>&1 \
     || die "缺少 swift（macOS 需安装 Xcode 或 Command Line Tools）"
+source "$ROOT/scripts/lib/swift-test-env.sh"
 
 # 与 profile-tests.sh 同因：TempHygiene 会清 gather-*，分片工作目录改用 .gather- 前缀。
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/.gather-shard-XXXXXX")"
@@ -570,9 +581,8 @@ while [ "$shard" -lt "$SHARDS" ]; do
     echo ""
     echo "== shard $((shard + 1))/${SHARDS}（单元 ${SHARD_UNITS[$shard]} 个 / @Test ${SHARD_TESTS[$shard]} 个）"
     STARTED_AT=$(date +%s)
-    if swift test --package-path "$PKG" \
-        --explicit-target-dependency-import-check error \
-        --filter "${SHARD_ALT[$shard]}" >"$LOG" 2>&1; then
+    shard_command "$shard"
+    if "${SHARD_CMD[@]}" >"$LOG" 2>&1; then
         RC=0
     else
         RC=$?

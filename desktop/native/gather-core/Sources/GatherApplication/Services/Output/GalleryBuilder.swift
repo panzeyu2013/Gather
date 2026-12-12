@@ -17,8 +17,6 @@
 
 import Foundation
 import GatherProtocol
-import CoreGraphics
-import ImageIO
 import GatherAnalysis
 
 /// 画廊单张：展示字段 + 导出产物路径（与联系表同一份模型）。
@@ -140,17 +138,22 @@ public enum GalleryBuilder {
             // 不复用旧缩略图：缩略图按"本次序号"命名，而导出文件可能是 .original
             // 副本（copyItem 保留旧 mtime）。按 mtime 复用会把上一轮另一张照片的图
             // 挂到新照片名下（错图），名字前移时尤其危险。全量重建保证一致性。
-            guard render(item.path, to: thumbURL, maxDimension: options.thumbnailMaxDimension),
-                  render(item.path, to: largeURL, maxDimension: options.largeMaxDimension) else {
+            let previews: (thumbnail: Data, large: Data, width: Int, height: Int)
+            do {
+                previews = try RAWDecoder.galleryPreviews(
+                    path: item.path, thumbnailSize: options.thumbnailMaxDimension,
+                    largeSize: options.largeMaxDimension)
+                try previews.thumbnail.write(to: thumbURL, options: .atomic)
+                try previews.large.write(to: largeURL, options: .atomic)
+            } catch {
                 skipped += 1
                 continue
             }
-            let size = imageSize(item.path)
             let presentation = item.presentation
             entries.append(GalleryEntry(
                 id: item.id, name: item.name, caption: item.caption,
                 thumb: "thumbs/" + thumbName, large: "large/" + largeName,
-                width: size.width, height: size.height,
+                width: previews.width, height: previews.height,
                 title: presentation.title,
                 rating: presentation.rating,
                 label: presentation.effectiveLabel,
@@ -229,30 +232,6 @@ public enum GalleryBuilder {
     }
 
     // MARK: - 渲染
-
-    private static func render(_ path: String, to url: URL, maxDimension: Int) -> Bool {
-        guard FileManager.default.fileExists(atPath: path) else { return false }
-        let decoded: RAWDecodeResult
-        do {
-            decoded = try RAWDecoder.getThumbnail(path: path, size: maxDimension)
-        } catch {
-            return false
-        }
-        do {
-            try decoded.buffer.write(to: url, options: .atomic)
-            return true
-        } catch {
-            return false
-        }
-    }
-
-    private static func imageSize(_ path: String) -> (width: Int, height: Int) {
-        do {
-            return try RAWDecoder.getDimensions(path: path)
-        } catch {
-            return (0, 0)
-        }
-    }
 
     private static func write(_ text: String, to url: URL) throws {
         try Data(text.utf8).write(to: url, options: .atomic)

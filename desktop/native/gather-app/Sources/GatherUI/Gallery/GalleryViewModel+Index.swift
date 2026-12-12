@@ -88,7 +88,7 @@ extension GalleryViewModel {
         // shutdown 是终态：关闭后既不再发起新请求，也不允许在途响应写回状态
         //（R4 P2-4 / P0-2 的 Gallery shutdown flake：旧实现只做代次校验，
         // shutdown 后仍会写 workspaceStatus）。
-        guard !isShutdown else { return }
+        guard !isShutdown, !Task.isCancelled else { return }
         lastStatusRefreshAt = Date()
         // P2-9（审计 2）：索引头有四个并发调用方（load / 轮询 / 进度帧去抖 / 重试），
         // 旧响应后到会让进度百分比与阶段回退。只接受最新一次请求的结果。
@@ -96,7 +96,7 @@ extension GalleryViewModel {
         let requestID = statusRequestID
         do {
             let status = try await provider.workspaceStatus(sessionId)
-            guard !isShutdown, requestID == statusRequestID else { return }
+            guard !isShutdown, !Task.isCancelled, requestID == statusRequestID else { return }
             workspaceStatus = status
         } catch {
             // 索引头为辅助信息：瞬时失败静默保留旧状态，不整页报错。

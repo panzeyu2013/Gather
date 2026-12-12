@@ -241,49 +241,243 @@ extension CaptureOneBridge {
         """
     }
 
-    /// 在同一个 C1 文档内重载并复读变体。每个目标返回 0（未找到）、1（通过）或 2（值未加载）。
+    /// Scripting dictionary properties of a variant. Lists and hierarchical keyword
+    /// ancestry have no equivalent verifiable shape in the readback contract.
+    private static let reloadTextProperties: [CaptureOneReloadTextField: String] = [
+        .title: "status title", .caption: "content description", .headline: "content headline",
+        .captionWriter: "content description writer", .creatorJobTitle: "contact creator job title",
+        .credit: "status provider", .source: "status source", .copyrightNotice: "status copyright notice",
+        .usageTerms: "status rights usage terms", .jobIdentifier: "status job identifier",
+        .instructions: "status instructions", .intellectualGenre: "image intellectual genre",
+        .location: "image location", .city: "image city", .state: "image state",
+        .country: "image country", .countryCode: "image country code",
+    ]
+
+    private static func reloadTextLiteral(_ text: String) -> String {
+        var parts: [String] = []
+        var chunk = ""
+        for scalar in text.unicodeScalars {
+            if scalar.value < 32 || scalar.value == 127 {
+                if !chunk.isEmpty { parts.append(appleScriptLiteral(chunk)) }
+                chunk = ""
+                parts.append("(character id \(scalar.value))")
+            } else {
+                chunk.unicodeScalars.append(scalar)
+            }
+        }
+        if !chunk.isEmpty || parts.isEmpty { parts.append(appleScriptLiteral(chunk)) }
+        return parts.count == 1 ? parts[0] : "(" + parts.joined(separator: " & ") + ")"
+    }
+
+    static let captureOnePathHandler = """
+    on captureOnePath(pathValue)
+      if pathValue is missing value then return ""
+      if class of pathValue is text then return pathValue
+      return POSIX path of pathValue
+    end captureOnePath
+    """
+
+    static func captureOnePathSpellings(_ path: String) -> [String] {
+        let canonical = ScanPath.canonical(path)
+        var paths = path == canonical ? [path] : [path, canonical]
+        if canonical.hasPrefix("/var/") || canonical.hasPrefix("/tmp/") {
+            let alias = "/private" + canonical
+            if !paths.contains(alias) { paths.append(alias) }
+        }
+        return paths
+    }
+
+    private static func reloadIdentityHandlers(appName: String) -> String {
+        """
+        on reloadContext()
+          tell application "\(appName)"
+            if (count of documents) is 0 then return missing value
+            set activeDocument to current document
+            if activeDocument is missing value then return missing value
+            set activeCollection to current collection of activeDocument
+            if activeCollection is missing value then return missing value
+            set documentID to id of activeDocument as text
+            set documentPath to my captureOnePath(path of activeDocument)
+            set collectionID to id of activeCollection as text
+            if documentID is "" or documentPath is "" or collectionID is "" then return missing value
+            set token to my escapeField(documentID) & tab & my escapeField(documentPath) & tab & my escapeField(collectionID)
+            repeat with activeFilter in (filters of activeDocument)
+              set token to token & tab & my escapeField(contents of activeFilter)
+            end repeat
+            return {documentID, documentPath, token}
+          end tell
+        end reloadContext
+
+        on reloadVariants(targetDoc, pathCandidates)
+          tell application "\(appName)"
+            considering case
+              repeat with pathCandidate in pathCandidates
+                set requestedPath to contents of pathCandidate
+                set exactImages to {}
+                repeat with matchingImage in (every image of targetDoc whose path is requestedPath)
+                  if (path of matchingImage as text) is requestedPath then
+                    set end of exactImages to contents of matchingImage
+                  end if
+                end repeat
+                if (count of exactImages) > 1 then return missing value
+                if (count of exactImages) = 1 then return variants of (item 1 of exactImages)
+              end repeat
+            end considering
+            return {}
+          end tell
+        end reloadVariants
+
+        on reloadVariantIDs(targetVariants)
+          tell application "\(appName)"
+            set variantIDs to {}
+            considering case
+              repeat with targetVariant in targetVariants
+                set variantID to id of targetVariant as text
+                if variantID is "" or variantIDs contains variantID then return missing value
+                set end of variantIDs to variantID
+              end repeat
+            end considering
+            return variantIDs
+          end tell
+        end reloadVariantIDs
+
+        on reloadContextMatches(expectedContext)
+          set snapshot to my reloadContext()
+          if snapshot is missing value then return false
+          considering case
+            return (item 3 of snapshot) is expectedContext
+          end considering
+        end reloadContextMatches
+        """
+    }
+
+    static func reloadContextScript(appName: String) -> String {
+        """
+        \(escapedFieldHandler)
+        \(captureOnePathHandler)
+        \(reloadIdentityHandlers(appName: appName))
+        set snapshot to reloadContext()
+        if snapshot is missing value then return "ERROR" & tab & "context"
+        return "RELOAD" & tab & (item 3 of snapshot) & linefeed & "END"
+        """
+    }
+
+    /// Bind verification to one document and its collection/filter state across batches.
     static func reloadDeliveredPhotosScript(
         appName: String,
         targets: ArraySlice<CaptureOneReloadTarget>,
-        settleSeconds: Double
+        settleSeconds: Double,
+        expectedContext: String?
     ) -> String {
+        let textFields = CaptureOneReloadTextField.allCases.filter { field in
+            targets.contains { $0.textFields[field] != nil } && reloadTextProperties[field] != nil
+        }
         let entries = targets.map { target in
-            let path = appleScriptLiteral(target.photoPath)
+            let paths = "{" + captureOnePathSpellings(target.photoPath).map(reloadTextLiteral)
+                .joined(separator: ", ") + "}"
             let rating = target.rating.map(String.init) ?? "missing value"
             let colorTag = target.colorTag.map(String.init) ?? "missing value"
-            return "{\(path), \(rating), \(colorTag)}"
+            let keywords = target.keywords.map { "{" + $0.map(reloadTextLiteral).joined(separator: ", ") + "}" }
+                ?? "missing value"
+            let texts = textFields.map { target.textFields[$0].map(reloadTextLiteral) ?? "missing value" }
+            return "{" + ([paths, rating, colorTag, keywords, target.canVerify ? "true" : "false"] + texts)
+                .joined(separator: ", ") + "}"
         }.joined(separator: ", ")
+        let textReadback = textFields.enumerated().compactMap { index, field -> String? in
+            guard let property = reloadTextProperties[field] else { return nil }
+            return """
+                set expectedText to item \(index + 6) of targetEntry
+                if expectedText is not missing value then
+                  set actualValue to \(property) of v
+                  if actualValue is missing value then set actualValue to ""
+                  considering case
+                    if (actualValue as text) is not expectedText then set valuesMatch to false
+                  end considering
+                end if
+                """
+        }.joined(separator: "\n")
         return """
+        \(escapedFieldHandler)
+        \(captureOnePathHandler)
+        \(reloadIdentityHandlers(appName: appName))
         tell application "\(appName)"
-          set targetDoc to current document
+          set snapshot to my reloadContext()
+          if snapshot is missing value then return "ERROR" & tab & "context"
+          set documentID to item 1 of snapshot
+          set documentPath to item 2 of snapshot
+          set contextIdentity to item 3 of snapshot
+          set expectedContext to \(expectedContext.map(reloadTextLiteral) ?? "missing value")
+          set matchingDocuments to {}
+          considering case
+            if expectedContext is not missing value and contextIdentity is not expectedContext then return "ERROR" & tab & "context"
+            repeat with candidateDoc in (every document whose id is documentID)
+              if (id of candidateDoc as text) is documentID and (my captureOnePath(path of candidateDoc)) is documentPath then
+                set end of matchingDocuments to contents of candidateDoc
+              end if
+            end repeat
+          end considering
+          if (count of matchingDocuments) is not 1 then return "ERROR" & tab & "context"
+          set targetDoc to item 1 of matchingDocuments
           set targetsToReload to {\(entries)}
           set variantsByTarget to {}
+          set idsByTarget to {}
           repeat with targetEntry in targetsToReload
-            set requestedPath to item 1 of targetEntry
-            set matchingImages to (every image of targetDoc whose path is requestedPath)
-            set targetVariants to {}
-            repeat with img in matchingImages
-              repeat with v in (variants of img)
-                reload metadata v
-                set end of targetVariants to contents of v
-              end repeat
-            end repeat
+            set targetVariants to my reloadVariants(targetDoc, item 1 of targetEntry)
+            if targetVariants is missing value then return "ERROR" & tab & "variants"
+            set expectedIDs to my reloadVariantIDs(targetVariants)
+            if expectedIDs is missing value then return "ERROR" & tab & "variants"
             set end of variantsByTarget to targetVariants
+            set end of idsByTarget to expectedIDs
+          end repeat
+          if not (my reloadContextMatches(contextIdentity)) then return "ERROR" & tab & "context"
+          repeat with targetVariants in variantsByTarget
+            repeat with v in (contents of targetVariants)
+              reload metadata v
+            end repeat
           end repeat
           delay \(settleSeconds)
-          set report to ""
+          if not (my reloadContextMatches(contextIdentity)) then return "ERROR" & tab & "context"
+          set report to "RELOAD" & tab & contextIdentity & linefeed
           repeat with i from 1 to count of targetsToReload
             set targetEntry to item i of targetsToReload
-            set targetVariants to item i of variantsByTarget
+            set targetVariants to my reloadVariants(targetDoc, item 1 of targetEntry)
+            if targetVariants is missing value then return "ERROR" & tab & "variants"
+            set actualIDs to my reloadVariantIDs(targetVariants)
+            set expectedIDs to item i of idsByTarget
+            if actualIDs is missing value then return "ERROR" & tab & "variants"
+            if (count of actualIDs) is not (count of expectedIDs) then return "ERROR" & tab & "variants"
+            considering case
+              repeat with expectedID in expectedIDs
+                if actualIDs does not contain (contents of expectedID) then return "ERROR" & tab & "variants"
+              end repeat
+            end considering
             if (count of targetVariants) = 0 then
               set report to report & "0" & linefeed
             else
               set expectedRating to item 2 of targetEntry
               set expectedColorTag to item 3 of targetEntry
-              set valuesMatch to true
+              set expectedKeywords to item 4 of targetEntry
+              set valuesMatch to item 5 of targetEntry
               repeat with v in targetVariants
-                if expectedRating is not missing value and (rating of v) is not expectedRating then set valuesMatch to false
-                if expectedColorTag is not missing value and (color tag of v) is not expectedColorTag then set valuesMatch to false
+                if valuesMatch then
+                  if expectedRating is not missing value and (rating of v) is not expectedRating then set valuesMatch to false
+                  if expectedColorTag is not missing value and (color tag of v) is not expectedColorTag then set valuesMatch to false
+                  if expectedKeywords is not missing value then
+                    set actualKeywords to {}
+                    repeat with k in (keywords of v)
+                      set keywordParent to parent of k
+                      if keywordParent is not missing value and keywordParent is not "" then set valuesMatch to false
+                      set end of actualKeywords to (name of k as text)
+                    end repeat
+                    if (count of expectedKeywords) is not (count of actualKeywords) then set valuesMatch to false
+                    considering case
+                      repeat with expectedKeyword in expectedKeywords
+                        if actualKeywords does not contain (contents of expectedKeyword) then set valuesMatch to false
+                      end repeat
+                    end considering
+                  end if
+                  \(textReadback)
+                end if
               end repeat
               if valuesMatch then
                 set report to report & "1" & linefeed
@@ -292,7 +486,8 @@ extension CaptureOneBridge {
               end if
             end if
           end repeat
-          return report
+          if not (my reloadContextMatches(contextIdentity)) then return "ERROR" & tab & "context"
+          return report & "END"
         end tell
         """
     }

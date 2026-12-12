@@ -257,6 +257,8 @@ struct KeywordFacetTests {
         #expect(query.criteria == nil)
         #expect(query.sortBy == nil)
         #expect(query.sortOrder == nil)
+        #expect(query.startAtPhotoId == nil)
+        #expect(query.startAtFilepath == nil)
         #expect(query.afterFirstRowid == 7)
         #expect(!query.hasCriteria)
 
@@ -268,6 +270,15 @@ struct KeywordFacetTests {
         #expect(withCriteria.hasCriteria)
         #expect(withCriteria.sortOrder == "desc", "方向归一化为小写")
         #expect(withCriteria.isDescending)
+
+        let anchored = try JSONDecoder().decode(PhotoPageQuery.self, from: Data("""
+            {"sessionId":"s-1","startAtPhotoId":"photo","startAtFilepath":"/fallback.jpg"}
+            """.utf8))
+        #expect(anchored.startAtPhotoId == "photo")
+        #expect(anchored.startAtFilepath == "/fallback.jpg")
+        #expect(throws: GatherError.self) {
+            _ = try PhotoPageQuery(sessionId: "s-1", afterFirstRowid: 7, startAtPhotoId: "photo")
+        }
 
         #expect(throws: GatherError.self) {
             _ = try PhotoPageQuery(sessionId: "s-1", sortBy: "date_taken")

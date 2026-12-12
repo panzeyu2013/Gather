@@ -125,6 +125,20 @@ struct DatabaseFacadeTests {
         #expect(try database.checkpoint() == true)
     }
 
+    @Test("逐行映射中途失败后重置语句并清除绑定")
+    func mappedQueryResetsAfterRowMappingThrows() throws {
+        let connection = try DBConnection(path: ":memory:")
+        let statement = try connection.prepare("SELECT ? UNION ALL SELECT ?")
+
+        #expect(throws: TestError.self) {
+            _ = try statement.queryMapped([.int(1), .int(2)]) { row in
+                if row[0] == .int(2) { throw TestError() }
+                return row[0]
+            }
+        }
+        #expect(try statement.query([.int(3)]) == [[.int(3)], [.null]])
+    }
+
     // MARK: 2. 文件库重开
 
     @Test("文件库：新建→关闭→重开保留数据；关闭后调用抛 .closed")
@@ -160,7 +174,11 @@ struct DatabaseFacadeTests {
             let old = try Database.open(at: path)
             defer { old.close() }
             try old.write { db in
-                try db.exec("DROP TABLE similarity_hash_artifacts; DROP TABLE group_analysis_state;")
+                try db.exec("""
+                    DROP TABLE similarity_hash_artifacts;
+                    DROP TABLE group_analysis_state;
+                    ALTER TABLE deliveries DROP COLUMN original_target_absent;
+                    """)
                 try insertSession(db, id: "keep", name: "previous catalogue")
                 try db.exec("""
                     INSERT INTO photos (id, session_id, filepath, created_at, updated_at)
@@ -484,7 +502,7 @@ struct DatabaseFacadeTests {
 
         #expect(try database.read { try scalarInt($0, "PRAGMA user_version") } == SchemaCurrent.userVersion)
         #expect(try database.read { try userTables($0).count } == expectedCurrentTableCount)
-        #expect(try database.read { try userColumnCount($0) } == 461, "重置后必须是当前 461 列")
+        #expect(try database.read { try userColumnCount($0) } == SchemaCurrent.expectedColumnCount)
         let columns = try database.read { try columnNames($0, table: "similarity_cluster_meta") }
         #expect(columns.isSuperset(of: ["algorithm_version", "input_signature", "state_digest"]),
                 "重置后必须带 Cut 5 三列，实际 \(columns.sorted())")
@@ -522,7 +540,7 @@ struct DatabaseFacadeTests {
         let database = try Database.open(at: path)
         defer { database.close() }
         #expect(database.outcome == .opened(SchemaCurrent.userVersion))
-        #expect(try database.read { try userColumnCount($0) } == 461)
+        #expect(try database.read { try userColumnCount($0) } == SchemaCurrent.expectedColumnCount)
         #expect(try database.read {
             try $0.prepare("SELECT COUNT(*) FROM sessions WHERE id = ?").get([.text("keep-me")])?[0].intValue
         } == 1, "重开必须保留数据")
@@ -550,7 +568,7 @@ struct DatabaseFacadeTests {
         defer { database.close() }
 
         #expect(try database.read { try scalarInt($0, "PRAGMA user_version") } == SchemaCurrent.userVersion)
-        #expect(try database.read { try userColumnCount($0) } == 461)
+        #expect(try database.read { try userColumnCount($0) } == SchemaCurrent.expectedColumnCount)
         #expect(try database.read { try scalarInt($0, "SELECT COUNT(*) FROM sessions") } == 0)
         let copies = try incompatibleCopies(in: directory)
         let copiedMains = copies.filter { !$0.hasSuffix("-wal") && !$0.hasSuffix("-shm") }

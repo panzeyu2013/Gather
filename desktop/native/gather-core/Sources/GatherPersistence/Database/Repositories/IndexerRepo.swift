@@ -100,14 +100,29 @@ public final class IndexerRepo {
             FROM asset_files af
             JOIN photos p ON p.asset_file_id = af.id
             WHERE p.session_id = ?
-          """).query([.text(sessionId)]).map { row in
-            AssetFileStatRow(
-                id: row[0].textValue ?? "",
-                fileSize: row[1].intValue ?? 0,
-                fileMtimeMs: row[2].doubleValue ?? 0,
-                checksum: row[3].textValue ?? ""
-            )
+          """).query([.text(sessionId)]).map(Self.fileStatRow)
+    }
+
+    public func fileStats(sessionId: String, assetFileIds: Set<String>) throws -> [AssetFileStatRow] {
+        guard !assetFileIds.isEmpty else { return [] }
+        var stats: [AssetFileStatRow] = []
+        let statements = DBStatementCache()
+        for chunk in Array(assetFileIds).chunked(by: 800) {
+            let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
+            let rows = try statements.statement(connection, """
+                SELECT af.id, af.file_size, af.file_mtime_ms, af.checksum
+                FROM asset_files af WHERE af.id IN (\(placeholders))
+                  AND EXISTS (SELECT 1 FROM photos p
+                              WHERE p.asset_file_id = af.id AND p.session_id = ?)
+                """).query(chunk.map { .text($0) } + [.text(sessionId)])
+            stats.append(contentsOf: rows.map(Self.fileStatRow))
         }
+        return stats
+    }
+
+    private static func fileStatRow(_ row: DBRow) -> AssetFileStatRow {
+        AssetFileStatRow(id: row[0].textValue ?? "", fileSize: row[1].intValue ?? 0,
+                         fileMtimeMs: row[2].doubleValue ?? 0, checksum: row[3].textValue ?? "")
     }
 
     /// 已存在照片的 asset_files 刷新（内容变化时 checksum 走 CASE 保留旧值）。

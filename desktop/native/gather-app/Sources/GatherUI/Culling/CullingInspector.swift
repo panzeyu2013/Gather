@@ -427,8 +427,9 @@ struct CullingInspector: View {
                                     .photo.filename ?? String(id.prefix(8))
                             },
                             onSelect: { id in
-                                viewModel.gridClick(id, modifiers: [])
-                                layoutMode = .grid
+                                let result = await viewModel.locateSemanticHit(id)
+                                if case .located = result { layoutMode = .grid }
+                                return result
                             })
                     }
                 case .editor:

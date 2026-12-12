@@ -3,7 +3,6 @@ import CoreGraphics
 import Foundation
 import GatherAnalysis
 import GatherProtocol
-import ImageIO
 import Synchronization
 
 struct IdentityManifest: Decodable {
@@ -233,6 +232,7 @@ struct IdentityBenchmarkInput {
         var photoIds = Set<String>()
         var detections: [DetectedIdentityFace] = []
         var failedPhotos = 0
+        let buffers = FaceVisionBuffers()
         for file in photos.keys.sorted(by: { $0.path < $1.path }) {
             guard let annotations = photos[file], let first = annotations.first, first.split == split else { continue }
             try Task.checkCancellation()
@@ -243,14 +243,10 @@ struct IdentityBenchmarkInput {
             try autoreleasepool {
                 let faces: [FaceEncodeResult]
                 do {
-                    let preview = try RAWDecoder.getPreview(path: file.path, maxDimension: maxDimension)
-                    guard let source = CGImageSourceCreateWithData(preview.buffer as CFData, nil),
-                          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-                        throw IdentityBenchmarkError(message: "Cannot decode photo")
-                    }
-                    faces = try FaceEncoder.encodeFacesDetailed(
-                        in: image, confidenceThreshold: confidence, maxDetections: maxDetections,
-                        embedder: probe, nmsThreshold: nms).faces
+                    let input = try FaceInferenceInput.decodeOrientedPixels(path: file.path, maxDimension: maxDimension)
+                    faces = try input.encodeFaces(
+                        confidenceThreshold: confidence, maxDetections: maxDetections,
+                        embedder: probe, nmsThreshold: nms, buffers: buffers).faces
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {

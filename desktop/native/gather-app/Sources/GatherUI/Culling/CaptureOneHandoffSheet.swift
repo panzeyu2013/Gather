@@ -33,7 +33,7 @@ struct CaptureOneHandoffSheet: View {
         self.viewModel = viewModel
         self.bridge = bridge
         self.mode = mode
-        _storedDocumentID = AppStorage("gather.captureOneHandoff.document.\(viewModel.sessionId)")
+        _storedDocumentID = AppStorage(CaptureOneHandoffDocument.bindingKey(sessionId: viewModel.sessionId))
     }
 
     private var l10n: L10n { languageStore?.l10n ?? L10n(language: .zhCN) }

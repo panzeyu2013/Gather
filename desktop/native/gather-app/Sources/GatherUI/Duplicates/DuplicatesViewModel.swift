@@ -279,7 +279,7 @@ public final class DuplicatesViewModel: SessionPageModel {
     }
 
     private func activeScanJobId() async -> String? {
-        let all = (try? await jobs.list(JobListFilter(includeCheckpoint: false))) ?? []
+        let all = (try? await jobs.list(JobListFilter(includeCheckpoint: false, scopeId: sessionId))) ?? []
         return all.first { job in
             job.type == .duplicateScan && job.scopeId == sessionId &&
                 [.queued, .running, .cancelling].contains(job.status)

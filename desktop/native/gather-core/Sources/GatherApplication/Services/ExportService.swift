@@ -50,24 +50,36 @@ public struct NativeExportResumeState {
     /// completedPhotoIds 无法区分「目标 XMP 已存在」与「目标 XMP 仍是最新」——
     /// 源 XMP 改过之后必须重新交付，而不是静默跳过。
     public var sidecarVersions: [String: String]
+    public var fileDigests: [String: String]
+    public var publicationID: String?
     public var onPlanned: ((String, String) -> Void)?
     public var onPlanReady: (() -> Void)?
+    public var onFileVerified: ((String, String) -> Void)?
     public var onCompleted: ((String, String) -> Void)?
+    public var persistCheckpoint: (() throws -> Void)?
 
     public init(
         destinations: [String: String] = [:],
         completedPhotoIds: Set<String> = [],
         sidecarVersions: [String: String] = [:],
+        fileDigests: [String: String] = [:],
+        publicationID: String? = nil,
         onPlanned: ((String, String) -> Void)? = nil,
         onPlanReady: (() -> Void)? = nil,
-        onCompleted: ((String, String) -> Void)? = nil
+        onFileVerified: ((String, String) -> Void)? = nil,
+        onCompleted: ((String, String) -> Void)? = nil,
+        persistCheckpoint: (() throws -> Void)? = nil
     ) {
         self.destinations = destinations
         self.completedPhotoIds = completedPhotoIds
         self.sidecarVersions = sidecarVersions
+        self.fileDigests = fileDigests
+        self.publicationID = publicationID
         self.onPlanned = onPlanned
         self.onPlanReady = onPlanReady
+        self.onFileVerified = onFileVerified
         self.onCompleted = onCompleted
+        self.persistCheckpoint = persistCheckpoint
     }
 }
 
@@ -93,7 +105,9 @@ public enum ExportServiceError: Error, Equatable, CustomStringConvertible, Local
     case sourceMissing(String)
     /// 源文件存在但不可读（权限 / 卷离线）：计划诊断与执行共用同一码（P2-9 审计 3）。
     case sourceUnreadable(String)
+    case sourceChanged
     case exportPathInvalid
+    case destinationChanged
     case formatUnsupported
     case rawConvertUnsupported
     case xmpConflict
@@ -124,7 +138,9 @@ public enum ExportServiceError: Error, Equatable, CustomStringConvertible, Local
         case .sessionNotFound: return "SESSION_NOT_FOUND"
         case .sourceMissing: return "EXPORT_SOURCE_MISSING"
         case .sourceUnreadable: return "EXPORT_SOURCE_UNREADABLE"
+        case .sourceChanged: return "EXPORT_SOURCE_CHANGED"
         case .exportPathInvalid: return "EXPORT_PATH_INVALID"
+        case .destinationChanged: return "EXPORT_DESTINATION_CHANGED"
         case .formatUnsupported: return "EXPORT_FORMAT_UNSUPPORTED"
         case .rawConvertUnsupported: return "EXPORT_RAW_CONVERT_UNSUPPORTED"
         case .xmpConflict: return "EXPORT_XMP_CONFLICT"

@@ -12,6 +12,7 @@
 // 夹具使用真实 GatherCore 服务 + 内存 SQLite，只把文件系统内容降到空会话/
 // 缺失源文件；不引用已删除的命令面，验证注册入口与开工路径共用同一套闭包。
 import Foundation
+import Synchronization
 import Testing
 import GatherProtocol
 import GatherPersistence
@@ -31,14 +32,25 @@ private struct WorkflowFixture {
     let sessionId: String
     let jobService: JobService
     let registeredTypes: [AnalysisJobType]
+    let sessionAPI: LiveSessionAPI
 
-    init(truncatedImport: Bool) throws {
+    init(
+        truncatedImport: Bool,
+        persistentCatalog: Bool = false,
+        ingestDimensions: @escaping (String) throws -> (width: Int, height: Int) = { _ in (100, 100) }
+    ) throws {
         let root = testTempRoot()
             .appendingPathComponent("gather-executor-registry-\(UUID().uuidString)", isDirectory: true)
         let exportRoot = root.appendingPathComponent("export", isDirectory: true)
         try FileManager.default.createDirectory(at: exportRoot, withIntermediateDirectories: true)
 
-        let db = try makeTestDB()
+        let db: DBConnection
+        if persistentCatalog {
+            db = try DBConnection(path: root.appendingPathComponent("catalog.sqlite").path)
+            try db.exec(SchemaCurrent.createSQL)
+        } else {
+            db = try makeTestDB()
+        }
         let sessionRepo = SessionRepo(connection: db)
         let photoRepo = PhotoRepo(connection: db)
         let assetRepo = AssetRepo(connection: db)
@@ -49,6 +61,9 @@ private struct WorkflowFixture {
         let exportService = ExportService(
             photoRepo: photoRepo, sessionRepo: sessionRepo, connection: db)
 
+        let sessionService = SessionService(
+            sessionRepo: sessionRepo, photoRepo: photoRepo, faceRepo: faceRepo,
+            connection: db, dimensionsProvider: ingestDimensions)
         let deps = WorkflowRegistry.Dependencies(
             similarityService: SimilarityService(
                 photoRepo: photoRepo,
@@ -94,9 +109,8 @@ private struct WorkflowFixture {
             // 测试永远暴露不了「取消没传到编排层」这类错配。
             outputService: OutputService(exportService: exportService,
                                          presentationSource: OutputPresentationRepo(connection: db)),
-            sessionService: SessionService(
-                sessionRepo: sessionRepo, photoRepo: photoRepo, faceRepo: faceRepo,
-                connection: db, dimensionsProvider: { _ in (width: 100, height: 100) })
+            sessionService: sessionService,
+            ingestCatalogPath: db.storagePath
         )
 
         let jobService = JobService(repo: AnalysisJobRepo(connection: db))
@@ -105,6 +119,11 @@ private struct WorkflowFixture {
         self.db = db
         self.sessionId = session.id
         self.jobService = jobService
+        self.sessionAPI = LiveSessionAPI(
+            sessionService: sessionService,
+            workspaceStatusService: WorkspaceStatusService(connection: db, sessionRepo: sessionRepo, photoRepo: photoRepo),
+            jobService: jobService
+        )
         self.registeredTypes = WorkflowRegistry.register(jobService: jobService, deps: deps)
         jobService.start()
     }
@@ -117,9 +136,12 @@ private struct WorkflowFixture {
 
 private func withRegistryFixture(
     truncatedImport: Bool = false,
+    persistentCatalog: Bool = false,
+    ingestDimensions: @escaping (String) throws -> (width: Int, height: Int) = { _ in (100, 100) },
     _ body: (WorkflowFixture) async throws -> Void
 ) async throws {
-    let fixture = try WorkflowFixture(truncatedImport: truncatedImport)
+    let fixture = try WorkflowFixture(
+        truncatedImport: truncatedImport, persistentCatalog: persistentCatalog, ingestDimensions: ingestDimensions)
     do {
         try await body(fixture)
         await fixture.jobService.stop()
@@ -185,6 +207,88 @@ private func seedMissingSourcePhoto(_ fixture: WorkflowFixture, photoId: String)
 
 @Suite("B8.3a WorkflowRegistry")
 struct WorkflowRegistryTests {
+    @Test("move ingest retries the same job and retains originals until registration")
+    func moveIngestResumesOriginalJobAfterPartialRegistration() async throws {
+        let canRegisterSecond = Mutex(false)
+        try await withRegistryFixture(persistentCatalog: true, ingestDimensions: { path in
+            if path.hasSuffix("second-02.jpg"), !canRegisterSecond.withLock({ $0 }) {
+                throw RuntimeNoopError.unsupported
+            }
+            return (100, 100)
+        }) { fixture in
+            let fileManager = FileManager.default
+            let card = fixture.root.appendingPathComponent("card", isDirectory: true)
+            let workspace = fixture.root.appendingPathComponent("workspace", isDirectory: true)
+            let mirror = fixture.root.appendingPathComponent("mirror", isDirectory: true)
+            for directory in [card, workspace, mirror] {
+                try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
+            }
+            _ = try fixture.db.prepare("UPDATE sessions SET source_path = ? WHERE id = ?")
+                .run([.text(workspace.path), .text(fixture.sessionId)])
+            let first = card.appendingPathComponent("first.jpg")
+            let second = card.appendingPathComponent("second.jpg")
+            let firstBytes = Data("first image".utf8)
+            let secondBytes = Data("second image".utf8)
+            try firstBytes.write(to: first)
+            try secondBytes.write(to: second)
+            let contents = ["first-01.jpg": firstBytes, "second-02.jpg": secondBytes]
+            let payload = try SessionIngestInput(
+                sessionId: fixture.sessionId, sourcePaths: [card.path], destinationRoot: workspace.path,
+                renameTemplate: "{orig}-{seq:2}.{ext}", secondDestinationRoot: mirror.path,
+                verifyChecksum: false, moveInsteadOfCopy: true)
+            let params = try JobCreateParams.ingestRun(payload)
+            #expect(payload.verifyChecksum)
+            #expect(try SessionIngestRunner.decode(params.checkpoint ?? [:]) == payload)
+            #expect(try JobCreateParams.ingestRun(payload).dedupeKey == params.dedupeKey)
+
+            await #expect(throws: (any Error).self) {
+                try await fixture.sessionAPI.ingest(Confirmed(payload))
+            }
+            let firstJobs = try fixture.jobService.list()
+            let originalJob = try #require(firstJobs.first { $0.dedupeKey == params.dedupeKey })
+            #expect(originalJob.status == .failed)
+            #expect(!fileManager.fileExists(atPath: first.path))
+            #expect(try Data(contentsOf: second) == secondBytes)
+            let journal = fixture.root.appendingPathComponent(
+                "catalog.sqlite.move-journals/\(originalJob.id).json")
+            #expect(fileManager.fileExists(atPath: journal.path))
+            #expect(originalJob.checkpoint["moveJournal"]?.stringValue.flatMap(UUID.init(uuidString:)) != nil)
+
+            // Without the journal this retry would start at second-01.jpg and
+            // publish a duplicate for the second photo left on the card.
+            let savedJournal = fixture.root.appendingPathComponent("saved-move.json")
+            try fileManager.moveItem(at: journal, to: savedJournal)
+            canRegisterSecond.withLock { $0 = true }
+            await #expect(throws: (any Error).self) {
+                try await fixture.sessionAPI.ingest(Confirmed(payload))
+            }
+            let missingJournalJob = try #require(fixture.jobService.list().first { $0.id == originalJob.id })
+            #expect(missingJournalJob.errorMessage.contains("Restore the original move journal"))
+            #expect(try Data(contentsOf: second) == secondBytes)
+            #expect(try Set(fileManager.contentsOfDirectory(atPath: workspace.path)) == Set(contents.keys))
+            #expect(try Set(fileManager.contentsOfDirectory(atPath: mirror.path)) == Set(contents.keys))
+            try fileManager.moveItem(at: savedJournal, to: journal)
+
+            let late = card.appendingPathComponent("00-late.jpg")
+            try Data("new file for another operation".utf8).write(to: late)
+            let outcome = try await fixture.sessionAPI.ingest(Confirmed(payload))
+            #expect(outcome.registered == 2)
+            #expect(outcome.failed.isEmpty)
+            #expect(!fileManager.fileExists(atPath: second.path))
+            #expect(fileManager.fileExists(atPath: late.path))
+            let jobs = try fixture.jobService.list().filter { $0.dedupeKey == params.dedupeKey }
+            #expect(jobs.map(\.id) == [originalJob.id])
+            #expect(jobs.first?.status == .succeeded)
+            for (name, bytes) in contents {
+                #expect(try Data(contentsOf: workspace.appendingPathComponent(name)) == bytes)
+                #expect(try Data(contentsOf: mirror.appendingPathComponent(name)) == bytes)
+            }
+            #expect(try Set(fileManager.contentsOfDirectory(atPath: workspace.path)) == Set(contents.keys))
+            let rows = try PhotoRepo(connection: fixture.db).getBySessionProjection(sessionId: fixture.sessionId)
+            #expect(Set(rows.map(\.filename)) == Set(contents.keys))
+        }
+    }
+
     @Test("register：8 个 type 全部注册，JobService 逐 type 执行")
     func registersAllEightExecutors() async throws {
         try await withRegistryFixture { fixture in

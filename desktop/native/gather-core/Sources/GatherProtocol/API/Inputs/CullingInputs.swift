@@ -40,6 +40,8 @@ public struct CullingPageQuery: Decodable, Sendable, Equatable {
     public let sort: CullingSort
     /// 唯一续页凭据：sort + keyset；导入序用 rowId。
     public let cursor: CullingPageCursor?
+    /// Start a new window at the visible asset containing this photo.
+    public let startAtPhotoId: String?
     public let limit: Int
 
     public init(
@@ -49,7 +51,8 @@ public struct CullingPageQuery: Decodable, Sendable, Equatable {
         groupId: String? = nil,
         sort: CullingSort = .importOrder,
         cursor: CullingPageCursor? = nil,
-        limit: Int? = nil
+        limit: Int? = nil,
+        startAtPhotoId: String? = nil
     ) throws {
         self.sessionId = try APIValidation.nonBlank(sessionId, field: "sessionId", maxLength: 128)
         self.scope = scope
@@ -90,6 +93,14 @@ public struct CullingPageQuery: Decodable, Sendable, Equatable {
         }
         self.sort = sort
         self.cursor = cursor
+        if let startAtPhotoId {
+            guard cursor == nil else {
+                throw GatherError(code: .CULLING_CURSOR_INVALID, params: ["reason": "page start and cursor are mutually exclusive"])
+            }
+            self.startAtPhotoId = try APIValidation.nonBlank(startAtPhotoId, field: "startAtPhotoId", maxLength: 128)
+        } else {
+            self.startAtPhotoId = nil
+        }
         self.limit = try APIValidation.integerInRange(limit ?? 200, field: "limit", 1...2_000)
     }
 
@@ -102,12 +113,13 @@ public struct CullingPageQuery: Decodable, Sendable, Equatable {
             groupId: try container.decodeIfPresent(String.self, forKey: .groupId),
             sort: try container.decodeIfPresent(CullingSort.self, forKey: .sort) ?? .importOrder,
             cursor: try container.decodeIfPresent(CullingPageCursor.self, forKey: .cursor),
-            limit: try container.decodeIfPresent(Int.self, forKey: .limit)
+            limit: try container.decodeIfPresent(Int.self, forKey: .limit),
+            startAtPhotoId: try container.decodeIfPresent(String.self, forKey: .startAtPhotoId)
         )
     }
 
     private enum CodingKeys: String, CodingKey {
-        case sessionId, scope, filters, groupId, sort, cursor, limit
+        case sessionId, scope, filters, groupId, sort, cursor, limit, startAtPhotoId
     }
 }
 

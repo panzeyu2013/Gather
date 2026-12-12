@@ -32,17 +32,37 @@ struct FullScanProbeTests {
  }
  @Test func xmpChangeMustInvalidateCompletedDelivery() throws {
   let (_,sid,service,root,options) = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
-  let xmp = root.appendingPathComponent("source/sample.xmp")
-  try Data("old".utf8).write(to: xmp)
+  let sourceXMP = root.appendingPathComponent("source/sample.xmp")
+  let savedPhoto = root.appendingPathComponent("dest/sample.jpg")
+  let savedXMP = root.appendingPathComponent("dest/sample.xmp")
+  let original = Data("old".utf8)
+  let changed = Data("new metadata".utf8)
+  try original.write(to: sourceXMP)
   let before = try service.deliveryFingerprint(sessionId: sid, options: options)
-  _ = try service.execute(sessionId: sid, options: options)
-  try Data("new".utf8).write(to: xmp)
+  let first = try service.execute(sessionId: sid, options: options)
+  #expect(first.exported == 1)
+  let primaryVersion = try FileVersion(savedPhoto.path)
+  let sidecarVersion = try FileVersion(savedXMP.path)
+  try changed.write(to: sourceXMP)
   let after = try service.deliveryFingerprint(sessionId: sid, options: options)
   #expect(before != after)
-  let result = try service.execute(sessionId: sid, options: options, resume: NativeExportResumeState(destinations: ["p1":"sample.jpg"], completedPhotoIds: ["p1"]))
-  #expect(result.exported == 1)
-  let actual = try String(contentsOf: root.appendingPathComponent("dest/sample.xmp"), encoding: .utf8)
-  #expect(actual == "new")
+  let replay = try service.execute(
+   sessionId: sid, options: options,
+   resume: NativeExportResumeState(destinations: ["p1": "sample.jpg"], completedPhotoIds: ["p1"]))
+  #expect(replay.exported == 0)
+  #expect(replay.failed == 1)
+  #expect(replay.errors == ["sample.jpg: EXPORT_XMP_CONFLICT"])
+  #expect(try FileVersion(savedPhoto.path) == primaryVersion)
+  #expect(try FileVersion(savedXMP.path) == sidecarVersion)
+  #expect(try Data(contentsOf: savedXMP) == original)
+
+  let fresh = try service.execute(sessionId: sid, options: options)
+  #expect(fresh.exported == 1)
+  #expect(try Data(contentsOf: root.appendingPathComponent("dest/sample_2.jpg")) == Data("photo".utf8))
+  #expect(try Data(contentsOf: root.appendingPathComponent("dest/sample_2.xmp")) == changed)
+  #expect(try FileVersion(savedPhoto.path) == primaryVersion)
+  #expect(try FileVersion(savedXMP.path) == sidecarVersion)
+  #expect(try Data(contentsOf: savedXMP) == original)
  }
  @Test func newRunMustNotClearOtherRunCancellation() throws {
   let (db,sid,service,root,options) = try fixture(); defer { try? FileManager.default.removeItem(at: root) }

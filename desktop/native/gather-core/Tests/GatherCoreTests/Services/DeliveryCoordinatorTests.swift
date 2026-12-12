@@ -230,10 +230,14 @@ struct DeliveryCoordinatorTests {
         backupPath: String = "",
         baseFingerprint: String = "fp-current"
     ) throws {
-        _ = try harness.deliveryRepo.markWriting(xmpPath: xmpPath, revision: revision)
+        let owner = "fixture"
+        _ = try harness.deliveryRepo.markWriting(xmpPath: xmpPath, revision: revision, leaseOwner: owner)
+        _ = try harness.deliveryRepo.prepareBackup(
+            xmpPath: xmpPath, revision: revision, leaseOwner: owner, backupPath: backupPath)
         _ = try harness.deliveryRepo.markWritten(
             xmpPath: xmpPath,
             revision: revision,
+            leaseOwner: owner,
             baseFingerprint: baseFingerprint,
             baseValues: .object([:]),
             backupPath: backupPath

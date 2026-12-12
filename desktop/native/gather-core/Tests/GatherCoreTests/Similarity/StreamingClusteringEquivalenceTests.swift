@@ -153,6 +153,36 @@ struct StreamingClusteringEquivalenceTests {
         #expect(shared == separate)
     }
 
+    @Test("混合全连通档与常规档保留阈值边界和输入顺序")
+    func completeTiersMatchExplicitEdges() throws {
+        let entries = [
+            HashEntry(photoId: "z", hash: "F"),
+            HashEntry(photoId: "a", hash: "000d"),
+            HashEntry(photoId: "m", hash: "c"),
+        ]
+        let ids = entries.map(\.photoId)
+        let tiers = [2, -1, 1, 0, 2]
+        let table = try HashGraphTable(hashes: entries.map(\.hash))
+        for minimum in [1, 2, 4] {
+            let expected = tiers.map { tier in
+                let graph = HashNeighborhoodGraph(table: table, threshold: tier)
+                let groups = graph.groups(minGroupSize: minimum).map { $0.map { ids[$0] } }
+                let grouped = Set(groups.flatMap { $0 })
+                return ClusterResult(groups: groups, ungrouped: ids.filter { !grouped.contains($0) })
+            }
+            for limit in [0, 100] {
+                let actual = try ClusterGraphPipeline.runTiers(
+                    entries: entries, thresholds: tiers, minGroupSize: minimum, maxBitsetEntries: limit)
+                #expect(actual == expected)
+                let full = try ClusterGraphPipeline.run(
+                    entries: entries, threshold: 2, minGroupSize: minimum, maxBitsetEntries: limit)
+                #expect(full.result == expected[0])
+                #expect(full.state?.components == [ids])
+                #expect(full.usedStreaming == (limit == 0))
+            }
+        }
+    }
+
     @Test("分块候选枚举与逐对汉明距离完全一致")
     func hammingBucketEdgesMatchBruteForce() throws {
         var random = Random(seed: 0xFA7E)

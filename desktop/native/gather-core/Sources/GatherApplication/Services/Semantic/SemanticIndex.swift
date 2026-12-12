@@ -147,11 +147,9 @@ public enum SemanticFeatureCodec {
 
     /// 小端 Float16 BLOB → Float32 向量（长度不符/空数据返回 []）。
     public static func decode(_ data: Data?, dimension: Int) -> [Float] {
-        guard let data, !data.isEmpty else { return [] }
-        let expected = data.count / 2
+        guard let data else { return [] }
+        let expected = readableDimension(byteCount: data.count, storedDimension: dimension)
         guard expected > 0 else { return [] }
-        // dimension 只是提示：老行可能没写；以 BLOB 长度为准（不允许半个元素）。
-        if dimension > 0, dimension != expected { return [] }
         var values = [Float]()
         values.reserveCapacity(expected)
         var index = data.startIndex
@@ -163,6 +161,13 @@ public enum SemanticFeatureCodec {
             index = data.index(index, offsetBy: 2)
         }
         return values
+    }
+
+    /// Count complete elements. Older rows may omit the declared dimension.
+    static func readableDimension(byteCount: Int, storedDimension: Int) -> Int {
+        let completeElements = byteCount / 2
+        if storedDimension > 0, storedDimension != completeElements { return 0 }
+        return completeElements
     }
 }
 
@@ -305,14 +310,14 @@ public final class SemanticIndex {
     /// 拿来算余弦就是跨空间比较。旧版本返回 nil——与「没有向量」共用同一条 unavailable
     /// 语义（不抛错），原因由 `queryVector(photoId:)` 区分。
     public func vector(photoId: String) throws -> SemanticVector? {
-        try queryVector(photoId: photoId).vector
+        try Self.queryVector(photoId: photoId, store: store).vector
     }
 
     /// `vector(photoId:)` 的带原因版本：额外说明 nil 是否因为**模型版本过期**。
     ///
     /// - Returns: `vector` = 当前版本的可解码向量；`staleVersion` = 行存在但 `model_version` 不符。
-    private func queryVector(
-        photoId: String
+    private static func queryVector(
+        photoId: String, store: any PhotoSemanticsStore
     ) throws -> (vector: SemanticVector?, staleVersion: Bool) {
         guard let row = try store.load(photoId: photoId) else { return (nil, false) }
         // 为什么返回 nil 而不是抛错：保持现有 unavailable 语义——检索是「能算就算、
@@ -344,36 +349,19 @@ public final class SemanticIndex {
                 sessionId: sessionId, method: .featurePrint, hits: [], scanned: 0, skipped: 0,
                 unavailableReason: "limit must be positive")
         }
-        let loaded = try queryVector(photoId: photoId)
-        guard let query = loaded.vector else {
-            return SemanticSearchOutcome(
-                sessionId: sessionId, method: .featurePrint, hits: [], scanned: 0, skipped: 0,
-                unavailableReason: loaded.staleVersion
-                    ? Self.staleModelVersionReason
-                    : "semantic_unavailable: 当前照片没有语义向量")
+        return try store.withReadSnapshot { store in
+            let loaded = try Self.queryVector(photoId: photoId, store: store)
+            guard let query = loaded.vector else {
+                return SemanticSearchOutcome(
+                    sessionId: sessionId, method: .featurePrint, hits: [], scanned: 0, skipped: 0,
+                    unavailableReason: loaded.staleVersion
+                        ? Self.staleModelVersionReason
+                        : "semantic_unavailable: 当前照片没有语义向量")
+            }
+            return try Self.rankedSimilar(
+                to: query.vector, excluding: [photoId], sessionId: sessionId,
+                limit: limit, minSimilarity: minSimilarity, store: store)
         }
-        // B7：分块扫描（不截断比较范围）+ 有界 top-K
-        //（结果与"全量解码 → 排序 → prefix(limit)"一致）。
-        var hits: [SemanticSearchHit] = []
-        let scan = try scanVectors(
-            sessionId: sessionId,
-            preferredDimension: query.vector.count
-        ) { row in
-            guard row.photoId != photoId else { return }
-            let similarity = Self.cosine(query.vector, row.vector)
-            guard similarity >= minSimilarity else { return }
-            Self.insertBounded(
-                SemanticSearchHit(
-                    photoId: row.photoId, similarity: similarity,
-                    labels: row.labels, matchedLabels: []),
-                into: &hits,
-                capacity: limit,
-                rankedBefore: Self.similarityRankedBefore)
-        }
-        return SemanticSearchOutcome(
-            sessionId: sessionId, method: .featurePrint, hits: hits,
-            scanned: scan.scanned, skipped: scan.skipped,
-            unavailableReason: scan.staleOnly ? Self.staleModelVersionReason : nil)
     }
 
     // MARK: 多选种子（图搜图·集合版）
@@ -400,52 +388,78 @@ public final class SemanticIndex {
                 sessionId: sessionId, method: .featurePrint, hits: [], scanned: 0, skipped: 0,
                 unavailableReason: "semantic_unavailable: 没有可用的种子照片")
         }
-        var vectors: [[Float]] = []
-        var seedSkipped = 0
-        var staleSeeds = 0
-        for photoId in seeds {
-            let loaded = try queryVector(photoId: photoId)
-            guard let vector = loaded.vector?.vector, !vector.isEmpty else {
-                seedSkipped += 1
-                if loaded.staleVersion { staleSeeds += 1 }
-                continue
+        return try store.withReadSnapshot { store in
+            var vectors: [[Float]] = []
+            var seedSkipped = 0
+            var staleSeeds = 0
+            for photoId in seeds {
+                let loaded = try Self.queryVector(photoId: photoId, store: store)
+                guard let vector = loaded.vector?.vector, !vector.isEmpty else {
+                    seedSkipped += 1
+                    if loaded.staleVersion { staleSeeds += 1 }
+                    continue
+                }
+                // 只平均同维向量，保留首个可读种子的维度。
+                if let first = vectors.first, first.count != vector.count {
+                    seedSkipped += 1
+                    continue
+                }
+                vectors.append(vector)
             }
-            // 只平均同维向量：系统升级后 2048 vs 1024 混排会让余弦恒 -1。
-            if let first = vectors.first, first.count != vector.count {
-                seedSkipped += 1
-                continue
+            guard let query = Self.averageVector(vectors) else {
+                let reason = staleSeeds == seeds.count
+                    ? Self.staleModelVersionReason
+                    : "semantic_unavailable: 选中照片没有语义向量"
+                return SemanticSearchOutcome(
+                    sessionId: sessionId, method: .featurePrint, hits: [], scanned: 0,
+                    skipped: seedSkipped, unavailableReason: reason)
             }
-            vectors.append(vector)
+            return try Self.rankedSimilar(
+                to: query, excluding: Set(seeds), sessionId: sessionId, limit: limit,
+                minSimilarity: minSimilarity, store: store, skippedSeeds: seedSkipped)
         }
-        guard let query = Self.averageVector(vectors) else {
-            // 全部种子都是旧版本时给显式原因：「没有语义向量」会掩盖真正的问题。
-            let reason = staleSeeds == seeds.count
-                ? Self.staleModelVersionReason
-                : "semantic_unavailable: 选中照片没有语义向量"
-            return SemanticSearchOutcome(
-                sessionId: sessionId, method: .featurePrint, hits: [], scanned: 0,
-                skipped: seedSkipped, unavailableReason: reason)
-        }
-        let seedIds = Set(seeds)
-        var hits: [SemanticSearchHit] = []
-        let scan = try scanVectors(
-            sessionId: sessionId,
-            preferredDimension: query.count
-        ) { row in
-            guard !seedIds.contains(row.photoId) else { return }
-            let similarity = Self.cosine(query, row.vector)
+    }
+
+    private struct RankedFeature {
+        let photoId: String
+        let similarity: Double
+        let labelsJson: String
+    }
+
+    private static func rankedSimilar(
+        to query: [Float], excluding seeds: Set<String>, sessionId: String,
+        limit: Int, minSimilarity: Double, store: any PhotoSemanticsStore, skippedSeeds: Int = 0
+    ) throws -> SemanticSearchOutcome {
+        let queryNorm = Self.l2Norm(query)
+        var candidates: [RankedFeature] = []
+        let scan = try scanCandidates(
+            sessionId: sessionId, preferredDimension: query.count, store: store,
+            load: { try store.loadRows(sessionId: sessionId, photoIds: $0) },
+            decode: { row -> (dimension: Int, payload: Data)? in
+                guard row.modelVersion == ImageSemanticsExtractor.modelVersion,
+                      let feature = row.feature else { return nil }
+                let dimension = SemanticFeatureCodec.readableDimension(
+                    byteCount: feature.count, storedDimension: row.featureDim)
+                return (dimension, feature)
+            }
+        ) { row, feature in
+            guard !seeds.contains(row.photoId) else { return }
+            let similarity = Self.compressedCosine(query, norm: queryNorm, feature: feature)
             guard similarity >= minSimilarity else { return }
             Self.insertBounded(
-                SemanticSearchHit(
-                    photoId: row.photoId, similarity: similarity,
-                    labels: row.labels, matchedLabels: []),
-                into: &hits,
-                capacity: limit,
-                rankedBefore: Self.similarityRankedBefore)
+                RankedFeature(photoId: row.photoId, similarity: similarity, labelsJson: row.labelsJson),
+                into: &candidates, capacity: limit
+            ) { lhs, rhs in
+                lhs.similarity != rhs.similarity ? lhs.similarity > rhs.similarity : lhs.photoId < rhs.photoId
+            }
+        }
+        let hits = candidates.map { candidate in
+            SemanticSearchHit(photoId: candidate.photoId, similarity: candidate.similarity,
+                              labels: Self.decodeLabels(candidate.labelsJson), matchedLabels: [])
         }
         return SemanticSearchOutcome(
             sessionId: sessionId, method: .featurePrint, hits: hits,
-            scanned: scan.scanned, skipped: scan.skipped + seedSkipped,
+            scanned: scan.scanned, skipped: scan.skipped + skippedSeeds,
             unavailableReason: scan.staleOnly ? Self.staleModelVersionReason : nil)
     }
 
@@ -484,7 +498,7 @@ public final class SemanticIndex {
 
     // MARK: 标签匹配（文搜）
 
-    /// 标签文本匹配：查询词命中任一标签（前缀/包含，大小写不敏感）→ Jaccard 排序。
+    /// 标签文本匹配：按命中标签数排序。Jaccard 作为可选下限。
     /// 不做 CLIP 文本编码（无模型资产）：标签与查询参数都是英文原串。
     /// 中文显示/中文输入→英文映射在 UI（GatherUI/SemanticSearch/SemanticLabelCatalog），
     /// 不进入本层、不写盘（关键词路径仍是 AI|场景|<英文>，可逆）。
@@ -501,29 +515,80 @@ public final class SemanticIndex {
                 sessionId: sessionId, method: .labels, hits: [], scanned: 0, skipped: 0,
                 unavailableReason: "INVALID_PARAM: labels must not be empty")
         }
-        // B7：分块扫描（不截断比较范围）+ 有界 top-K
-        //（排序键与旧实现相同：命中标签数降序 + photoId）。
+        return try store.withReadSnapshot { store in
+            try Self.rankedLabels(keys, sessionId: sessionId, limit: limit, minJaccard: minJaccard, store: store)
+        }
+    }
+
+    private struct RankedLabels {
+        let photoId: String
+        let labels: [SemanticLabel]
+        let score: Int
+    }
+
+    /// Vision repeats vocabulary across photos even when every confidence changes.
+    /// Cache ASCII spellings only. Other spellings retain Foundation's Unicode handling.
+    private struct LabelMatches {
+        let queries: Set<String>
+        private var ascii: [String: (key: String, matched: Bool)] = [:]
+
+        init(queries: Set<String>) {
+            self.queries = queries
+        }
+
+        mutating func evaluate(_ label: SemanticLabel) -> (key: String, matched: Bool) {
+            let cacheable = label.label.utf8.allSatisfy { $0 < 128 }
+            if cacheable, let stored = ascii[label.label] { return stored }
+            let key = label.normalizedKey
+            let result = (key, queries.contains { key.contains($0) })
+            if cacheable, ascii.count < 4_096 { ascii[label.label] = result }
+            return result
+        }
+    }
+
+    private static func rankedLabels(
+        _ keys: Set<String>, sessionId: String, limit: Int, minJaccard: Double,
+        store: any PhotoSemanticsStore
+    ) throws -> SemanticSearchOutcome {
         let capacity = max(0, limit)
-        var hits: [SemanticSearchHit] = []
-        let scan = try scanVectors(
-            sessionId: sessionId,
-            preferredDimension: 0
-        ) { row in
-            let matched = row.labels.filter { label in
-                let key = label.normalizedKey
-                return keys.contains { query in key.contains(query) }
+        let canMatch = capacity > 0 && minJaccard <= 1
+        let checkJaccard = minJaccard > 0
+        var matches = LabelMatches(queries: keys)
+        var candidates: [RankedLabels] = []
+        let scan = try scanCandidates(
+            sessionId: sessionId, preferredDimension: 0, store: store,
+            load: { try store.loadLabelRows(sessionId: sessionId, photoIds: $0) },
+            decode: { row -> (dimension: Int, payload: Void)? in
+                guard row.modelVersion == ImageSemanticsExtractor.modelVersion else { return nil }
+                // The label matcher only needs the same dimension check as the vector decoder.
+                let dimension = SemanticFeatureCodec.readableDimension(
+                    byteCount: row.featureByteCount, storedDimension: row.featureDim)
+                return (dimension, ())
             }
-            guard !matched.isEmpty else { return }
-            let rowKeys = row.labelKeys
-            let jaccard = Self.jaccard(keys, rowKeys)
-            guard jaccard >= minJaccard else { return }
-            Self.insertBounded(
-                SemanticSearchHit(
-                    photoId: row.photoId, similarity: nil, labels: row.labels,
-                    matchedLabels: matched.map(\.label)),
-                into: &hits,
-                capacity: capacity,
-                rankedBefore: Self.labelsRankedBefore)
+        ) { row, _ in
+            guard canMatch else { return }
+            let labels = decodeLabelPayload(row.labelsJson)
+            var score = 0
+            var rowKeys: Set<String> = []
+            for label in labels {
+                let result = matches.evaluate(label)
+                score += result.matched ? 1 : 0
+                if checkJaccard { rowKeys.insert(result.key) }
+            }
+            guard score > 0 else { return }
+            guard !checkJaccard || jaccard(keys, rowKeys) >= minJaccard else { return }
+            insertBounded(
+                RankedLabels(photoId: row.photoId, labels: labels, score: score),
+                into: &candidates, capacity: capacity
+            ) { lhs, rhs in
+                lhs.score != rhs.score ? lhs.score > rhs.score : lhs.photoId < rhs.photoId
+            }
+        }
+        let hits = candidates.map { candidate in
+            let labels = candidate.labels.sorted()
+            let matched = labels.compactMap { matches.evaluate($0).matched ? $0.label : nil }
+            return SemanticSearchHit(
+                photoId: candidate.photoId, similarity: nil, labels: labels, matchedLabels: matched)
         }
         return SemanticSearchOutcome(
             sessionId: sessionId, method: .labels, hits: hits,
@@ -553,17 +618,19 @@ public final class SemanticIndex {
         labelJaccard: Double = SemanticIndex.defaultLabelJaccard,
         cosineThreshold: Double = SemanticIndex.defaultCosine
     ) -> [SemanticSceneGroup] {
-        var groups: [(seed: SemanticVector, members: [SemanticVector], basis: SemanticSceneGroup.Basis)] = []
+        var groups: [(keys: Set<String>, norm: Float, members: [SemanticVector], basis: SemanticSceneGroup.Basis)] = []
         for row in rows {
+            let keys = row.labelKeys
+            let norm = l2Norm(row.vector)
             var placed = false
             for index in groups.indices {
-                let seed = groups[index].seed
-                if jaccard(seed.labelKeys, row.labelKeys) >= labelJaccard {
+                if jaccard(groups[index].keys, keys) >= labelJaccard {
                     groups[index].members.append(row)
                     placed = true
                     break
                 }
-                if cosine(seed.vector, row.vector) >= cosineThreshold {
+                if cosine(groups[index].members[0].vector, row.vector,
+                          leftNorm: groups[index].norm, rightNorm: norm) >= cosineThreshold {
                     groups[index].members.append(row)
                     groups[index].basis = .embedding
                     placed = true
@@ -571,7 +638,7 @@ public final class SemanticIndex {
                 }
             }
             if !placed {
-                groups.append((seed: row, members: [row], basis: .labels))
+                groups.append((keys: keys, norm: norm, members: [row], basis: .labels))
             }
         }
         return groups
@@ -610,25 +677,47 @@ public final class SemanticIndex {
     /// 余弦相似度：长度不一致/零向量返回 -1（调用方按"不可比"处理，不当作 0）。
     public static func cosine(_ lhs: [Float], _ rhs: [Float]) -> Double {
         guard lhs.count == rhs.count, !lhs.isEmpty else { return -1 }
+        return cosine(lhs, rhs, leftNorm: l2Norm(lhs), rightNorm: l2Norm(rhs))
+    }
+
+    private static func cosine(_ lhs: [Float], _ rhs: [Float], leftNorm: Float, rightNorm: Float) -> Double {
+        guard lhs.count == rhs.count, !lhs.isEmpty else { return -1 }
+        guard leftNorm > 0, rightNorm > 0 else { return -1 }
         var dot: Float = 0
-        var leftNorm: Float = 0
-        var rightNorm: Float = 0
         for index in lhs.indices {
             dot += lhs[index] * rhs[index]
-            leftNorm += lhs[index] * lhs[index]
-            rightNorm += rhs[index] * rhs[index]
         }
-        guard leftNorm > 0, rightNorm > 0 else { return -1 }
-        return Double(dot / (sqrt(leftNorm) * sqrt(rightNorm)))
+        return Double(dot / (leftNorm * rightNorm))
+    }
+
+    /// Scan a dimension-checked little-endian BLOB directly. Accumulation uses
+    /// the same Float order as the expanded-vector cosine.
+    private static func compressedCosine(_ query: [Float], norm: Float, feature: Data) -> Double {
+        guard norm > 0 else { return -1 }
+        return feature.withUnsafeBytes { bytes in
+            var dot: Float = 0
+            var squareNorm: Float = 0
+            for (index, input) in query.enumerated() {
+                let bits = UInt16(littleEndian: bytes.loadUnaligned(fromByteOffset: index * 2, as: UInt16.self))
+                #if arch(arm64)
+                let value = Float(Float16(bitPattern: bits))
+                #else
+                let value = SemanticFeatureCodec.float(fromHalf: bits)
+                #endif
+                dot += input * value
+                squareNorm += value * value
+            }
+            guard squareNorm > 0 else { return -1 }
+            return Double(dot / (norm * squareNorm.squareRoot()))
+        }
     }
 
     /// Jaccard 相似度（空集 = 0，不是 1：两张都没有标签不该算"完全同场景"）。
     public static func jaccard(_ lhs: Set<String>, _ rhs: Set<String>) -> Double {
         guard !lhs.isEmpty || !rhs.isEmpty else { return 0 }
-        let intersection = lhs.intersection(rhs).count
-        let union = lhs.union(rhs).count
-        guard union > 0 else { return 0 }
-        return Double(intersection) / Double(union)
+        let (small, large) = lhs.count <= rhs.count ? (lhs, rhs) : (rhs, lhs)
+        let common = small.reduce(into: 0) { $0 += large.contains($1) ? 1 : 0 }
+        return Double(common) / Double(lhs.count + rhs.count - common)
     }
 
     // MARK: 标签 JSON
@@ -646,10 +735,13 @@ public final class SemanticIndex {
     }
 
     public static func decodeLabels(_ json: String) -> [SemanticLabel] {
+        decodeLabelPayload(json).sorted()
+    }
+
+    private static func decodeLabelPayload(_ json: String) -> [SemanticLabel] {
         guard !json.isEmpty else { return [] }
         do {
-            let decoded = try JSONDecoder().decode([SemanticLabel].self, from: Data(json.utf8))
-            return decoded.sorted()
+            return try JSONValueCoding.decoder.decode([SemanticLabel].self, from: Data(json.utf8))
         } catch {
             return []
         }
@@ -657,20 +749,15 @@ public final class SemanticIndex {
 
     // MARK: 内部
 
-    /// 分块扫描会话向量（B7：不把全会话同时展开进内存）。
-    ///
-    /// - Parameters:
-    ///   - preferredDimension: > 0 时只接受该维度的向量（图搜图：与查询向量不同维的
-    ///     行本来就会得到余弦 -1）；0 = 以第一个可解码行的维度为基准（旧 decode 的语义）。
-    ///   - body: 逐条回调（按 photoId 升序，稳定顺序，便于复现）。
-    /// - Returns: scanned = 参与比较的行数；skipped = 维度不符/解码失败的行数；
-    ///   staleOnly = 会话里有行、但**全部**不是当前模型版本（结果为空的原因，调用方显式上报）。
-    private func scanVectors(
+    private static func scanCandidates<Row, Payload>(
         sessionId: String,
         preferredDimension: Int,
-        body: (SemanticVector) -> Void
+        store: any PhotoSemanticsStore,
+        load: ([String]) throws -> [Row],
+        decode: (Row) -> (dimension: Int, payload: Payload)?,
+        body: (Row, Payload) -> Void
     ) throws -> (scanned: Int, skipped: Int, staleOnly: Bool) {
-        // 先只取 id 集合（不读 BLOB），再按块读 BLOB：峰值内存 = 一个块。
+        // 先只取 id，再按块读取所需字段：峰值内存 = id 集合 + 一个块。
         // P0-3：只比较**当前模型版本**的向量——同维不同模型（2048 维的两次升级）
         // 混算出来的余弦没有意义，而 dimension 判断抓不到这种情况。
         let ids = try store.indexedPhotoIds(
@@ -693,23 +780,16 @@ public final class SemanticIndex {
             let end = min(offset + chunkSize, ids.count)
             let chunk = Array(ids[offset..<end])
             offset = end
-            // loadRows(sessionId:photoIds:) 内部再按 800 分块做 IN 查询。
-            for row in try store.loadRows(sessionId: sessionId, photoIds: chunk) {
-                guard row.modelVersion == ImageSemanticsExtractor.modelVersion else {
+            for row in try load(chunk) {
+                guard let decoded = decode(row), decoded.dimension > 0 else {
                     skipped += 1
                     continue
                 }
-                let vector = SemanticFeatureCodec.decode(row.feature, dimension: row.featureDim)
-                guard !vector.isEmpty else { skipped += 1; continue }
                 // 同一会话内只比较同维向量：系统升级后 2048 vs 1024 混排会让余弦恒 -1。
-                if expectedDim == 0 { expectedDim = vector.count }
-                guard vector.count == expectedDim else { skipped += 1; continue }
+                if expectedDim == 0 { expectedDim = decoded.dimension }
+                guard decoded.dimension == expectedDim else { skipped += 1; continue }
                 scanned += 1
-                body(SemanticVector(
-                    photoId: row.photoId,
-                    labels: Self.decodeLabels(row.labelsJson),
-                    vector: vector,
-                    modelVersion: row.modelVersion))
+                body(row, decoded.payload)
             }
         }
         return (scanned, skipped, staleOnly)
@@ -719,36 +799,25 @@ public final class SemanticIndex {
     ///
     /// 与"全量收集 → 排序 → prefix(capacity)"等价：比较器是全序（同分由 photoId
     /// 决定），扫描顺序不影响谁能进前 K。
-    private static func insertBounded(
-        _ hit: SemanticSearchHit,
-        into hits: inout [SemanticSearchHit],
+    private static func insertBounded<Hit>(
+        _ hit: Hit,
+        into hits: inout [Hit],
         capacity: Int,
-        rankedBefore: (SemanticSearchHit, SemanticSearchHit) -> Bool
+        rankedBefore: (Hit, Hit) -> Bool
     ) {
         guard capacity > 0 else { return }
-        let index = hits.firstIndex { rankedBefore(hit, $0) } ?? hits.count
-        hits.insert(hit, at: index)
-        if hits.count > capacity { hits.removeLast() }
-    }
-
-    /// 图搜图排序：余弦降序、photoId 升序。
-    static func similarityRankedBefore(
-        _ lhs: SemanticSearchHit, _ rhs: SemanticSearchHit
-    ) -> Bool {
-        let left = lhs.similarity ?? 0
-        let right = rhs.similarity ?? 0
-        if left != right { return left > right }
-        return lhs.photoId < rhs.photoId
-    }
-
-    /// 文搜排序：命中标签数降序、photoId 升序。
-    static func labelsRankedBefore(
-        _ lhs: SemanticSearchHit, _ rhs: SemanticSearchHit
-    ) -> Bool {
-        if lhs.matchedLabels.count != rhs.matchedLabels.count {
-            return lhs.matchedLabels.count > rhs.matchedLabels.count
+        if hits.count == capacity {
+            guard let last = hits.last, rankedBefore(hit, last) else { return }
+            hits.removeLast()
         }
-        return lhs.photoId < rhs.photoId
+        var start = 0
+        var end = hits.count
+        while start < end {
+            let index = start + (end - start) / 2
+            if rankedBefore(hit, hits[index]) { end = index }
+            else { start = index + 1 }
+        }
+        hits.insert(hit, at: start)
     }
 
     private func decode(_ rows: [PhotoSemanticsRow]) throws -> (vectors: [SemanticVector], skipped: Int) {

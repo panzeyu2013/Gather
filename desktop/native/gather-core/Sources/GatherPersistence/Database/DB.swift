@@ -730,15 +730,20 @@ public final class DBStatement {
 
     /// 执行并取回全部行（连接级锁内执行，见 withConnectionLock）。
     public func query(_ values: [DBValue?] = []) throws -> [DBRow] {
+        try queryMapped(values) { $0 }
+    }
+
+    /// 逐行转换结果，避免同时保留原始行和目标数组。映射在连接锁内执行，仅处理传入的行。
+    func queryMapped<Result>(_ values: [DBValue?], _ map: (DBRow) throws -> Result) throws -> [Result] {
         try owner.withConnectionLock {
             try requireOpenConnection()
             try bind(values)
             defer { reset() }
-            var rows: [DBRow] = []
+            var rows: [Result] = []
             while true {
                 let rc = sqlite3_step(stmt)
                 if rc == SQLITE_ROW {
-                    rows.append(columns())
+                    rows.append(try map(columns()))
                 } else if rc == SQLITE_DONE {
                     break
                 } else {

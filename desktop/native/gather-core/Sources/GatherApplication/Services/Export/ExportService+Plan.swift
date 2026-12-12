@@ -19,12 +19,10 @@ extension ExportService {
         /// 相对输出名（含子目录，如 "客户A/2026-11-11/IMG_1.jpg"）：
         /// 预览清单与断点续跑状态都用它。
         var name: String
-        /// 裸文件名（不含子目录）：临时文件命名与进度显示用。
-        var fileName: String
         var url: URL
         var includesXmp: Bool
         var issue: String?
-        /// 续跑已完成且文件仍在 → 本次会跳过并计成功（不应标成「会失败」）。
+        /// 文件仍在且有完成记录时，预览可显示它等待续跑校验。
         var willSkip: Bool = false
     }
 
@@ -32,9 +30,9 @@ extension ExportService {
     ///
     /// - Parameters:
     ///   - resumedNames: 断点续跑已确定的目标名（photoId -> **相对路径**，可含子目录）。
-    ///   - completedPhotoIds: 已完成且文件仍在的照片（决定是否能复用旧名）。
+    ///   - completedPhotoIds: 已完成的照片（供预览标记，执行仍校验文件内容）。
     ///   - onPlanned: 新确定名字时回调（执行路径借此写入 checkpoint）。
-    /// - Returns: 计划项（顺序 = 照片顺序）与全部解析出的名字（供续跑状态持久化）。
+    /// - Returns: 计划项（顺序 = 照片顺序）。
     func buildPlan(
         photos: [PhotoProjectionRow],
         options: ExportOptions,
@@ -42,11 +40,19 @@ extension ExportService {
         destination: URL,
         resumedNames: [String: String],
         completedPhotoIds: Set<String>,
+        inspectSources: Bool = true,
         onPlanned: ((String, String) -> Void)? = nil
-    ) -> (items: [PlannedOutput], resolvedNames: [String: String]) {
+    ) -> [PlannedOutput] {
         var usedNames = Set<String>()
         var resolved: [String: String] = [:]
         var items: [PlannedOutput] = []
+        // Reserve all frozen paths before planning new entries. A clock-based
+        // subdirectory or a missing target cannot change an existing assignment.
+        for photo in photos {
+            guard let name = resumedNames[photo.id], Self.isRelativeOutputName(name),
+                  usedNames.insert(Self.outputNameKey(name)).inserted else { continue }
+            resolved[photo.id] = name
+        }
         // Wave2：一次计划只取一个「现在」——{yyyy}/{MM}/{dd} 与命名 {date}/{time} 同源，
         // 跨午夜执行同一批也不会被拆到两个日期目录。
         let now = Date()
@@ -60,97 +66,74 @@ extension ExportService {
                 ? destination
                 : destination.appendingPathComponent(subdirectory, isDirectory: true)
             let names = Set(
-                (try? FileManager.default.contentsOfDirectory(atPath: directoryURL.path)) ?? []
+                ((try? FileManager.default.contentsOfDirectory(atPath: directoryURL.path)) ?? [])
+                    .map(Self.outputNameKey)
             )
             targetSnapshots[subdirectory] = names
             return names
         }
         // E-3：每次计划一份时间 formatter（循环内复用，不跨线程共享）。
         let timeFormatter = DateFormatter()
+        timeFormatter.dateFormat = "HH-mm-ss"
         for (index, photo) in photos.enumerated() {
             // Wave2：子目录按照片解析（{orig} 是逐张 token）；无规则/解析为空 → ""。
-            let subdirectory = options.subdirectory?
-                .resolved(originalFilename: photo.filename, date: now) ?? ""
+            let resumedName = resolved[photo.id]
+            let subdirectory = resumedName.map { ($0 as NSString).deletingLastPathComponent }
+                ?? options.subdirectory?.resolved(originalFilename: photo.filename, date: now)
+                ?? ""
             let directoryURL = subdirectory.isEmpty
                 ? destination
                 : destination.appendingPathComponent(subdirectory, isDirectory: true)
             let existingTargets = existingTargets(in: subdirectory)
-            // 续跑名是**相对路径**（可能带子目录）：只有目录与本次解析一致、且完成
-            // 记录成立时才复用旧名（否则视为新交付，重新走命名 + 唯一化）。
-            var fileName: String?
-            var reusedCompleted = false
-            if let resumed = resumedNames[photo.id] {
-                let resumedDirectory = (resumed as NSString).deletingLastPathComponent
-                let resumedFileName = (resumed as NSString).lastPathComponent
-                if resumedDirectory == subdirectory,
-                   completedPhotoIds.contains(photo.id),
-                   existingTargets.contains(resumedFileName) {
-                    fileName = resumedFileName
-                    reusedCompleted = true
-                }
-            }
-            if fileName == nil {
-                var plannedName = resolveName(
+            let bareName: String
+            if let resumedName {
+                bareName = (resumedName as NSString).lastPathComponent
+            } else {
+                let plannedName = resolveName(
                     photo: photo,
                     options: options,
                     counter: (options.naming.counterStart ?? 1) + index,
                     sessionName: sessionName,
-                    timeFormatter: timeFormatter
+                    timeFormatter: timeFormatter, now: now
                 )
-                plannedName = uniqueName(
+                bareName = uniqueName(
                     plannedName,
                     usedNames: &usedNames,
                     keyPrefix: subdirectory,
                     directory: directoryURL,
                     existingTargets: existingTargets
                 )
-                fileName = plannedName
-                let relative = subdirectory.isEmpty
-                    ? plannedName
-                    : subdirectory + "/" + plannedName
-                onPlanned?(photo.id, relative)
-            } else if let fileName {
-                // 复用旧名也要占位：后续新照片不得撞上它。
-                usedNames.insert(
-                    (subdirectory.isEmpty ? fileName : subdirectory + "/" + fileName).lowercased()
-                )
             }
-            let bareName = fileName ?? photo.filename
             let outputName = subdirectory.isEmpty ? bareName : subdirectory + "/" + bareName
-            resolved[photo.id] = outputName
+            if outputName != resumedNames[photo.id] { onPlanned?(photo.id, outputName) }
             let outputURL = destination.appendingPathComponent(outputName)
-            // 目标 sidecar 三态判定（P1-3 → 问题 1 验收后修订）：执行改为
-            // 「新交付覆盖目标 sidecar」（原子写），因此冲突不再是错误；三态仍用于
-            // 续跑跳过判定（见 shouldSkipCompleted）与物理文件计数。
+            // Identical shared sidecars can be reused. A different sidecar is a
+            // conflict even when the primary filenames have different extensions.
             var includesXmp = false
-            let issue = sourceIssue(for: photo.filepath)
-            if options.includeXmp, sidecarExists(forSource: photo.filepath) {
+            var issue = inspectSources ? sourceIssue(for: photo.filepath) : nil
+            if inspectSources, options.includeXmp, sidecarExists(forSource: photo.filepath) {
                 switch destinationSidecarState(sourcePath: photo.filepath, outputURL: outputURL) {
                 case .absent:
-                    includesXmp = true
+                    includesXmp = issue == nil
                 case .identical:
-                    // 执行确实不会再写（copyXMPIfPresent 内容相同即 return）。
-                    includesXmp = false
+                    break
                 case .conflicting:
-                    // 问题 1 验收后的语义：目标 sidecar 与源不同 → 本次会**覆盖**它
-                    //（与照片文件的覆盖语义一致）。不再标记为会失败，否则预览说
-                    // 失败、执行却成功（P1-3 当年要解决的正是这种不一致）。
-                    includesXmp = true
+                    issue = issue ?? ExportServiceError.xmpConflict.description
                 }
             }
             items.append(PlannedOutput(
                 photo: photo,
                 name: outputName,
-                fileName: bareName,
                 url: outputURL,
                 includesXmp: includesXmp,
                 issue: issue,
                 // P2-2（审计 3）：已完成且文件仍在的续跑项会被跳过并计成功，
                 // 不能标成「导出时会失败」。
-                willSkip: reusedCompleted
+                willSkip: issue == nil && resumedName != nil && completedPhotoIds.contains(photo.id)
+                    && existingTargets.contains(Self.outputNameKey(bareName))
             ))
         }
-        return (items, resolved)
+        return items
     }
 
     /// 源文件可执行性诊断（D09/P2-9 审计 3）：nil = 可正常导出。
@@ -175,16 +158,16 @@ extension ExportService {
     private func destinationSidecarState(sourcePath: String, outputURL: URL) -> SidecarState {
         let sourceSidecar = sidecarURL(forSource: sourcePath)
         let destinationSidecar = outputURL.deletingPathExtension().appendingPathExtension("xmp")
-        guard FileManager.default.fileExists(atPath: destinationSidecar.path) else { return .absent }
-        // 内容相同 → 执行不写（copyXMPIfPresent 直接 return）；不同 → 执行会抛冲突。
-        guard let sourceData = try? Data(contentsOf: sourceSidecar),
-              let destinationData = try? Data(contentsOf: destinationSidecar) else {
+        do {
+            guard try FileVersion.existing(at: destinationSidecar.path) != nil else { return .absent }
+            let data = try Data(contentsOf: sourceSidecar)
+            return try Self.matchesExportSidecar(data, at: destinationSidecar) ? .identical : .absent
+        } catch {
             return .conflicting
         }
-        return sourceData == destinationData ? .identical : .conflicting
     }
 
-    private func sidecarURL(forSource path: String) -> URL {
+    func sidecarURL(forSource path: String) -> URL {
         URL(fileURLWithPath: path).deletingPathExtension().appendingPathExtension("xmp")
     }
 
@@ -211,7 +194,7 @@ extension ExportService {
             resumedNames: resumedNames,
             completedPhotoIds: completedPhotoIds
         )
-        return built.items.map { item in
+        return built.map { item in
             let sourceURL = URL(fileURLWithPath: item.photo.filepath)
             let size = (try? FileManager.default.attributesOfItem(atPath: sourceURL.path)[.size] as? NSNumber)
                 .map { Int($0.int64Value) } ?? 0
@@ -282,30 +265,6 @@ extension ExportService {
               let size = (attributes[.size] as? NSNumber)?.int64Value,
               let mtime = attributes[.modificationDate] as? Date else { return "none" }
         return "\(Int64(mtime.timeIntervalSince1970 * 1000)):\(size)"
-    }
-
-    /// 目标 sidecar 是否存在（问题 1 的续跑校验）。
-    /// 续跑跳过判定（问题 1 验收）。只有同时满足下列条件才复用完成记录：
-    /// 目标照片存在；且（不需要 sidecar，或）目标 sidecar 与源**内容一致**并且交付记录里
-    /// 的 sidecar 版本与当前源一致。目标 sidecar 缺失（.absent）/ 内容不同（.conflicting）
-    /// 都视为不可信 → 重新交付（会覆盖）。
-    func shouldSkipCompleted(
-        plan: PlannedOutput,
-        options: ExportOptions,
-        state: NativeExportResumeState
-    ) -> Bool {
-        guard options.includeXmp, sidecarExists(forSource: plan.photo.filepath) else { return true }
-        switch destinationSidecarState(sourcePath: plan.photo.filepath, outputURL: plan.url) {
-        case .identical:
-            // 内容一致本身即交付证明；但若存在交付版本记录，仍要求它与当前源一致
-            //（防止「目标被外部改成与源相同、而记录是更早版本」这类边界）。
-            if let recorded = state.sidecarVersions[plan.photo.id] {
-                return recorded == sidecarVersion(forSource: plan.photo.filepath)
-            }
-            return true
-        case .absent, .conflicting:
-            return false
-        }
     }
 
     // MARK: - Validation and planning
@@ -427,8 +386,8 @@ extension ExportService {
     func assertDestinationOutsideSource(sessionId: String, destination: String) throws {
         guard let session = try sessionRepo.get(id: sessionId) else { throw ExportServiceError.sessionNotFound }
         guard !session.sourcePath.isEmpty else { return }
-        let dest = canonicalPath(destination)
-        let source = canonicalPath(session.sourcePath)
+        let dest = try MoveJournal.canonicalPath(destination)
+        let source = try MoveJournal.canonicalPath(session.sourcePath)
         if dest == source || isPathInside(dest, source) {
             throw ExportServiceError.destinationInsideSession
         }
@@ -455,6 +414,13 @@ extension ExportService {
     /// 旧 photoId 已完成且旧文件仍在，直接算成功——用户拿到 exported=1，
     /// 却既没有新名字的文件，也没有新要求的 .xmp。
     public func deliveryFingerprint(sessionId: String, options: ExportOptions) throws -> String {
+        try deliveryFingerprint(sessionId: sessionId, options: options, namingDate: Date())
+    }
+
+    /// Job creation can use the time-based name to distinguish fresh requests.
+    /// Resume identity covers the recipe and sources, with the actual names
+    /// supplied by the original plan.
+    func deliveryFingerprint(sessionId: String, options: ExportOptions, namingDate: Date) throws -> String {
         let photos = try filteredPhotos(sessionId: sessionId, options: options)
         let sessionName = try sessionRepo.get(id: sessionId)?.name ?? sessionId
         // 必须是**规范化**编码：.sortedKeys 固定键序（同一请求必须恒得同一串，
@@ -476,18 +442,18 @@ extension ExportService {
         // E-3 闭环（第二轮验证）：指纹路径同样每请求跑一次全量循环，
         // 这里也复用一份 formatter（局部量，不跨线程）。
         let timeFormatter = DateFormatter()
+        timeFormatter.dateFormat = "HH-mm-ss"
         // Wave2：{yyyy}/{MM}/{dd} 与子目录 token 都取同一个「现在」，指纹稳定。
-        let now = Date()
         for (index, photo) in photos.enumerated() {
             let planned = resolveName(
                 photo: photo,
                 options: options,
                 counter: (options.naming.counterStart ?? 1) + index,
                 sessionName: sessionName,
-                timeFormatter: timeFormatter
+                timeFormatter: timeFormatter, now: namingDate
             )
             let subdirectory = options.subdirectory?
-                .resolved(originalFilename: photo.filename, date: now) ?? ""
+                .resolved(originalFilename: photo.filename, date: namingDate) ?? ""
             // 问题 5（第三轮审查）：原为字面量 "(photo.id)"（漏插值），不同照片会
             // 产生相同指纹 → 任务去重身份碰撞。同时补 sidecar 版本（问题 1）：源 XMP 变了
             // 必须形成**新交付**，否则续跑会沿用旧元数据。
@@ -498,35 +464,36 @@ extension ExportService {
     }
 
     func filteredPhotos(sessionId: String, options: ExportOptions) throws -> [PhotoProjectionRow] {
-        let photos = try photoRepo.getBySessionProjection(sessionId: sessionId)
-        let scoped: [PhotoProjectionRow]
         // P0 / A1：已移出工作区的照片不属于任何导出范围（它们在 _rejects，
         // 用户明确淘汰过；继续导出会让"移出=排除"的承诺失效）。
-        let inWorkspace = photos.filter { PhotoVisibility.isVisible(archivedAt: $0.archivedAt) }
+        func exportable(_ photo: PhotoProjectionRow) -> Bool {
+            photo.status != "removed" && PhotoVisibility.isVisible(archivedAt: photo.archivedAt)
+        }
+        let scoped: [PhotoProjectionRow]
         switch options.scope {
         case .session:
-            scoped = inWorkspace.filter { $0.status != "removed" }
+            scoped = try photoRepo.getBySessionProjection(sessionId: sessionId).filter(exportable)
         case .filtered:
+            let photos = try photoRepo.getBySessionProjection(sessionId: sessionId)
             let keptPhotoIds = try reports.keptPhotoIds(sessionId: sessionId)
-            scoped = inWorkspace.filter { $0.status != "removed" && keptPhotoIds.contains($0.id) }
+            scoped = photos.filter { exportable($0) && keptPhotoIds.contains($0.id) }
         case .selected:
             // P2-1：只有显式选择才允许导出“所选照片”，且每个 ID 必须属于
             // 本会话、可见、非 removed；空/越界/未知 ID 一律显式失败。
             guard let requested = options.selectedPhotoIds, !requested.isEmpty else {
                 throw GatherError(code: .EXPORT_PARAMS_INVALID, params: ["field": "selectedPhotoIds"])
             }
-            var seen = Set<String>()
-            // Set 迭代序不稳定：先排序，保证 {seq} 编号可复现。
-            let ids = requested.filter { seen.insert($0).inserted }.sorted()
+            let ids = Set(requested)
             guard ids.count <= 20_000 else {
                 throw GatherError(code: .EXPORT_PARAMS_INVALID, params: ["field": "selectedPhotoIds"])
             }
-            let exportable = inWorkspace.filter { $0.status != "removed" }
-            let byId = Dictionary(uniqueKeysWithValues: exportable.map { ($0.id, $0) })
-            guard ids.allSatisfy({ byId[$0] != nil }) else {
+            let selected = try photoRepo.getBySessionProjection(sessionId: sessionId, photoIds: ids)
+                .filter(exportable)
+            guard selected.count == ids.count else {
                 throw GatherError(code: .EXPORT_PARAMS_INVALID, params: ["field": "selectedPhotoIds"])
             }
-            scoped = ids.compactMap { byId[$0] }
+            // Use ID order to keep legacy {seq} assignments for explicit selections.
+            scoped = selected.sorted { $0.id < $1.id }
         }
         let policy = options.variantPolicy ?? .preferred
         if policy == .all { return scoped }
@@ -579,29 +546,32 @@ extension ExportService {
         options: ExportOptions,
         counter: Int,
         sessionName: String,
-        timeFormatter: DateFormatter? = nil
+        timeFormatter: DateFormatter? = nil,
+        now: Date = Date()
     ) -> String {
         let filename = URL(fileURLWithPath: photo.filename).lastPathComponent
         let ext = URL(fileURLWithPath: filename).pathExtension
         let base = sanitize(URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent)
         let session = sanitize(sessionName)
-        let date = Date()
-        let dateFormat = options.naming.dateFormat ?? "YYYY-MM-DD"
-        let dateString = dateFormat
-            .replacingOccurrences(of: "YYYY", with: String(Calendar.current.component(.year, from: date)))
-            .replacingOccurrences(of: "MM", with: String(format: "%02d", Calendar.current.component(.month, from: date)))
-            .replacingOccurrences(of: "DD", with: String(format: "%02d", Calendar.current.component(.day, from: date)))
+        var pattern = options.naming.pattern
+        if pattern.contains("{date}") {
+            let dateFormat = options.naming.dateFormat ?? "YYYY-MM-DD"
+            let dateString = dateFormat
+                .replacingOccurrences(of: "YYYY", with: String(Calendar.current.component(.year, from: now)))
+                .replacingOccurrences(of: "MM", with: String(format: "%02d", Calendar.current.component(.month, from: now)))
+                .replacingOccurrences(of: "DD", with: String(format: "%02d", Calendar.current.component(.day, from: now)))
+            pattern = pattern.replacingOccurrences(of: "{date}", with: dateString)
+        }
         // {time} 固定 HH-mm-ss（24h 制）：localizedString(.medium) 在 12h locale
         // 下产出 "3-45-30 PM"（含空格 + AM/PM），与 ExportView 预览的 HH-mm-ss
         // 不符。与 TS 的差异：TS 两端统一 24h 制，此处对齐该语义。
         // 审计 P1：静态 DateFormatter 被 worker 线程（并发导出）与主线程共用
         // 存在数据竞争，改为函数内新建（格式化成本可忽略）。
-        let formatter = timeFormatter ?? DateFormatter()
-        formatter.dateFormat = "HH-mm-ss"
-        let time = formatter.string(from: date)
-        var pattern = options.naming.pattern
-        pattern = pattern.replacingOccurrences(of: "{date}", with: dateString)
-        pattern = pattern.replacingOccurrences(of: "{time}", with: time)
+        if pattern.contains("{time}") {
+            let formatter = timeFormatter ?? DateFormatter()
+            formatter.dateFormat = "HH-mm-ss"
+            pattern = pattern.replacingOccurrences(of: "{time}", with: formatter.string(from: now))
+        }
         pattern = pattern.replacingOccurrences(of: "{counter}", with: String(format: "%04d", counter))
         pattern = pattern.replacingOccurrences(of: "{original}", with: base)
         // Older UI versions exposed {filename}; keep it as a compatibility
@@ -632,10 +602,10 @@ extension ExportService {
         var candidate = input
         var index = 2
         func key(_ name: String) -> String {
-            keyPrefix.isEmpty ? name.lowercased() : (keyPrefix + "/" + name).lowercased()
+            Self.outputNameKey(keyPrefix.isEmpty ? name : keyPrefix + "/" + name)
         }
         func targetTaken(_ name: String) -> Bool {
-            if let existingTargets { return existingTargets.contains(name) }
+            if let existingTargets { return existingTargets.contains(Self.outputNameKey(name)) }
             return FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path)
         }
         while usedNames.contains(key(candidate)) || targetTaken(candidate) {
@@ -646,10 +616,19 @@ extension ExportService {
         return candidate
     }
 
+    private static func outputNameKey(_ name: String) -> String {
+        name.precomposedStringWithCanonicalMapping.lowercased()
+    }
+
+    private static func isRelativeOutputName(_ name: String) -> Bool {
+        !name.isEmpty && !name.contains("\u{0}") && name.split(separator: "/", omittingEmptySubsequences: false)
+            .allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+    }
+
     /// - Parameter canonicalRoot: 目标目录的 canonical 路径（E-3：旧实现每个文件都
     ///   重新解析一次符号链，1 万张 ≈2 万次 resolvingSymlinksInPath，而目录是常量）。
     func assertDestinationPath(_ url: URL, canonicalRoot: String) throws {
-        let candidate = canonicalPath(url.path)
+        let candidate = try MoveJournal.canonicalPath(url.path)
         let root = canonicalRoot
         guard candidate == root || isPathInside(candidate, root) else { throw ExportServiceError.exportPathInvalid }
     }
@@ -659,10 +638,6 @@ extension ExportService {
         let directoryComponents = URL(fileURLWithPath: directory).pathComponents
         guard candidateComponents.count > directoryComponents.count else { return false }
         return Array(candidateComponents.prefix(directoryComponents.count)) == directoryComponents
-    }
-
-    func canonicalPath(_ path: String) -> String {
-        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     private func sanitize(_ value: String) -> String {

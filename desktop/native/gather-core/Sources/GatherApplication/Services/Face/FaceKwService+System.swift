@@ -75,17 +75,19 @@ extension FaceKwService {
         let signature = try provenance.signature()
         let clusterSignature = Self.systemClusterSignature(minPts: minPts)
         let states = try faceRepo.getAnalysisStates(sessionId)
-        let previous = Dictionary(grouping: try faceRepo.getObservations(sessionId), by: \.photoId)
         let stats = await Self.statPhotos(snapshot.photos)
         var assets: [SystemFaceAsset] = []
         var missingPhotoIds = Set<String>()
+        var missingWithoutState: [String] = []
         for photo in snapshot.photos {
             switch stats[photo.id] {
             case let .ok(size, modifiedAt):
                 assets.append(SystemFaceAsset(photoId: photo.id, path: photo.filepath, size: size, modifiedAt: modifiedAt))
             case .missing:
-                if states[photo.id] != nil || previous[photo.id] != nil {
+                if states[photo.id] != nil {
                     missingPhotoIds.insert(photo.id)
+                } else {
+                    missingWithoutState.append(photo.id)
                 }
             default:
                 if signal.aborted || Task.isCancelled { throw JobCancelledError() }
@@ -100,7 +102,16 @@ extension FaceKwService {
                 analysisSignature: signature)
         }
 
-        let cacheIsCurrent = missingPhotoIds.isEmpty && assets.allSatisfy(cacheMatches)
+        let allAssetsMatch = assets.allSatisfy(cacheMatches)
+        let needsDetection = !allAssetsMatch || !missingPhotoIds.isEmpty
+        let needsPrevious = !missingWithoutState.isEmpty || (needsDetection && assets.contains(where: cacheMatches))
+        let previous = needsPrevious
+            ? Dictionary(grouping: try faceRepo.getObservations(sessionId), by: \.photoId)
+            : [:]
+        for photoId in missingWithoutState where previous[photoId] != nil {
+            missingPhotoIds.insert(photoId)
+        }
+        let cacheIsCurrent = missingPhotoIds.isEmpty && allAssetsMatch
         if cacheIsCurrent, try faceRepo.getClusterSignature(sessionId) == clusterSignature {
             onProgress?(snapshot.photos.count, snapshot.photos.count, "face.cached-clusters")
             runStatus = "ok"
@@ -124,11 +135,13 @@ extension FaceKwService {
                 throw DBError.message("分析期间原始照片已变化，请重新运行人脸分析")
             }
             let detected = faces[asset.photoId, default: []]
-            let oldFaces = (previous[asset.photoId] ?? []).map { observation in
-                SystemFace(bounds: [observation.bboxX, observation.bboxY, observation.bboxW, observation.bboxH],
-                           entityId: SystemFaceProvenance.entity(in: observation.analysisSignature))
+            if cacheMatches(asset) {
+                let oldFaces = (previous[asset.photoId] ?? []).map { observation in
+                    SystemFace(bounds: [observation.bboxX, observation.bboxY, observation.bboxW, observation.bboxH],
+                               entityId: SystemFaceProvenance.entity(in: observation.analysisSignature))
+                }
+                if detected == oldFaces { continue }
             }
-            if cacheMatches(asset), detected == oldFaces { continue }
 
             let observations = try detected.map { face in
                 guard face.bounds.count == 4, face.bounds.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }),

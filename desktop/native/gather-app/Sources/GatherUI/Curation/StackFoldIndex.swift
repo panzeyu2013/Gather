@@ -59,13 +59,14 @@ struct StackFoldIndex: Equatable {
     /// 静默丢弃，于是**整堆连同命中成员一起从网格消失**（胶囊却还按全堆张数显示）。
     /// 因此：封面确实在输入里才用它，否则退到该堆在输入里的第一个成员。
     /// 这样 emit 的每个 id 都属于输入，折叠只减少重复、绝不丢行。
-    func visiblePhotoIds(_ photoIds: [String]) -> [String] {
+    func visiblePhotoIds(_ photoIds: [String], preferredPhotoId: String? = nil) -> [String] {
         guard !foldByStack.isEmpty else { return photoIds }
         var result: [String] = []
         result.reserveCapacity(photoIds.count)
         var emittedStacks = Set<String>()
         // 封面是否真的在本次输入里（一次构集合，避免逐张 contains 的 O(n²)）。
         let present = Set(photoIds)
+        let preferredStack = preferredPhotoId.flatMap { stackIdByPhoto[$0] }
         for photoId in photoIds {
             guard let stackId = stackIdByPhoto[photoId], let fold = foldByStack[stackId] else {
                 result.append(photoId)
@@ -73,7 +74,9 @@ struct StackFoldIndex: Equatable {
             }
             if emittedStacks.contains(stackId) { continue }
             emittedStacks.insert(stackId)
-            if let cover = fold.displayCoverPhotoId, present.contains(cover) {
+            if let preferredPhotoId, preferredStack == stackId, present.contains(preferredPhotoId) {
+                result.append(preferredPhotoId)
+            } else if let cover = fold.displayCoverPhotoId, present.contains(cover) {
                 result.append(cover)
             } else {
                 result.append(photoId)

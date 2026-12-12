@@ -120,6 +120,10 @@ public enum RAWDecoder {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             throw RAWDecoderError.cannotOpenSource(path)
         }
+        return try dimensions(source: source, path: path)
+    }
+
+    private static func dimensions(source: CGImageSource, path: String) throws -> (width: Int, height: Int) {
         guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
             throw RAWDecoderError.dimensionsUnavailable(path)
         }
@@ -321,6 +325,84 @@ public enum RAWDecoder {
         return (image, source)
     }
 
+    /// Gallery derivatives share their source and original dimensions. For a RAW
+    /// with sufficient resolution, render the small JPEG from the larger true decode.
+    package static func galleryPreviews(
+        path: String, thumbnailSize: Int, largeSize: Int, quality: Double = 0.8
+    ) throws -> (thumbnail: Data, large: Data, width: Int, height: Int) {
+        let (source, ext) = try openImageSource(path: path)
+        let thumbnail = max(thumbnailSize, 1)
+        let large = max(largeSize, 1)
+        let original = try? dimensions(source: source, path: path)
+        let isRAW = isCameraRAW(source: source, extension: ext)
+
+        func jpeg(_ image: CGImage) throws -> Data {
+            guard let data = encodeJPEG(image, quality: quality) else {
+                throw RAWDecoderError.jpegEncodeFailed(path)
+            }
+            return data
+        }
+
+        // Keep the primary ImageIO decode and JPEG encoding intact at its requested size.
+        // Non-RAW images keep the existing decode order.
+        let firstSize = isRAW ? max(thumbnail, large) : thumbnail
+        let secondSize = firstSize == thumbnail ? large : thumbnail
+        let first = try trueImage(source: source, path: path, ext: ext, maxPixel: firstSize)
+        let firstJPEG = try jpeg(first)
+        let secondJPEG: Data
+        if firstSize == secondSize {
+            secondJPEG = firstJPEG
+        } else if isRAW, let original,
+                  let reduced = reducedGalleryImage(first, original: original, maxPixel: secondSize),
+                  let data = encodeJPEG(reduced, quality: quality) {
+            secondJPEG = data
+        } else {
+            secondJPEG = try jpeg(trueImage(source: source, path: path, ext: ext, maxPixel: secondSize))
+        }
+
+        return (
+            thumbnail: firstSize == thumbnail ? firstJPEG : secondJPEG,
+            large: firstSize == thumbnail ? secondJPEG : firstJPEG,
+            width: original?.width ?? 0,
+            height: original?.height ?? 0)
+    }
+
+    static func isCameraRAW(source: CGImageSource, extension ext: String) -> Bool {
+        PhotoFileTypes.isRAW(ext)
+            && (CGImageSourceGetType(source).flatMap { UTType($0 as String) }?.conforms(to: .rawImage) == true)
+    }
+
+    private static func reducedGalleryImage(
+        _ image: CGImage, original: (width: Int, height: Int), maxPixel: Int
+    ) -> CGImage? {
+        let longest = max(image.width, image.height)
+        let originalLongest = max(original.width, original.height)
+        let originalShortest = min(original.width, original.height)
+        // Use the shared raster only when its direction and aspect agree with the
+        // original metadata, and the smaller view has at least 2:1 source headroom.
+        guard maxPixel <= longest / 2,
+              (image.width >= image.height) == (original.width >= original.height),
+              abs(Double(min(image.width, image.height))
+                  - Double(originalShortest) / Double(originalLongest) * Double(longest)) <= 1,
+              image.bitsPerComponent == 8,
+              image.alphaInfo == .none || image.alphaInfo == .noneSkipLast || image.alphaInfo == .noneSkipFirst,
+              let colorSpace = image.colorSpace, colorSpace.model == .rgb else { return nil }
+
+        // Leave fractional-size rounding to ImageIO, which can differ by format.
+        let (scaled, overflow) = originalShortest.multipliedReportingOverflow(by: maxPixel)
+        guard !overflow, scaled % originalLongest == 0 else { return nil }
+        let shortest = scaled / originalLongest
+        let width = original.width >= original.height ? maxPixel : shortest
+        let height = original.width >= original.height ? shortest : maxPixel
+        guard width > 0, height > 0,
+              let context = CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
+    }
+
     private static func openImageSource(path: String) throws -> (CGImageSource, String) {
         let ext = (path as NSString).pathExtension.lowercased()
         guard !ext.isEmpty, PhotoFileTypes.isSupported(ext) else {
@@ -411,7 +493,7 @@ public enum RAWDecoder {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
-    private static func makeImage(from source: CGImageSource, maxPixel: Int?) -> CGImage? {
+    static func makeImage(from source: CGImageSource, maxPixel: Int?) -> CGImage? {
         if let maxPixel {
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,

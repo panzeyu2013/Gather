@@ -103,16 +103,38 @@ public enum CaptureOneBridgeError: Error, Equatable, CustomStringConvertible, Se
     }
 }
 
-/// 一个已写盘的照片及 Capture One 可核对的判断字段。
+/// Text fields with direct counterparts on a Capture One variant.
+public enum CaptureOneReloadTextField: String, CaseIterable, Sendable {
+    case title, caption, headline, captionWriter, creatorJobTitle
+    case credit, source, copyrightNotice, usageTerms, jobIdentifier, instructions
+    case intellectualGenre, location, city, state, country, countryCode
+}
+
+/// Captured written values that must be read back from every matching variant.
 public struct CaptureOneReloadTarget: Equatable, Sendable {
     public let photoPath: String
     public let rating: Int?
     public let colorTag: Int?
+    public let keywords: [String]?
+    public let textFields: [CaptureOneReloadTextField: String]
+    public let hasUnverifiedFields: Bool
 
-    public init(photoPath: String, rating: Int? = nil, colorTag: Int? = nil) {
+    public var canVerify: Bool {
+        !hasUnverifiedFields && !(keywords ?? []).contains(where: { $0.contains("|") })
+            && (rating != nil || colorTag != nil || keywords != nil || !textFields.isEmpty)
+    }
+
+    public init(
+        photoPath: String, rating: Int? = nil, colorTag: Int? = nil,
+        keywords: [String]? = nil, textFields: [CaptureOneReloadTextField: String] = [:],
+        hasUnverifiedFields: Bool = false
+    ) {
         self.photoPath = photoPath
         self.rating = rating
         self.colorTag = colorTag
+        self.keywords = keywords
+        self.textFields = textFields
+        self.hasUnverifiedFields = hasUnverifiedFields
     }
 }
 

@@ -275,32 +275,6 @@ struct DuplicatesViewModelAPITests {
     }
 }
 
-/// 等待 `stub.getCalls.count` 在连续窗口内稳定：吸收「取消前已派发、尚未落到 stub」的
-/// 一次 session.get（测试注释里的调度窗口），同时仍能发现「取消后轮询没停」——那种情况
-/// 计数会持续变化，2s 内不可能连续 3 个窗口稳定。
-private func awaitStableGetCalls(
-    _ stub: B8SessionAPIStub,
-    window: Duration = .milliseconds(100),
-    stableWindows: Int = 3,
-    timeout: Duration = .seconds(2)
-) async -> Int {
-    let clock = ContinuousClock()
-    let deadline = clock.now + timeout
-    var last = stub.getCalls.count
-    var stable = 0
-    while clock.now < deadline && stable < stableWindows {
-        await awaitNegativeWindow(window)
-        let current = stub.getCalls.count
-        if current == last {
-            stable += 1
-        } else {
-            last = current
-            stable = 0
-        }
-    }
-    return last
-}
-
 // MARK: - ControlCenter
 
 @MainActor
@@ -434,49 +408,35 @@ struct ControlCenterAPITests {
     // MARK: - Cut 4 / 4a-2b：轮询迁入 VM
 
     @Test("4a-2b：setVisible 启停兜底轮询（幂等），shutdown 后不复活")
-    func setVisibleControlsFallbackPolling() async {
+    func setVisibleControlsFallbackPolling() async throws {
         let sessionAPI = B8SessionAPIStub(session: b5bSession(), status: b5bWorkspace())
         let vm = SessionControlViewModel(
-            sessionId: "s1",
-            session: sessionAPI,
-            culling: B8CullingAPIStub(),
-            jobAPI: B5bJobAPIStub(),
-            qualityAPI: B5bQualityAPIStub(),
-            pollInterval: .milliseconds(20),
-            activePollInterval: .milliseconds(10)
+            sessionId: "s1", session: sessionAPI, culling: B8CullingAPIStub(),
+            jobAPI: B5bJobAPIStub(), qualityAPI: B5bQualityAPIStub(),
+            pollInterval: .milliseconds(20), activePollInterval: .milliseconds(10)
         )
-        #expect(sessionAPI.getCalls.isEmpty, "VM 不再由 init 启动轮询，只由 setVisible 驱动")
+        defer { vm.shutdown() }
+        #expect(vm.pollTask == nil)
+        #expect(sessionAPI.getCalls.isEmpty)
+        for _ in 0..<2 {
+            let stopped = sessionAPI.getCalls.count
+            vm.setVisible(true)
+            let task = try #require(vm.pollTask)
+            vm.setVisible(true)
+            #expect(!task.isCancelled)
+            try #require(await waitUntilAsync { sessionAPI.getCalls.count > stopped })
 
-        // 重复 setVisible(true) 不得叠加第二个轮询任务（startPolling 幂等）。
-        vm.setVisible(true)
-        vm.setVisible(true)
-        #expect(await waitUntilAsync { sessionAPI.getCalls.count >= 2 }, "setVisible(true) 后兜底轮询未在超时内跑满两轮")
-
-        vm.setVisible(false)
-        // 隐藏只取消轮询：隐藏前已交给 provider 的一次 session.get 可能仍在途
-        //（非隔离 async 调用进入 stub 前有调度窗口）。先等它落定再取基线，
-        // 窗口内再出现新调用才说明轮询没停。
-        let running = await awaitStableGetCalls(sessionAPI)
-        #expect(await awaitStableGetCalls(sessionAPI) == running, "隐藏后兜底轮询必须停止")
-
-        vm.setVisible(true)
-        #expect(await waitUntilAsync { sessionAPI.getCalls.count > running }, "恢复可见后轮询必须重启")
-
-        // stop 幂等：即使多调了 start，setVisible(false) 也必须全部停下。
-        vm.setVisible(true)
-        vm.setVisible(false)
-        let stopped = await awaitStableGetCalls(sessionAPI)
-        #expect(await awaitStableGetCalls(sessionAPI) == stopped)
+            vm.setVisible(false)
+            try await requireStopped(task)
+            #expect(vm.pollTask == nil)
+        }
 
         vm.setVisible(true)
-        #expect(await waitUntilAsync { sessionAPI.getCalls.count > stopped })
-
+        let task = try #require(vm.pollTask)
         vm.shutdown()
-        // 同隐藏窗口：关闭前已在途的 session.get 先落定，避免把旧请求记成
-        // 关闭后的新轮询。
-        let shutDown = await awaitStableGetCalls(sessionAPI)
+        try await requireStopped(task)
         vm.setVisible(true)
-        #expect(await awaitStableGetCalls(sessionAPI) == shutDown, "shutdown 后 setVisible(true) 不得重启轮询")
+        #expect(vm.pollTask == nil)
     }
 }
 

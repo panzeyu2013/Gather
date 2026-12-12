@@ -71,6 +71,48 @@ private func day(_ index: Int) -> String {
 
 @Suite("G0 排序资产组 keyset 分页")
 struct CullingSortPaginationTests {
+    @Test("An anchored page is the suffix of the same ordering for every sort")
+    func seekUsesTheSameSortAndTieBreakAsPagination() throws {
+        let fixture = try makeSortTestDB()
+        defer { fixture.db.close() }
+        try queryInsertSession(fixture.db, id: "s")
+        try queryInsertSession(fixture.db, id: "other")
+        for index in 1...16 {
+            let id = "a\(index)"
+            try seedAsset(fixture.db, assetId: id, date: day(index % 4 + 1), rating: index % 3)
+            try insertTriage(fixture.db, photoId: id, verdict: "review", confidence: Double(index % 4) / 10)
+        }
+        try seedAsset(fixture.db, sessionId: "other", assetId: "foreign", date: nil, rating: nil)
+        let query = CullingAssetPageQuery(connection: fixture.db)
+        for sort in CullingSort.allCases {
+            let sorted = try query.pageSorted(
+                sessionId: "s", scope: .all, filter: .init(), similarity: nil, sort: sort, cursor: nil, limit: 20)
+            let ids = sorted.rows.map(\.id)
+            try #require(ids.count == 16)
+            let anchor = ids[7]
+            let page = try query.pageSorted(
+                sessionId: "s", scope: .all, filter: .init(), similarity: nil, sort: sort, cursor: nil,
+                limit: 4, startAtPhotoId: anchor)
+            let following = try query.pageSorted(
+                sessionId: "s", scope: .all, filter: .init(), similarity: nil, sort: sort,
+                cursor: try #require(page.cursor), limit: 4)
+            #expect(page.rows.map(\.id) == Array(ids[7..<11]))
+            #expect(following.rows.map(\.id) == Array(ids[11..<15]))
+        }
+        let filtered = try query.pageSorted(
+            sessionId: "s", scope: .filtered, filter: .init(ratings: [2]), similarity: nil,
+            sort: .ratingDesc, cursor: nil, limit: 5, startAtPhotoId: "a1")
+        #expect(filtered.rows.isEmpty)
+        _ = try fixture.db.prepare("UPDATE photos SET archived_at = 'now' WHERE id = 'a2'").run()
+        for unavailable in ["a2", "foreign", "missing"] {
+            let page = try query.pageSorted(
+                sessionId: "s", scope: .all, filter: .init(), similarity: nil,
+                sort: .importOrder, cursor: nil, limit: 5, startAtPhotoId: unavailable)
+            #expect(page.rows.isEmpty)
+            #expect(page.cursor == nil)
+        }
+    }
+
     @Test("capture_desc：20 页无重漏，nextCursor 可续页")
     func captureDescPagination() throws {
         let fixture = try makeSortTestDB()

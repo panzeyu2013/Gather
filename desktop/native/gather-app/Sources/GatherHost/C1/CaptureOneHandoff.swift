@@ -133,18 +133,6 @@ extension CaptureOneBridge {
     }
 
     private func runHandoffScript(_ script: String) async throws -> String {
-        if appleScriptRunner != nil || script.utf8.count < 32_000 {
-            return try await runAppleScript(script, timeout: 60)
-        }
-        // Large selections can exceed the system argument limit. Pass the script as a file.
-        let directory = TemporaryPaths.directory().appendingPathComponent(
-            "Gather-CaptureOne-\(UUID().uuidString)", isDirectory: true)
-        let manager = FileManager.default
-        try manager.createDirectory(at: directory, withIntermediateDirectories: false,
-                                    attributes: [.posixPermissions: 0o700])
-        defer { try? manager.removeItem(at: directory) }
-        let scriptFile = directory.appendingPathComponent("handoff.applescript")
-        try Data(script.utf8).write(to: scriptFile, options: .atomic)
-        return try await runProcess(executable: "/usr/bin/osascript", arguments: [scriptFile.path], timeout: 60)
+        try await runAppleScript(script, timeout: 60)
     }
 }

@@ -16,11 +16,7 @@ extension CullingDecisionService {
                 code: .CULLING_FILTER_INVALID,
                 params: ["reason": "triage filter requires enabled triage"])
         }
-        let page = try pagePhotosQuery(
-            sessionId: query.sessionId, scope: query.scope, filters: query.filters,
-            requestedGroupId: query.groupId, sort: query.sort, cursor: query.cursor,
-            limit: query.limit, gate: gate
-        )
+        let page = try pagePhotosQuery(query, gate: gate)
         let lookup = try buildRichLookup(photos: page.photos, sessionId: query.sessionId, mode: .page)
         let assets = filterVisible(
             assembleAssets(photos: page.photos, lookup: lookup),
@@ -30,8 +26,8 @@ extension CullingDecisionService {
         )
         let totalKey = pageTotalKey(query, gate: gate)
         let total: Int
-        if let cached = pageTotalCache[totalKey],
-           query.cursor != nil,
+        if query.cursor != nil || query.startAtPhotoId != nil,
+           let cached = pageTotalCacheLock.withLock({ pageTotalCache[totalKey] }),
            Date().timeIntervalSince(cached.at) < Self.pageTotalTTLSeconds {
             // 续页不再重算精确 total；首页/reset（cursor=nil）会覆盖缓存。
             total = cached.total
@@ -41,15 +37,23 @@ extension CullingDecisionService {
                 requestedGroupId: query.groupId, similarityMap: lookup.similarityMap,
                 gate: gate
             )
-            pageTotalCache[totalKey] = (total, Date())
-            if pageTotalCache.count > Self.pageTotalCacheMax {
-                let keep = pageTotalCache
-                    .sorted { $0.value.at > $1.value.at }
-                    .prefix(Self.pageTotalCacheMax)
-                pageTotalCache = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+            pageTotalCacheLock.withLock {
+                pageTotalCache[totalKey] = (total, Date())
+                if pageTotalCache.count > Self.pageTotalCacheMax {
+                    let keep = pageTotalCache
+                        .sorted { $0.value.at > $1.value.at }
+                        .prefix(Self.pageTotalCacheMax)
+                    pageTotalCache = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+                }
             }
         }
-        return CullingPage(assets: assets, total: total, nextCursor: page.cursor)
+        let startRepresentativeId = query.startAtPhotoId.flatMap { id in
+            assets.first {
+                $0.photo.id == id || $0.photo.variants?.contains(where: { $0.photoId == id }) == true
+            }?.photo.id
+        }
+        return CullingPage(
+            assets: assets, total: total, nextCursor: page.cursor, startRepresentativeId: startRepresentativeId)
     }
     /// P0 / A1：当前 scope/filters 下的完整选中集（代表行 id）。
     ///
@@ -86,26 +90,21 @@ extension CullingDecisionService {
 
     /// 三 scope 共用的资产组 keyset 页：scope 只决定 WHERE，sort 决定 keyset 键。
     private func pagePhotosQuery(
-        sessionId: String,
-        scope: CullingScope,
-        filters: CullingFilters?,
-        requestedGroupId: String?,
-        sort: CullingSort,
-        cursor: CullingPageCursor?,
-        limit: Int,
+        _ query: CullingPageQuery,
         gate: (fingerprint: String, policyVersion: String)?
     ) throws -> (photos: [CullingPhotoRow], cursor: CullingPageCursor?) {
-        let similarity = scope == .similarityGroup
-            ? Self.similarityScope(requestedGroupId)
+        let similarity = query.scope == .similarityGroup
+            ? Self.similarityScope(query.groupId)
             : nil
         let page = try pageQuery.pageSorted(
-            sessionId: sessionId,
-            scope: scope,
-            filter: Self.pageFilter(filters, gate: gate),
+            sessionId: query.sessionId,
+            scope: query.scope,
+            filter: Self.pageFilter(query.filters, gate: gate),
             similarity: similarity,
-            sort: sort,
-            cursor: cursor,
-            limit: limit
+            sort: query.sort,
+            cursor: query.cursor,
+            limit: query.limit,
+            startAtPhotoId: query.startAtPhotoId
         )
         return (photos: page.rows.map { CullingPhotoRow(row: $0) }, cursor: page.cursor)
     }

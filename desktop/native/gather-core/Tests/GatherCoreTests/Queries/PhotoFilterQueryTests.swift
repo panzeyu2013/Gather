@@ -288,6 +288,65 @@ struct PhotoFilterQueryBoundaryTests {
         #expect(first + next == all)
         #expect(first.first?.sessionIds == ["s", "shared"])
         #expect(first.first?.sessionNames == ["Current", "Shared"])
+
+        let withTotal = try query.searchGlobally(try PhotoQuery(
+            criteria: emptyGroup(), sessionId: "s", sortBy: "rating", limit: 1))
+        #expect(withTotal == PhotoSearchResult(photos: first, total: all.count))
+    }
+
+    @Test("搜索和全选保留历史 NULL 文本主键的计数语义")
+    func globalCountsWithLegacyNullPhotoID() throws {
+        let db = try makeQueryTestDB()
+        try queryInsertSession(db, id: "s")
+        try queryInsertAsset(db, id: "pair")
+        _ = try db.prepare("""
+            INSERT INTO photos (id, session_id, filepath, asset_id, filename, created_at, updated_at)
+            VALUES (NULL, 's', '/raw.nef', 'pair', 'raw.nef', '2026-01-01', '2026-01-01'),
+                   (NULL, 's', '/unknown.jpg', NULL, 'unknown.jpg', '2026-01-01', '2026-01-01')
+            """).run([])
+        try queryInsertPhoto(db, id: "with-id", sessionId: "s")
+
+        let query = PhotoFilterQuery(connection: db)
+        let criteria = emptyGroup()
+        let previous = try query.filterGlobally(criteria: criteria, limit: 10)
+        let total = try query.countGlobally(criteria: criteria)
+        #expect(try query.searchGlobally(PhotoQuery(criteria: criteria, limit: 10)) ==
+            PhotoSearchResult(photos: previous, total: total))
+        let selection = try query.selectGlobally(criteria: criteria, sessionId: "s", limit: 10)
+        #expect(selection.ids == ["with-id"])
+        #expect(selection.truncated)
+    }
+
+    @Test("图库查询和全选从可见且匹配的变体中选择最早的 RAW")
+    func matchingGlobalRepresentatives() throws {
+        let db = try makeQueryTestDB()
+        try queryInsertSession(db, id: "s")
+        try queryInsertAsset(db, id: "pair")
+        try queryInsertAsset(db, id: "")
+        try queryInsertPhoto(db, id: "jpg", sessionId: "s", filepath: "/a.jpg", assetId: "pair")
+        try queryInsertPhoto(db, id: "old-raw", sessionId: "s", filepath: "/old.nef", assetId: "pair")
+        try queryInsertPhoto(db, id: "raw", sessionId: "s", filepath: "/a.NEF", assetId: "pair")
+        try queryInsertPhoto(db, id: "other-raw", sessionId: "s", filepath: "/a.arw", assetId: "pair")
+        try queryInsertPhoto(db, id: "legacy", sessionId: "s", filepath: "/legacy.nef", assetId: "")
+        try queryInsertPhoto(db, id: "standalone", sessionId: "s", filepath: "/standalone.jpg")
+        _ = try db.prepare("UPDATE photos SET archived_at = '2026-01-01' WHERE id = 'old-raw'").run([])
+        try queryInsertCache(db, photoId: "jpg", sessionId: "s", rating: 4)
+        try queryInsertCache(db, photoId: "old-raw", sessionId: "s", rating: 4)
+        try queryInsertCache(db, photoId: "raw", sessionId: "s", rating: 1)
+        try queryInsertCache(db, photoId: "other-raw", sessionId: "s", rating: 4)
+
+        let query = PhotoFilterQuery(connection: db)
+        for (criteria, expected) in [
+            (emptyGroup(), ["raw", "legacy", "standalone"]),
+            (group(rule("rating", .eq, .number(4))), ["other-raw"]),
+            (group(rule("rating", .eq, .number(0))), ["legacy", "standalone"]),
+            (group(rule("filename", .contains, .string(".jpg"))), ["jpg", "standalone"]),
+        ] {
+            let page = try query.filterGlobally(criteria: criteria, limit: 20, sessionId: "s")
+            #expect(page.map(\.photoId) == expected)
+            #expect(try query.filterGloballyIDs(criteria: criteria, sessionId: "s", limit: 20) == expected)
+            #expect(try query.countGlobally(criteria: criteria, sessionId: "s") == expected.count)
+        }
     }
 
     @Test("directory 的 LIKE 转义在 SQL 中真实生效（_ 与 % 不作通配符）")

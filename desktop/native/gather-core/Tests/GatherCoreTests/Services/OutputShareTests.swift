@@ -1081,6 +1081,19 @@ host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-storage-class
         #expect(OutputSharePublishDiff.normalizedETag("  ") == nil)
     }
 
+    @Test("历史记录索引保持重复路径的首条记录和 Unicode 路径语义")
+    func publishRecordIndex() {
+        let original = OutputSharePublishFileRecord(relative: "café.jpg", size: 5, mtime: 10)
+        let duplicate = OutputSharePublishFileRecord(relative: "cafe\u{301}.jpg", size: 7, mtime: 15)
+        let entry = OutputSharePublishEntry(
+            publishedAt: "2026-01-01T00:00:00Z", transport: .webdav,
+            endpointSummary: "https://example.com", remoteFolder: "album", uploaded: 1, skipped: 0, failed: 0,
+            files: [original, duplicate])
+        #expect(entry.fileRecordsByRelative[duplicate.relative] == entry.fileRecord(duplicate.relative))
+        #expect(entry.fileRecordsByRelative[duplicate.relative] == original)
+        #expect(entry.fileRecordsByRelative["missing.jpg"] == nil)
+    }
+
     @Test("Wave5 S3 发布：HEAD 差分跳过未变文件、部分变更/远端缺失照常上传、写历史")
     func s3PublishHeadDiffAndHistory() async throws {
         let tree = try makeTree()
@@ -1140,7 +1153,6 @@ host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-storage-class
             .success(S3HTTPResponse(status: 201)),
             .success(S3HTTPResponse(status: 204)),
             .success(S3HTTPResponse(status: 200)),
-            .success(S3HTTPResponse(status: 200)),
             .success(S3HTTPResponse(
                 status: 200, headers: ["content-length": "5", "etag": "\"t\""])),
         ])
@@ -1149,6 +1161,10 @@ host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-storage-class
         #expect(partial.isSuccess)
         #expect(partial.uploaded == 1)
         #expect(partial.skipped == 1)
+        let partialRequests = await partialTransport.requests
+        let partialHeadPaths = partialRequests.filter { $0.method == "HEAD" }.map(\.url.path)
+        #expect(partialHeadPaths.count == 1)
+        #expect(partialHeadPaths.first?.hasSuffix("/thumbs/0001.jpg") == true)
 
         // 第四次：远端缺 index → 重传；thumbs 仍跳过。
         let missingTransport = FakeS3Transport([

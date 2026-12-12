@@ -214,10 +214,18 @@ public final class Database: @unchecked Sendable {
             do {
                 let openState = try SchemaInspector.inspect(connection, path: path)
                 switch openState {
-                case .current, .needsAnalysisArtifacts:
-                    if openState == .needsAnalysisArtifacts {
-                        try connection.transaction {
-                            try connection.exec(SchemaCurrent.analysisArtifactsDDL)
+                case .current, .needsWritebackEvidence:
+                    if case .needsWritebackEvidence = openState {
+                        try connection.transaction(.immediate) {
+                            // Another connection may have upgraded the schema while we waited for
+                            // the write lock. Inspect again under the transaction before changing it.
+                            if case .needsWritebackEvidence(let stillNeedsAnalysisArtifacts) =
+                                try SchemaInspector.inspect(connection, path: path) {
+                                if stillNeedsAnalysisArtifacts {
+                                    try connection.exec(SchemaCurrent.analysisArtifactsDDL)
+                                }
+                                try connection.exec(SchemaCurrent.writebackEvidenceDDL)
+                            }
                             try assertReady(connection, path: path)
                         }
                     } else {

@@ -156,13 +156,26 @@ extension PersonRepo {
                 WHERE pe.photo_id = fo.photo_id AND pe.session_id = fo.session_id
                 AND (fo.quality = 0 OR fo.quality >= 0.35)
                 """).query()
-            return rows.filter {
-                let signature = $0[3].textValue ?? ""
-                return FaceIdentityPolicy.modelSpace(analysisSignature: signature) == modelSpace
-                    && !FaceIdentityPolicy.needsDetectorCorroboration(analysisSignature: signature)
+            // Photos analyzed with the same settings share a signature.
+            var eligibleSignatures: [String: Bool] = [:]
+            var result: [PersonEmbeddingRef] = []
+            for row in rows {
+                let signature = row[3].textValue ?? ""
+                let eligible: Bool
+                if let cached = eligibleSignatures[signature] {
+                    eligible = cached
+                } else {
+                    eligible = FaceIdentityPolicy.modelSpace(analysisSignature: signature) == modelSpace
+                        && !FaceIdentityPolicy.needsDetectorCorroboration(analysisSignature: signature)
+                    eligibleSignatures[signature] = eligible
+                }
+                if eligible {
+                    result.append(PersonEmbeddingRef(personId: row[0].textValue ?? "",
+                                                     embedding: row[1].blobValue ?? Data(),
+                                                     faceObservationId: row[2].intValue))
+                }
             }
-                .map { PersonEmbeddingRef(personId: $0[0].textValue ?? "",
-                                         embedding: $0[1].blobValue ?? Data(), faceObservationId: $0[2].intValue) }
+            return result
         }
         let rows = try connection.prepare(
             "SELECT person_id, embedding, face_observation_id FROM person_embeddings"

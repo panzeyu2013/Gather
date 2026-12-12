@@ -263,8 +263,9 @@ final class PortFakeQualityRepo: QualityRepository {
         _ inserts: [QualityAnalysisInsert],
         modelId: String,
         modelVersion: String
-    ) throws {
+    ) throws -> Bool {
         insertResultsCalls.append((inserts, modelId, modelVersion))
+        return true
     }
 
     func latestResults(photoIds: [String]) throws -> [(photoId: String, resultJson: String)] {

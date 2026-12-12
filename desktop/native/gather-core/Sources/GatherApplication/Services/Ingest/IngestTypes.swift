@@ -207,7 +207,7 @@ public struct IngestPlan: Equatable, Sendable {
     public var conflictCount: Int { items.filter(\.conflict).count }
 }
 
-public struct IngestOptions: Equatable, Sendable {
+public struct IngestOptions: Codable, Equatable, Sendable {
     public var destinationRoot: String
     public var renameTemplate: String
     public var secondDestinationRoot: String?
@@ -241,7 +241,7 @@ public struct IngestOptions: Equatable, Sendable {
     }
 }
 
-public struct IngestFailure: Equatable, Sendable {
+public struct IngestFailure: Codable, Equatable, Sendable {
     public var sourcePath: String
     public var message: String
     /// 稳定错误码（GatherErrorCode.rawValue）；空串 = 未编码错误。
@@ -255,7 +255,7 @@ public struct IngestFailure: Equatable, Sendable {
     }
 }
 
-public struct IngestResult: Equatable, Sendable {
+public struct IngestResult: Codable, Equatable, Sendable {
     public var copied: [String]
     public var skipped: [String]
     /// 计划阶段拒绝的源（不可读/路径越界）。

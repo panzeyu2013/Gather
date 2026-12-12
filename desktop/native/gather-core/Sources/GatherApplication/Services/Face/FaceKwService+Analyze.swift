@@ -1,13 +1,14 @@
 // WP5b：FaceKwService 拆分（纯移动，行为不变）——Analyze。
 // 源：HEAD 95f0075 的 Services/FaceKwService.swift；仅调整跨文件访问级。
 // P0-1（计划 01-perf-kernels.md §2.1）：analyze 的照片解码改为有界并发（默认
-// min(6, activeProcessorCount - 2)），推理仍是单引擎（actor 串行），照片级落库从
+// min(6, activeProcessorCount - 2)），照片级落库从
 // 每张一事务改为每批一事务。
 // P1（rev-swift 并发复审）：①批事务失败降级为逐张重试（只计真正失败的照片）；
 // ②解码并发不再借用 face_inference_parallel_workers；③取消即抛，不冲刷待提交批
 // （默认 provider 在 abort 后每图先抛 → 冲刷是 no-op；注入 provider 会落库，违背取消语义）。
 
 import Foundation
+import Synchronization
 import GatherAnalysis
 import GatherPersistence
 import GatherDelivery
@@ -128,16 +129,17 @@ extension FaceKwService {
             let previewMaxDimension = min(8192, max(640, settings.int(.facePreviewMaxDimension)))
             let nmsThreshold = settings.double(.nmsThreshold)
             let maxDetections = settings.int(.maxDetections)
+            let usesDirectPixels = Self.visionAvailable && inferenceProvider == nil && decodeProvider == nil
             // 嵌入模型规格：空路径 = 随应用分发的 SFace；自定义模型必须可加载——
             // 配置错误在这里就失败，而不是把两种向量空间混进同一列（见 EmbeddingModel）。
             // 一次运行只创建**一个**嵌入实例，签名与推理共用（见 FaceInferenceEngine.init）：
             // 否则"签名算完后模型文件被替换"会让本次运行用 A 的签名标注 B 的向量。
+            let embeddingModelPath = settings.string(.faceEmbeddingModelPath)
+            let modelVersion = settings.string(.faceEmbeddingModelVersion)
+            let computeUnits = settings.string(.faceComputeUnits)
             let embedder = try FaceEmbeddingModelFactory.make(
-                modelPath: settings.string(.faceEmbeddingModelPath),
-                modelVersion: settings.string(.faceEmbeddingModelVersion),
-                computeUnits: settings.string(.faceComputeUnits)
-            )
-            let embeddingSpec = embedder.spec
+                modelPath: embeddingModelPath, modelVersion: modelVersion, computeUnits: computeUnits)
+            let embeddingSpace = Self.faceEmbeddingSpace(embedder.spec.signature, directPixels: usesDirectPixels)
             let visionSignature = Self.makeAnalysisSignature(
                 detectorPath: detectorPath,
                 encoderPath: encoderPath,
@@ -147,7 +149,7 @@ extension FaceKwService {
                 encoderInputSize: encoderInputSize,
                 embeddingDim: embeddingDim,
                 previewMaxDimension: previewMaxDimension,
-                embeddingSpec: embeddingSpec.signature, nmsThreshold: nmsThreshold, maxDetections: maxDetections
+                embeddingSpec: embeddingSpace, nmsThreshold: nmsThreshold, maxDetections: maxDetections
             )
             let fusedSignature = Self.addSignatureField(
                 visionSignature, key: "systemDetection",
@@ -170,19 +172,7 @@ extension FaceKwService {
             let totalPhotos = snapshot.photos.count
             // 文件 stat：ENOENT 视为缺失（清观察，防陈旧聚类）；其他失败
             // 留给主循环计检测失败（TS 语义，见 face-kw.service.ts:169-197）。
-            var sourceStats: [String: SourceStat] = [:]
-            var missingPhotoIds = Set<String>()
-            let statResults = await Self.statPhotos(snapshot.photos)
-            for (photoId, result) in statResults {
-                switch result {
-                case .ok(let size, let mtimeMs):
-                    sourceStats[photoId] = .ok(size: size, mtimeMs: mtimeMs)
-                case .missing:
-                    missingPhotoIds.insert(photoId)
-                case .failed:
-                    break
-                }
-            }
+            let sourceStats = await Self.statPhotos(snapshot.photos)
 
             let clusterSignature = Self.clusterSignature(
                 eps: epsValue, minPts: Int(minPtsValue), options: clusterOptions)
@@ -200,15 +190,19 @@ extension FaceKwService {
                 return FaceAnalysisResult(status: "done", detectionFailures: detectionFailures, encodingFailures: encodingFailures)
             }
 
+            var missingPhotoIds = Set<String>()
+            for (photoId, stat) in sourceStats {
+                if case .missing = stat { missingPhotoIds.insert(photoId) }
+            }
             let visibleIds = Set(snapshot.photos.map(\.id)).subtracting(missingPhotoIds)
             var cachedCounts: [String: Int] = [:]
             var previousSignatures = Set<String>()
-            for row in try faceRepo.getObservations(sessionId) where visibleIds.contains(row.photoId) {
-                cachedCounts[row.photoId, default: 0] += 1
+            for row in try faceRepo.observationCountsBySignature(sessionId) where visibleIds.contains(row.photoId) {
+                cachedCounts[row.photoId, default: 0] += row.count
                 previousSignatures.insert(row.analysisSignature)
             }
             let migratingModel = previousSignatures.contains {
-                FaceIdentityPolicy.modelSpace(analysisSignature: $0) != embeddingSpec.signature
+                FaceIdentityPolicy.modelSpace(analysisSignature: $0) != embeddingSpace
             }
             // B consumes model migrations and reused observations as an overlay.
             // C publishes them atomically with the derived cluster links.
@@ -250,7 +244,7 @@ extension FaceKwService {
                 return !isCached(photo.id, size: size, mtimeMs: mtimeMs)
             }
             let signatureMatches = prepared.isEmpty && publishedSignature == clusterSignature
-            let hasClusters = signatureMatches ? try !faceRepo.getClusters(sessionId).isEmpty : false
+            let hasClusters = signatureMatches ? try faceRepo.hasClusters(sessionId) : false
 
             var systemFaces: [String: [SystemFace]] = [:]
             var nativeAssets: [SystemFaceAsset] = []
@@ -270,7 +264,8 @@ extension FaceKwService {
                 }
             }
 
-            let requestedWorkers = max(1, min(2, settings.int(.faceInferenceParallelWorkers)))
+            // Keep a single stream of ordered writes for the pixel path.
+            let requestedWorkers = usesDirectPixels ? 1 : max(1, min(2, settings.int(.faceInferenceParallelWorkers)))
             let inferenceConfig = FaceInferenceConfig(
                 confidenceThreshold: confidenceThreshold,
                 nmsThreshold: nmsThreshold,
@@ -280,8 +275,8 @@ extension FaceKwService {
                 secondaryInputSize: secondaryDetectionSize,
                 encodeInputSize: encoderInputSize,
                 fallbackToOnnxEnabled: false,
-                faceEmbeddingModelPath: settings.string(.faceEmbeddingModelPath),
-                faceEmbeddingModelVersion: settings.string(.faceEmbeddingModelVersion)
+                faceEmbeddingModelPath: embeddingModelPath,
+                faceEmbeddingModelVersion: modelVersion
             )
             // 旧集群与角色绑定刻意保留到新结果就绪（TS 注释 270-272）：失败
             // 的推理不得摧毁用户已绑定的集群与角色名。
@@ -290,31 +285,35 @@ extension FaceKwService {
             }
             let provider: LocalFaceInferenceProvider
             if let inferenceProvider {
-                provider = { images, config, signal, _ in try await inferenceProvider(images, config, signal) }
+                provider = { images, config, signal, _ in
+                    let bytes = images.compactMap(\.encodedData)
+                    guard bytes.count == images.count else { throw FaceKwServiceError.workersInitFailed }
+                    return try await inferenceProvider(bytes, config, signal)
+                }
             } else {
                 guard Self.visionAvailable else { throw FaceKwServiceError.workersInitFailed }
                 provider = Self.makeDefaultProvider(config: inferenceConfig, embedder: embedder)
             }
-            let decode: DecodeProvider = decodeProvider ?? { path, maxDimension in
-                await Self.defaultDecode(path: path, maxDimension: maxDimension)
-            }
+            let decode = decodeProvider
 
             onProgress?(0, totalPhotos, "face.detect")
 
-            // 攒批窗口 = 每批照片数（= provider 批大小 = DB 事务粒度）。P0-1 不改它的
-            // 语义：provider 的调用序与批组成依赖它（例如 FaceIdentityArchitectureTests
-            // 把 face_decode_concurrency 设成 "2" 来钉住批内下标）。
-            let batchWindow = max(1, min(8, settings.int(.faceDecodeConcurrency)))
+            // 保留字节注入路径的批组成。直通像素路径按未经压缩的帧估算上限。
+            let configuredBatchWindow = max(1, min(8, settings.int(.faceDecodeConcurrency)))
             // 解码并发度见 resolveDecodeConcurrency（纯性能旋钮，自动值按机器推导，
             // 不另建设置键以免动 SettingsKey/preferenceKeys/oracle 三处）。
             // 注入 decodeProvider 时只能串行解码：DecodeProvider 是普通（非 @Sendable）
             // 闭包，Swift 6 下把它跨隔离域传进子任务是硬错误；默认 ImageIO 路径走
             // 静态方法、子任务只捕获 Sendable 值，因此可以安全并发。
             let parallelWorkers = settings.int(.faceInferenceParallelWorkers)
-            let decodeConcurrency = Self.resolveDecodeConcurrency(
+            let configuredDecodeConcurrency = Self.resolveDecodeConcurrency(
                 parallelWorkers: parallelWorkers,
                 processorCount: ProcessInfo.processInfo.activeProcessorCount)
-            let hasInjectedDecode = decodeProvider != nil
+            let (batchWindow, decodeConcurrency) = usesDirectPixels
+                ? Self.directPixelWindows(maxDimension: previewMaxDimension,
+                                          batchWindow: configuredBatchWindow,
+                                          decodeConcurrency: configuredDecodeConcurrency)
+                : (configuredBatchWindow, configuredDecodeConcurrency)
             let photoPaths = snapshot.photos.map(\.filepath)
 
             // TS: applyInferenceResult（替换旧观察只在推理成功之后；失败批次
@@ -416,12 +415,11 @@ extension FaceKwService {
                 }
             }
 
-            // 每 worker 一个攒批队列；照片按 index % N 轮询分配。批满即派发，
-            // 派发后等待结果（TS 的在飞批上限/背压为 worker 消息队列优化，
-            // 见 FaceKwService.swift 文件头差异说明）。P0-1 不改批组成与派发序：
-            // 变的只是"解码何时发生"（片内并发预取）与"落库粒度"（一批一事务）。
-            var batchImages: [[Data]] = Array(repeating: [], count: requestedWorkers)
+            // 字节注入仍按 worker 攒图批。默认像素在逐图推理后只攒轻量结果，
+            // 写入批大小仍由 batchWindow 控制。
+            var batchImages: [[FaceInferenceInput]] = Array(repeating: [], count: requestedWorkers)
             var batchIndices: [[Int]] = Array(repeating: [], count: requestedWorkers)
+            var pixelResults: [FaceInferenceItem] = []
 
             // P0-1：一批一个事务，照片级语句按索引序串行执行（单写者不变）。
             // P1：批事务失败**不再整批连坐**。旧实现 catch 里
@@ -474,12 +472,18 @@ extension FaceKwService {
             func flushBatch(_ w: Int) async throws {
                 guard !batchIndices[w].isEmpty else { return }
                 if signal.aborted || Task.isCancelled { throw JobCancelledError() }
-                let images = batchImages[w]
                 let indices = batchIndices[w]
-                batchImages[w] = []
                 batchIndices[w] = []
-                let hints = indices.map { systemFaces[snapshot.photos[$0].id] ?? [] }
-                let results = try await provider(images, inferenceConfig, signal, hints)
+                let results: [FaceInferenceItem]
+                if usesDirectPixels {
+                    results = pixelResults
+                    pixelResults = []
+                } else {
+                    let images = batchImages[w]
+                    batchImages[w] = []
+                    let hints = indices.map { systemFaces[snapshot.photos[$0].id] ?? [] }
+                    results = try await provider(images, inferenceConfig, signal, hints)
+                }
                 if signal.aborted || Task.isCancelled { throw JobCancelledError() }
                 guard results.count == indices.count else {
                     throw FaceKwServiceError.workersInitFailed
@@ -506,10 +510,7 @@ extension FaceKwService {
                 }
             }
 
-            // P0-1：先做纯判定计划（只读内存快照 sourceStats / analysisStates：无 I/O、
-            // 无副作用、无计数），再按片执行。为什么需要它：并发解码必须提前知道哪些
-            // 索引真的要解码，而"要不要解码"的判定本身是纯的；所有副作用（进度、失败
-            // 计数、日志、落库）仍严格按索引序在主任务里发生 —— 与串行版逐条相等。
+            // 先按快照规划需要解码的照片，进度、失败计数和落库仍按索引顺序执行。
             var plan: [FacePlannedStep] = []
             plan.reserveCapacity(totalPhotos)
             for index in 0..<totalPhotos {
@@ -525,77 +526,125 @@ extension FaceKwService {
                 }
             }
 
-            // 片宽 = 解码并发度：片内需要解码的索引 ≤ 片宽，故子任务数即并发上限。
-            var stepCursor = 0
-            while stepCursor < plan.count {
-                if signal.aborted {
-                    // 取消即抛：`batchImages` 里已解码但未提交的照片直接丢弃（下次运行重解码）
-                    // 是取消语义的一部分。不冲刷：冲刷要调 provider——默认 provider 在 abort
-                    // 后每图先抛、`try?` 吞掉后什么也没提交；注入 provider 则会推理并落库，
-                    // 违背"取消不落库"。
-                    throw JobCancelledError()
-                }
-                let sliceEnd = min(stepCursor + decodeConcurrency, plan.count)
-                let slice = plan[stepCursor..<sliceEnd]
-                stepCursor = sliceEnd
-                var sliceIndices: [Int] = []
-                sliceIndices.reserveCapacity(slice.count)
-                for step in slice {
-                    if case .analyze(let index) = step { sliceIndices.append(index) }
-                }
-                let decoded: [Int: Data]
-                if hasInjectedDecode || sliceIndices.isEmpty {
-                    decoded = [:]
-                } else {
-                    decoded = await Self.decodeConcurrently(
-                        indices: sliceIndices,
-                        paths: photoPaths,
-                        maxDimension: previewMaxDimension,
-                        concurrency: decodeConcurrency,
-                        signal: signal,
-                        using: { path, maxDimension in
-                            await Self.defaultDecode(path: path, maxDimension: maxDimension)
-                        })
-                }
-                for step in slice {
-                    if signal.aborted { throw JobCancelledError() }
-                    switch step {
-                    case .missing(let index):
-                        // ENOENT 照片在 C 阶段清理；不计算为检测失败。
-                        onProgress?(index + 1, totalPhotos, "face.detect")
-                    case .unreadable(let index):
+            func consume(_ step: FacePlannedStep, _ input: FacePreparedPhoto?) async throws {
+                if signal.aborted || Task.isCancelled { throw JobCancelledError() }
+                switch step {
+                case .missing(let index):
+                    // ENOENT 照片在 C 阶段清理；不计算为检测失败。
+                    onProgress?(index + 1, totalPhotos, "face.detect")
+                case .unreadable(let index):
+                    detectionFailures += 1
+                    GatherLogger.log(
+                        "Face detection failed for \(snapshot.photos[index].filepath) photo is not readable",
+                        level: .warn)
+                    onProgress?(index + 1, totalPhotos, "face.detect")
+                case .cached(let index):
+                    let photoId = snapshot.photos[index].id
+                    totalFaces += prepared[photoId]?.observations.count ?? cachedCounts[photoId] ?? 0
+                    onProgress?(index + 1, totalPhotos, "face.cached-faces")
+                case .analyze(let index):
+                    let photo = snapshot.photos[index]
+                    let preparedPhoto: FacePreparedPhoto?
+                    if let decode {
+                        preparedPhoto = await decode(photo.filepath, previewMaxDimension).map { .preview(.encoded($0)) }
+                    } else {
+                        preparedPhoto = input
+                    }
+                    guard let preparedPhoto else {
                         detectionFailures += 1
-                        GatherLogger.log(
-                            "Face detection failed for \(snapshot.photos[index].filepath) photo is not readable",
-                            level: .warn)
+                        GatherLogger.log("Face detection failed for \(photo.filepath)", level: .warn)
                         onProgress?(index + 1, totalPhotos, "face.detect")
-                    case .cached(let index):
-                        let photoId = snapshot.photos[index].id
-                        totalFaces += prepared[photoId]?.observations.count ?? cachedCounts[photoId] ?? 0
-                        onProgress?(index + 1, totalPhotos, "face.cached-faces")
-                    case .analyze(let index):
-                        let photo = snapshot.photos[index]
-                        // 注入 provider：在主任务里串行解码（注入闭包不可跨隔离域）；
-                        // 默认路径：取本片并发解码的结果（缺键 = 解码失败）。
-                        let preview: Data?
-                        if hasInjectedDecode {
-                            preview = await decode(photo.filepath, previewMaxDimension)
+                        return
+                    }
+                    let w = index % requestedWorkers
+                    onProgress?(index + 1, totalPhotos, "face.detect")
+                    switch preparedPhoto {
+                    case .inferred(let result):
+                        pixelResults.append(result)
+                    case .preview(let preview):
+                        if usesDirectPixels {
+                            if signal.aborted || Task.isCancelled { throw JobCancelledError() }
+                            let results = try await provider(
+                                [preview], inferenceConfig, signal, [systemFaces[photo.id] ?? []])
+                            guard let result = results.first, results.count == 1 else {
+                                throw FaceKwServiceError.workersInitFailed
+                            }
+                            pixelResults.append(result)
                         } else {
-                            preview = decoded[index]
+                            batchImages[w].append(preview)
                         }
-                        guard let preview else {
-                            detectionFailures += 1
-                            GatherLogger.log("Face detection failed for \(photo.filepath)", level: .warn)
-                            onProgress?(index + 1, totalPhotos, "face.detect")
-                            continue
+                    }
+                    batchIndices[w].append(index)
+                    if batchIndices[w].count >= batchWindow {
+                        try await flushBatch(w)
+                    }
+                }
+            }
+
+            if usesDirectPixels {
+                let frameLimit = batchWindow + decodeConcurrency - 1
+                let capacity = backend == .visionCoreML
+                    ? Self.directPixelPrefetchCapacity(
+                        maxDimension: previewMaxDimension,
+                        decodeConcurrency: decodeConcurrency,
+                        frameLimit: frameLimit,
+                        configuredBatchWindow: configuredBatchWindow,
+                        configuredDecodeConcurrency: configuredDecodeConcurrency,
+                        physicalMemory: ProcessInfo.processInfo.physicalMemory,
+                        pendingPaths: plan.lazy.compactMap(\.decodeIndex).map { photoPaths[$0] })
+                    : (decodeConcurrency: decodeConcurrency, frameLimit: frameLimit)
+                var workLimit = capacity
+                var prepare: @Sendable (Int) async throws -> FacePreparedPhoto? = { index in
+                    Self.defaultDecode(path: photoPaths[index], maxDimension: previewMaxDimension, directPixels: true)
+                        .map(FacePreparedPhoto.preview)
+                }
+                #if canImport(Vision)
+                if backend == .visionCoreML, previewMaxDimension == 2048, capacity == (3, 4),
+                   photosNeedingAnalysis.count >= 128, computeUnits == "auto",
+                   embeddingModelPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    // Measure on long NEF batches. Each engine owns its Vision
+                    // buffers and shares the serialized SFace model. Six slots
+                    // keep decode work available while two images are in Vision.
+                    let engines = [FaceInferenceEngine(config: inferenceConfig, embedder: embedder),
+                                   FaceInferenceEngine(config: inferenceConfig, embedder: embedder)]
+                    let nextLane = Mutex(0)
+                    let isAborted: @Sendable () -> Bool = { signal.aborted }
+                    workLimit = (6, 6)
+                    prepare = { index in
+                        guard let input = Self.defaultDecode(
+                            path: photoPaths[index], maxDimension: previewMaxDimension, directPixels: true
+                        ) else { return nil }
+                        if signal.aborted || Task.isCancelled { throw JobCancelledError() }
+                        let lane = nextLane.withLock { next in
+                            let lane = next
+                            next = 1 - lane
+                            return lane
                         }
-                        let w = index % requestedWorkers
-                        batchImages[w].append(preview)
-                        batchIndices[w].append(index)
-                        onProgress?(index + 1, totalPhotos, "face.detect")
-                        if batchIndices[w].count >= batchWindow {
-                            try await flushBatch(w)
-                        }
+                        let items = try await engines[lane].analyzeBatch(inputs: [input], isAborted: isAborted)
+                        return .inferred(Self.convert(items[0]))
+                    }
+                }
+                #endif
+                try await Self.forEachPrefetchedFaceStep(
+                    plan, decodeConcurrency: workLimit.decodeConcurrency,
+                    frameLimit: workLimit.frameLimit, signal: signal, decode: prepare, consume: consume)
+            } else {
+                // 字节路径沿用原有解码切片和批组成，注入解码仍在调用任务上执行。
+                for start in stride(from: 0, to: plan.count, by: decodeConcurrency) {
+                    if signal.aborted || Task.isCancelled { throw JobCancelledError() }
+                    let slice = plan[start..<min(start + decodeConcurrency, plan.count)]
+                    let indices = slice.compactMap(\.decodeIndex)
+                    var decoded: [Int: FaceInferenceInput] = [:]
+                    if decode == nil, !indices.isEmpty {
+                        decoded = await Self.decodeConcurrently(
+                            indices: indices, paths: photoPaths, maxDimension: previewMaxDimension,
+                            concurrency: decodeConcurrency, signal: signal, using: { path, maxDimension in
+                                Self.defaultDecode(path: path, maxDimension: maxDimension, directPixels: false)
+                            })
+                    }
+                    for step in slice {
+                        let input = step.decodeIndex.flatMap { decoded.removeValue(forKey: $0) }
+                        try await consume(step, input.map(FacePreparedPhoto.preview))
                     }
                 }
             }
@@ -682,7 +731,7 @@ extension FaceKwService {
         guard try sessionRepo.get(id: sessionId) != nil else {
             throw FaceKwServiceError.sessionNotFound
         }
-        if try faceRepo.getObservations(sessionId).isEmpty {
+        if try !faceRepo.hasObservations(sessionId) {
             throw FaceKwServiceError.noObservations
         }
         let signal = JobAbortSignal()
@@ -730,6 +779,13 @@ extension FaceKwService {
     // 1.4.2 一律忽略非 ok run；sessions.analysis_status 已不再写入）。
     func finalizeAnalysisRun(runId: Int64, status: String) throws {
         try analysisRuns.finish(runId: runId, status: status)
+    }
+
+    /// Input pixels affect detections, aligned crops, and embeddings. Keeping
+    /// provenance in the embedding space also protects the person index and
+    /// routes mixed caches through the atomic model migration path.
+    static func faceEmbeddingSpace(_ modelSignature: String, directPixels: Bool) -> String {
+        directPixels ? "\(modelSignature)|source-pixels-v2" : modelSignature
     }
 
     /// TS: analysisSignature 构造（face-kw.service.ts:139-158）。键序与 TS
@@ -828,23 +884,25 @@ extension FaceKwService {
         case failed
     }
 
-    /// TS: batchAsync(fs.promises.stat, 32) —— ENOENT 与其他 stat 失败区分。
+    /// Keep the 32-way I/O ceiling while avoiding one child task per path.
     static func statPhotos(_ photos: [PhotoProjectionRow]) async -> [String: SourceStat] {
-        var result: [String: SourceStat] = [:]
-        for chunkStart in stride(from: 0, to: photos.count, by: 32) {
-            let chunk = Array(photos[chunkStart..<min(chunkStart + 32, photos.count)])
-            await withTaskGroup(of: (String, SourceStat).self) { group in
-                for photo in chunk {
-                    group.addTask {
-                        (photo.id, sourceStat(photo.filepath))
-                    }
-                }
-                for await pair in group {
-                    result[pair.0] = pair.1
+        guard !photos.isEmpty else { return [:] }
+        let workerCount = min(32, photos.count)
+        let sliceSize = (photos.count + workerCount - 1) / workerCount
+        return await withTaskGroup(of: [(String, SourceStat)].self) { group in
+            for start in stride(from: 0, to: photos.count, by: sliceSize) {
+                let end = min(start + sliceSize, photos.count)
+                group.addTask {
+                    photos[start..<end].map { ($0.id, sourceStat($0.filepath)) }
                 }
             }
+            var result: [String: SourceStat] = [:]
+            result.reserveCapacity(photos.count)
+            for await slice in group {
+                for (photoId, stat) in slice { result[photoId] = stat }
+            }
+            return result
         }
-        return result
     }
 
     static func sourceStat(_ path: String) -> SourceStat {
@@ -868,27 +926,33 @@ extension FaceKwService {
         return max(auto, min(16, parallelWorkers))
     }
 
-    /// 有界并发解码一批照片索引（P0-1：把解码从串行主循环里拿出来）。
-    /// 只服务默认解码路径：`DecodeProvider` 是普通（非 `@Sendable`）闭包，跨隔离域传进
-    /// 子任务是 Swift 6 硬错误，所以注入时留在主任务串行；默认路径调静态 `defaultDecode`，
-    /// 子任务只捕获 Sendable 值（索引 / 路径 / 尺寸 / 取消信号）。在飞上限由本函数排队
-    /// 保证（analyze 传片宽）；`using` 是 seam：单测注入计数解码器钉住上限 / 索引归位 /
-    /// abort 后不再解码。
-    /// 线程安全依据同 SimilarityService+Analyze.swift:116-120：RAWDecoder 走 ImageIO
-    /// （线程安全），这里不共享任何可变状态；JobAbortSignal 的可变状态在 NSLock 内。
-    /// 返回 索引 → JPEG buffer；**缺键 = 解码失败**（不抛错，逐张失败语义不变）。
-    static func decodeConcurrently(
+    /// Estimate retained source pixels at up to 8 bytes per pixel. The decoded
+    /// slice can coexist with batchWindow - 1 buffered frames. Leave headroom
+    /// for Vision's reusable surfaces while allowing one large frame at a time.
+    static func directPixelWindows(
+        maxDimension: Int, batchWindow: Int, decodeConcurrency: Int
+    ) -> (batchWindow: Int, decodeConcurrency: Int) {
+        let pixelBudget = 96 * 1024 * 1024
+        let frameBytes = maxDimension * maxDimension * 8
+        let frames = max(1, pixelBudget / frameBytes)
+        let batch = min(batchWindow, (frames + 1) / 2)
+        return (batch, min(decodeConcurrency, frames - batch + 1))
+    }
+
+    /// 有界并发解码一批照片索引。注入的非 `@Sendable` 解码器留在主任务串行，默认路径
+    /// 在子任务中调用静态解码方法，仅捕获 Sendable 值。返回结果按索引保存，缺键表示解码失败。
+    static func decodeConcurrently<Buffer: Sendable>(
         indices: [Int],
         paths: [String],
         maxDimension: Int,
         concurrency: Int,
         signal: JobAbortSignal,
-        using decode: @escaping @Sendable (String, Int) async -> Data?
-    ) async -> [Int: Data] {
+        using decode: @escaping @Sendable (String, Int) async -> Buffer?
+    ) async -> [Int: Buffer] {
         let cap = max(1, concurrency)
-        return await withTaskGroup(of: (Int, Data?).self, returning: [Int: Data].self) { group in
+        return await withTaskGroup(of: (Int, Buffer?).self, returning: [Int: Buffer].self) { group in
             var pending = indices.makeIterator()
-            var decoded: [Int: Data] = [:]
+            var decoded: [Int: Buffer] = [:]
             var inFlight = 0
             while true {
                 while inFlight < cap, let index = pending.next() {
@@ -919,7 +983,7 @@ extension FaceKwService {
             results.reserveCapacity(images.count)
             for (index, image) in images.enumerated() {
                 if signal?.aborted ?? false { throw JobCancelledError() }
-                let items = try await engine.analyzeBatch(images: [image], systemFaces: [systemFaces[index]])
+                let items = try await engine.analyzeBatch(inputs: [image], systemFaces: [systemFaces[index]])
                 results.append(Self.convert(items[0]))
             }
             return results
@@ -955,20 +1019,32 @@ extension FaceKwService {
         #endif
     }
 
-    #if canImport(ImageIO)
-    /// 默认解码：TS imageService.getPreview(filepath, maxDimension, 0, false)。
-    private static func defaultDecode(path: String, maxDimension: Int) async -> Data? {
-        try? RAWDecoder.getPreview(path: path, maxDimension: maxDimension).buffer
+    private static func defaultDecode(path: String, maxDimension: Int, directPixels: Bool) -> FaceInferenceInput? {
+        #if canImport(ImageIO)
+        autoreleasepool {
+            #if canImport(Vision)
+            if directPixels {
+                return try? FaceInferenceInput.decodeOrientedPixels(path: path, maxDimension: maxDimension)
+            }
+            #endif
+            return (try? RAWDecoder.getPreview(path: path, maxDimension: maxDimension).buffer)
+                .map(FaceInferenceInput.encoded)
+        }
+        #else
+        nil
+        #endif
     }
-    #else
-    private static func defaultDecode(path: String, maxDimension: Int) async -> Data? { nil }
-    #endif
 }
 
 // MARK: - 私有载荷类型
 
+private enum FacePreparedPhoto: Sendable {
+    case preview(FaceInferenceInput)
+    case inferred(FaceInferenceItem)
+}
+
 private typealias LocalFaceInferenceProvider = (
-    [Data], FaceInferenceConfig, JobAbortSignal?, [[SystemFace]]
+    [FaceInferenceInput], FaceInferenceConfig, JobAbortSignal?, [[SystemFace]]
 ) async throws -> [FaceInferenceItem]
 
 /// TS: analysis_runs.params（face run）。
@@ -989,16 +1065,4 @@ private struct FaceObservationWrite {
     let analysisSignature: String
     /// false = 该照片有脸编码失败：不写 analysis_state（下次运行重试）。
     let writesAnalysisState: Bool
-}
-
-/// P0-1：analyze 的逐照片执行计划元素（纯判定结果，无副作用）。
-private enum FacePlannedStep {
-    /// 文件已消失（ENOENT）：观察待清理，不计检测失败。
-    case missing(Int)
-    /// stat 失败：计 1 次检测失败。
-    case unreadable(Int)
-    /// isCacheValid 命中：沿用旧观测。
-    case cached(Int)
-    /// 需要解码 + 推理。
-    case analyze(Int)
 }

@@ -36,8 +36,7 @@ trap cleanup EXIT INT TERM
 
 cp "$SOURCE" "$TARGET" || exit 2
 export GATHER_VALIDATION_FIXTURES="$FIXTURES"
-export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/private/tmp/gather-clang-module-cache}"
-mkdir -p "$CLANG_MODULE_CACHE_PATH" 2>/dev/null || true
+source "$ROOT/scripts/lib/swift-test-env.sh" || exit 2
 
 echo "fixtures: $FIXTURES"
 echo "log: $LOG"

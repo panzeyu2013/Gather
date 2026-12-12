@@ -381,7 +381,7 @@ struct CullingGridView: View {
                     // onChange 里滚——从单图第 300 张切到网格，看到的是列表顶部。
                     // LazyVStack 首帧只实例化视口内的行，先让出一帧再滚，目标格的
                     // id 才进滚动坐标系。
-                    .task {
+                    .task(id: viewModel.gridScrollRequest) {
                         await Task.yield()
                         guard let id = viewModel.currentPhotoId else { return }
                         proxy.scrollTo(id, anchor: .center)
@@ -416,6 +416,13 @@ struct CullingGridView: View {
             if !viewModel.selectedPhotoIds.isEmpty {
                 Text(l10n.format("已选 %lld 张", viewModel.selectedPhotoIds.count))
                     .gatherText(.secondaryStrong)
+            }
+            if viewModel.gridWindowStartPhotoId != nil {
+                Button(l10n("回到挑片列表开头")) {
+                    Task { await viewModel.returnToGridStart() }
+                }
+                .gatherButton(.secondary, size: .small)
+                .disabled(viewModel.isLoading)
             }
             Spacer(minLength: 0)
             Button {
