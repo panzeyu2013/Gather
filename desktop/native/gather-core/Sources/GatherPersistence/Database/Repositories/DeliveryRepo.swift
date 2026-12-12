@@ -189,8 +189,20 @@ public struct DeliveryRow: Sendable, Equatable {
     public var typedStatus: DeliveryStatus? { DeliveryStatus(rawValue: status) }
     public var hasOriginalTargetEvidence: Bool { originalTargetAbsent || !backupPath.isEmpty }
 
+    /// 临时写入凭据不参与业务字段比较，也不能随新输入进入另一版基线。
+    package var stagedOutputSHA256: String? {
+        guard typedStatus == .writing,
+              let receipt = try? JSONValue.parse(baseValuesJSON)["_stagedOutput"]?.stringValue,
+              receipt.hasPrefix("\(revision):") else { return nil }
+        let digest = receipt.dropFirst(String(revision).count + 1)
+        return digest.utf8.count == 64 ? String(digest) : nil
+    }
+
     public var baseValues: JSONValue {
-        (try? JSONValue.parse(baseValuesJSON)) ?? .object([:])
+        let decoded = (try? JSONValue.parse(baseValuesJSON)) ?? .object([:])
+        guard var values = decoded.objectValue, values["_stagedOutput"] != nil else { return decoded }
+        values.removeValue(forKey: "_stagedOutput")
+        return .object(values)
     }
 }
 

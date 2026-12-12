@@ -1,21 +1,5 @@
-// desktop/native/gather-core/Sources/GatherMetadataIO/EmbeddedJPEGSession.swift
-// 内嵌 JPEG 写回的"一次打开、两次顺序遍历"会话（plan §3.2）。
-//
-// 旧路径一次写回要读 6–8 遍整文件（写前指纹 / 备份 / ImageIO 读属性 / Data 读全文 /
-// 写后校验 / ImageIO 再解析 / 写后指纹 / 写后回读），峰值内存 4–6 × 文件。
-// 本会话把它收敛成：
-//   快照（open）：1 次顺序遍历 —— 段扫描 + 全文件 SHA-256 + 扫描段 SHA-256 + 读属性
-//   提交（commit）：写头部 + 1 次顺序遍历拷贝扫描段（同时算输出 SHA 与扫描 SHA）
-// 内存只有：头部（≤4MiB）+ 1MiB 块 + 重建头部，与文件大小无关。
-//
-// 提交顺序（校验全部前移到替换之前，因此没有回滚路径）：
-//   1. 重建头部（与旧路径共用 JPEGMetadataWriter.segmentEdits）
-//   2. 同目录临时文件写头部 → 分块拷贝扫描段（同时算两个 hasher）→ fsync
-//   3. 替换前校验：扫描摘要一致 + 临时文件 size 正确 + 头部回读跑 XMPPacketReader
-//      与 SidecarXMPProvider.verify 逐字段一致 + 原文件身份与版本未变
-//   4. replaceItemAt（保留权限/ACL/xattr）
-//   5. fingerprintAfter = "<新 size>:<新 mtimeMs>:<输出 SHA>"（不重读）
-// 任何一步失败：只删临时文件，原片一个字节都没动。
+// 内嵌 JPEG 会话。打开时同时计算文件和扫描段摘要，提交时分块拷贝并校验扫描段。
+// 临时头部回读并通过字段校验后，先持久化输出摘要再替换原片。
 import CryptoKit
 import Foundation
 import GatherPersistence
@@ -120,7 +104,7 @@ public struct EmbeddedJPEGSessionFactory: MetadataRewriteSessionFactory {
 }
 
 /// 一个已经打开的内嵌目标（快照完成、尚未写盘）。
-actor EmbeddedJPEGSession: MetadataRewriteSession {
+actor EmbeddedJPEGSession: StagedMetadataSession {
     /// 头部（SOI…SOS）字节上限：超过就不做快路径（旧路径没有这个限制，回退即可）。
     static let headerLimit: Int64 = 4 << 20
 
@@ -304,9 +288,15 @@ actor EmbeddedJPEGSession: MetadataRewriteSession {
     }
 
     func commit(_ attributes: MetadataWriteAttributes) async throws -> MetadataRewriteReport {
+        try await commit(attributes, beforeInstall: nil)
+    }
+
+    func commit(
+        _ attributes: MetadataWriteAttributes, beforeInstall: MetadataOutputRecorder?
+    ) async throws -> MetadataRewriteReport {
         guard !closed else { throw EmbeddedSessionError.alreadyClosed }
         closed = true
-        let report = try performCommit(attributes)
+        let report = try performCommit(attributes, beforeInstall: beforeInstall)
         // 成功后备份归交付记录所有。失败时保留至显式 abort，供交付层重试。
         pendingBackup = nil
         return report
@@ -318,7 +308,9 @@ actor EmbeddedJPEGSession: MetadataRewriteSession {
         pendingBackup = nil
     }
 
-    private func performCommit(_ attributes: MetadataWriteAttributes) throws -> MetadataRewriteReport {
+    private func performCommit(
+        _ attributes: MetadataWriteAttributes, beforeInstall: MetadataOutputRecorder?
+    ) throws -> MetadataRewriteReport {
         // 与旧路径同一个守卫：空属性不写盘（避免写出只有骨架的 XMP）。
         guard !attributes.isEmpty else {
             throw EmbeddedSessionError.verificationFailed("empty attributes")
@@ -369,6 +361,8 @@ actor EmbeddedJPEGSession: MetadataRewriteSession {
         guard isEmbeddedTarget(photoPath) else {
             throw EmbeddedSessionError.externalConflict("write target changed during commit")
         }
+        let outputSHA256 = jpegDigestHex(outputHasher.finalize())
+        try beforeInstall?(photoPath, outputSHA256)
         try pendingBackup?.requireUnchanged()
 
         // 4) 复核临时文件和原片后原子替换。
@@ -381,19 +375,12 @@ actor EmbeddedJPEGSession: MetadataRewriteSession {
         }
         installed = true
 
-        // 5) 写后指纹：size/mtime 取替换后的 stat，SHA 用第 2 步已算出的输出摘要（不重读）
-        let statAfter = tsStat(photoPath)
-        let fingerprintAfter: String
-        if let statAfter {
-            fingerprintAfter = "\(statAfter.size):\(Int64(statAfter.mtimeMs.rounded())):"
-                + jpegDigestHex(outputHasher.finalize())
-        } else {
-            // 替换已成功但 stat 失败：指纹留给调用方回退计算（不谎报大小）。
-            fingerprintAfter = ""
-        }
+        // 替换后无权访问目标时仍保留已验证的输出摘要，避免采信后来出现的版本。
+        let mtime = tsStat(photoPath)?.mtimeMs ?? staged.revision.mtimeMs
+        let fingerprintAfter = "\(bytesAfter):\(Int64(mtime.rounded())):\(outputSHA256)"
         return MetadataRewriteReport(
             bytesBefore: revision.size,
-            bytesAfter: statAfter?.size ?? bytesAfter,
+            bytesAfter: bytesAfter,
             fingerprintAfter: fingerprintAfter,
             scanDigest: scanDigest,
             touchedIIM: rebuilt.touchedIIM,

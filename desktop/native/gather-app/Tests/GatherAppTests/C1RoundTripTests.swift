@@ -201,6 +201,30 @@ struct C1RoundTripCoordinatorTests {
         }
     }
 
+    @Test("排队期间已加载的批次不再自动重载，同数量新写入仍可重载")
+    func suppressesAcknowledgedReloadOnly() async {
+        let bridge = C1BridgeStub()
+        let acked = CullingSyncStatus(
+            summary: Self.summary(written: 2), reloadAckedAt: "2026-12-12T00:00:00.000Z")
+        let book = LockedBox(C1Bookkeeping(statuses: [acked]))
+        let coordinator = C1RoundTripCoordinator(
+            bridge: bridge,
+            syncStatus: Self.statusSource(book: book, fallback: Self.settled()),
+            settings: { Self.stepDebounce })
+        coordinator.onStatus = { _, outcome in
+            book.lock.withLock { book.outcomes.append(outcome) }
+        }
+        coordinator.noteDeliveryStateChanged(sessionId: "s1")
+        await coordinator.flushPendingReloads()
+        #expect(bridge.preflightCalls == 0)
+        #expect(book.lock.withLock { book.outcomes } == [.skipped(.alreadyAcknowledged)])
+
+        coordinator.noteDeliveryStateChanged(sessionId: "s1")
+        await coordinator.flushPendingReloads()
+        #expect(bridge.reloadSessionIds == ["s1"])
+        #expect(book.lock.withLock { book.outcomes.last } == .reloaded(written: 2))
+    }
+
     @Test("未安装 Capture One → 不读库、不 preflight，状态报 c1Unavailable")
     func unavailableShortCircuits() async {
         let bridge = C1BridgeStub()

@@ -930,7 +930,7 @@
 "我已在 Capture One 手动加载元数据" = "I loaded metadata manually in Capture One";
 "在 Capture One 手动执行 Load Metadata 后点击；记录重载确认，解除确认/结束同步的门禁" = "Click after running Load Metadata manually in Capture One; records the reload confirmation so confirm/finalize are unblocked";
 "在 Capture One 当前集合中加载本次写回的照片" = "Reload the photos from this writeback in the current Capture One collection";
-"已记录手动加载，可以确认同步" = "Manual load recorded; you can confirm the sync";
+"交付状态已变化。已取消清理，请核对最新状态后重试。" = "Delivery status changed. Cleanup was canceled. Review the latest status and try again.";
 "已记录：你在 Capture One 中手动加载了元数据，现在可以确认同步" = "Recorded: you loaded metadata manually in Capture One; you can now confirm the sync";
 "请先选择照片（或让当前照片可见）" = "Select photos first (or make the current photo visible)";
 "「在 Capture One 中显示」未接线" = "“Show in Capture One” is not wired up";
@@ -2084,7 +2084,7 @@
 "保留本地的冲突项（%lld）" = "Kept local value for %lld conflict(s)";
 "保精确率 %.0f%% → 阈值 %.2f" = "Precision %.0f%% → threshold %.2f";
 "允许下载大图与成片" = "Allow downloading large previews and finals";
-"元数据已写盘，但 Capture One 还没加载；在 C1 中执行 Load Metadata 后确认同步" = "Metadata is written, but Capture One has not loaded it yet. Run Load Metadata in Capture One, then confirm.";
+"写回失败 %lld 项，冲突 %lld 项。处理后再确认同步。" = "%lld writebacks failed and %lld have conflicts. Resolve them before confirming sync.";
 "冲突默认保留本地值；客户值可在检查器里逐张确认。" = "Conflicts keep the local value by default; review client values per photo in the inspector.";
 "凭据保存在钥匙串；只上传本次交付的产物，不会上传整个目录。" = "Credentials are stored in the keychain; only this run's artifacts are uploaded, never the whole folder.";
 "切换仅亮度 / 三通道" = "Toggle luminance / RGB channels";
@@ -2109,7 +2109,7 @@
 "宿主未注入 AlbumAPI。" = "AlbumAPI is not wired by the host.";
 "宿主未注入 DuplicateAPI。" = "DuplicateAPI is not wired by the host.";
 "导入客户反馈…" = "Import client feedback…";
-"将删除 %lld 份备份（%@），XMP 文件保留；其它模块仍在用的共享文件会留到最后一次结束。" = "%lld backup(s) will be deleted (%@); XMP files are kept, and shared files still used by other modules are retained until the last module finishes.";
+"将结束本工作区的 %lld 项已确认交付并删除相应备份。保留照片、XMP 和其他模块仍在使用的备份。删除后无法恢复。" = "Finish %lld confirmed deliveries in this workspace and delete their backups. Photos, XMP files and backups still in use by other modules are kept. Deletion cannot be undone.";
 "届时 keep %lld · reject %lld · review %lld（样本 %lld）" = "Then keep %lld · reject %lld · review %lld (samples %lld)";
 "已保存查询“%@”" = "Saved search “%@”";
 "已应用查询：%@" = "Applied search: %@";
@@ -2121,7 +2121,7 @@
 "当前阈值下 keep 精确率 %.0f%%" = "Keep precision at current threshold: %.0f%%";
 "当前阈值：保留 %.2f · 淘汰 %.2f · 可执行下限 %.2f" = "Current thresholds: keep %.2f · reject %.2f · executable floor %.2f";
 "待 C1 重载" = "Waiting for C1 reload";
-"待写回 %lld · 待确认 %lld · 可结束 %lld · 备份 %@" = "Pending %lld · unconfirmed %lld · closable %lld · backups %@";
+"待写回 %lld · 待确认 %lld · 已确认 %lld · 备份 %@" = "Pending %lld · unconfirmed %lld · confirmed %lld · backups %@";
 "打开策展侧栏" = "Open curation sidebar";
 "扫描全部工作区的 checksum 与视觉哈希。" = "Scan checksums and visual hashes across all workspaces.";
 "扫描失败：%@" = "Scan failed: %@";
@@ -2213,7 +2213,7 @@
 "对比模式" = "Compare mode";
 "立即清理已确认备份" = "Clean confirmed backups now";
 "删除已确认交付的备份与交付记录；XMP 文件保留" = "Deletes backups and delivery rows for confirmed deliveries; XMP files are kept";
-"已清理 %lld 份备份，保留 %lld，跳过 %lld" = "Cleaned %lld backups, retained %lld, skipped %lld";
+"本工作区有 %lld 项已确认交付。将跳过 Capture One 重载检查，立即清理符合条件的交付记录和备份。保留照片和 XMP，备份删除后无法恢复。" = "This workspace has %lld confirmed deliveries. Clean up eligible records and backups now without checking for a Capture One reload. Photos and XMP files are kept. Deleted backups cannot be recovered.";
 "已清理 %lld 份交付，保留 %lld，跳过 %lld" = "Cleaned %lld deliveries, retained %lld, skipped %lld";
 
 /* Wave1 task-9 */

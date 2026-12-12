@@ -42,7 +42,7 @@ public struct CullingRejectMoveService: Sendable {
         for item in plan.items {
             let one: RejectedMoveResult
             do {
-                one = try await withFileLock(path: TSPath.xmpSidecarPath(item.filepath)) {
+                one = try await withFileLock(path: item.filepath) {
                     mover.move(items: [item], destinationRoot: plan.destination)
                 }
             } catch {
@@ -75,6 +75,6 @@ public struct CullingRejectMoveService: Sendable {
         _ body: @Sendable () throws -> T
     ) async throws -> T {
         guard let fileLock else { return try body() }
-        return try await fileLock.run(path: path) { try body() }
+        return try await fileLock.run(paths: [path, TSPath.xmpSidecarPath(path)]) { try body() }
     }
 }

@@ -1,24 +1,6 @@
-// desktop/native/gather-core/Sources/GatherMetadataIO/SidecarXMPProvider.swift
-// XMP sidecar（<photo>.xmp）宿主读写实现 —— R4 全量重写。
-//
-// 与旧实现（replaceElementBlock / insertElement 版）的语义差异，逐条固定为契约：
-// 1. 补丁器 insert-or-replace：dc:subject / xmp:Rating / xmp:Label 缺失时插入到
-//    rdf:Description 内，并在 rdf:Description 开标签上补齐缺失的命名空间声明
-//    （dc/xmp/photoshop；rdf 仅在整份文档都未声明时补）。未命中不再静默返回原文，
-//    无法定位 rdf:Description 时抛类型化 documentUnsupported。
-// 2. photoshop:Urgency 永远是 rdf:Description 的子元素（与 xmp:Label 同级），
-//    绝不出现在 xmp:Label 的文本内部；label 无 C1 映射时删除旧 Urgency。
-// 3. 支持属性形式的 XMP（rdf:Description 上直接挂 xmp:Rating="5" xmp:Label="Green"）：
-//    读取识别属性形式，写入删除该属性并落为元素形式。
-// 4. 从临时文件回读校验目标字段后再提交；不一致抛类型化
-//    SidecarXMPError.verificationFailed（携带 xmpPath 与字段名），不再用 NSError 散文。
-// 5. sidecar 路径大小写回退：磁盘上是 photo.XMP 时读写 photo.XMP，绝不另建 photo.xmp。
-// 6. 原子写：临时文件 + replace（目标不存在时 move）；目标不存在也能落盘。
-// 7. 未知命名空间与未知字段逐字节保留：只改本宿主拥有的四个字段。
-// 8. 读取优先级（本 provider 的契约）：sidecar 文件是本 provider 的唯一读取来源；
-//    内嵌 XMP 与 sidecar 的合并由 GatherApplication.MetadataService 负责（sidecar 覆盖内嵌）。
-// 注（WP5 拆分）：写入管线（补丁 / 命名空间）见 SidecarXMPProvider+Patching.swift；
-
+// XMP 侧车支持属性和元素两种输入，补齐缺失命名空间，保留未编辑的字段。
+// 先回读校验临时文件，再登记摘要并替换目标。内嵌元数据的合并由应用层处理。
+import CryptoKit
 import Foundation
 import Darwin
 import GatherProtocol
@@ -98,7 +80,7 @@ extension SidecarXMPError: MetadataCodedError {
 }
 
 /// XMP sidecar（photoPath 同名 .xmp）的宿主读写实现。
-public final class SidecarXMPProvider: XMPProvider {
+public final class SidecarXMPProvider: StagedMetadataProvider {
     /// 故障注入点（测试专用）：写盘前对补丁结果做一次变换，用于构造「盘上没生效」的
     /// 写入器以验证写后校验路径。生产构造不传即 nil；校验本身不可关闭。
     private let writeTransform: (@Sendable (String) -> String)?
@@ -149,29 +131,24 @@ public final class SidecarXMPProvider: XMPProvider {
 
     // MARK: - XMPProvider（写入）
 
-    /// 并发契约（明确且不可违反）：**同一 sidecar 路径的 write/backup/restore 必须由调用方串行**。
-    ///
-    /// 为什么不在 provider 内加锁：锁只能约束本进程，而 sidecar 同时被外部软件（Capture One /
-    /// Bridge）改写，跨进程互斥本就无法用进程内锁解决；加锁还会掩盖调用方违约（两个并发
-    /// 写各自 read-modify-write，后写覆盖先写，静默丢更新）。
-    ///
-    /// 本仓库的保证链（构造上串行）：
-    /// 1. 内核按归一化路径单飞：MetadataSyncCoordinator 的 active 表 + claim 租约（同一
-    ///    xmpPath 同时只有一个 writing 行）。
-    /// 2. 变更入队：MetadataMutationService 的 actor PathSerialChain 按同一归一化路径串行
-    ///    "读当前文件 → 合并 → 入队"。
-    /// 3. 写并发上限 2（SlotGate）只跨路径，不跨同一路径。
-    /// 因此生产路径不存在两个并发写同一 sidecar；外部软件并发由租约 + 指纹冲突检测兜底
-    /// （写前比对 base_fingerprint，冲突转 conflict 交用户裁决，绝不静默覆盖）。
+    /// 调用方应通过共享的 XMPFileLock 串行化同一路径的备份、写入和恢复。
+    /// 外部编辑由写前检查与替换前的文件版本校验识别。
     public func writeAttributes(photoPath: String, attributes: MetadataWriteAttributes) async throws {
+        try await writeAttributes(photoPath: photoPath, attributes: attributes, beforeInstall: nil)
+    }
+
+    package func writeAttributes(
+        photoPath: String, attributes: MetadataWriteAttributes, beforeInstall: MetadataOutputRecorder?
+    ) async throws {
         guard !attributes.isEmpty else { return }
         let xmpPath = Self.resolveSidecarPath(photoPath)
-        try writeAttributes(xmpPath: xmpPath, attributes: attributes, revision: MetadataFileRevision(path: xmpPath))
+        try writeAttributes(xmpPath: xmpPath, attributes: attributes,
+                            revision: MetadataFileRevision(path: xmpPath), beforeInstall: beforeInstall)
     }
 
     func writeAttributes(
         xmpPath: String, attributes: MetadataWriteAttributes, revision: MetadataFileRevision?,
-        backup: MetadataFileSnapshot? = nil
+        backup: MetadataFileSnapshot? = nil, beforeInstall: MetadataOutputRecorder? = nil
     ) throws {
         guard !attributes.isEmpty else { return }
         let document: String
@@ -202,6 +179,7 @@ public final class SidecarXMPProvider: XMPProvider {
                 }
                 try Self.verify(xmpPath: xmpPath, expected: attributes, actual: Self.attributes(parsed),
                                 dcSubjectStyle: dcSubjectStyle)
+                try beforeInstall?(xmpPath, jpegDigestHex(CryptoKit.SHA256.hash(data: written)))
                 try backup?.requireUnchanged()
                 try staged.install(at: xmpPath, replacing: revision)
             } catch {

@@ -120,6 +120,8 @@ struct PreparedEntry: Sendable {
     /// 实际写进 sidecar 的完整属性（回读基线失败时的回退值，也供本地投影）。
     let writtenAttributes: MetadataWriteAttributes
     let keywordsBeforeWrite: [String]
+    var outputSHA256: String? = nil
+    var rewriteReport: MetadataRewriteReport? = nil
 
     var itemPhotoId: String { persistedItem.photoId }
 }

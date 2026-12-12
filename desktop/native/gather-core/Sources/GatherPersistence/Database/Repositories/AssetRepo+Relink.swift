@@ -429,14 +429,43 @@ extension AssetRepo {
         timestamp: String
     ) throws {
         try connection.transaction {
-            _ = try PhotoRepo(connection: connection).updateFilepath(
-                photoId: photoId, filepath: newPhotoPath)
+            // 同一物理文件可能登记在多个工作区。旧路径也充当并发改名的前置条件。
+            guard let source = try connection.prepare(
+                "SELECT asset_file_id FROM photos WHERE id = ? AND filepath = ?"
+            ).get([.text(photoId), .text(oldPhotoPath)]) else {
+                throw PersistenceError(code: .ASSET_RELINK_NO_VERIFIED_FILE)
+            }
+            let fileId = source[0].textValue
+            _ = try connection.prepare("""
+                UPDATE photos SET filepath = ?, filename = ?, updated_at = ?
+                WHERE filepath = ? OR asset_file_id = ?
+              """).run([
+                .text(newPhotoPath), .text(TSPath.basename(newPhotoPath)), .text(timestamp),
+                .text(oldPhotoPath), fileId.flatMap { $0.isEmpty ? nil : .text($0) },
+              ])
             if let archivedAt {
                 _ = try connection.prepare(
                     "UPDATE photos SET archived_at = ?, updated_at = ? WHERE id = ?"
                 ).run([.text(archivedAt), .text(timestamp), .text(photoId)])
             }
+            // JPEG 的内嵌交付独立于同名侧车，即使侧车只复制也随原片走。
+            if MetadataTargetPolicy.isJPEG(oldPhotoPath) {
+                _ = try relocateCarrier(
+                    old: oldPhotoPath, new: newPhotoPath,
+                    oldPhotoPath: oldPhotoPath, newPhotoPath: newPhotoPath, timestamp: timestamp)
+            }
             if sharesSidecar {
+                // 共享绑定可以复制，活跃交付与恢复记录却不能一分为二。
+                let oldXmp = TSPath.normalize(TSPath.xmpSidecarPath(oldPhotoPath))
+                if try connection.prepare("""
+                    SELECT 1 FROM deliveries d
+                    WHERE d.xmp_path = ? AND (d.photo_path = ? OR EXISTS (
+                        SELECT 1 FROM delivery_items i JOIN photos p ON p.id = i.photo_id
+                        WHERE i.delivery_id = d.id AND p.filepath = ?
+                    ))
+                    """).get([.text(oldXmp), .text(oldPhotoPath), .text(newPhotoPath)]) != nil {
+                    throw PersistenceError(code: .ASSET_RELINK_XMP_BUSY)
+                }
                 try copySidecarBindingForVariant(
                     photoId: photoId, oldPhotoPath: oldPhotoPath,
                     newPhotoPath: newPhotoPath, timestamp: timestamp)
@@ -492,8 +521,15 @@ extension AssetRepo {
         newPhotoPath: String,
         timestamp: String
     ) throws -> String? {
-        let oldXmp = TSPath.xmpSidecarPath(oldPhotoPath)
-        let newXmp = TSPath.xmpSidecarPath(newPhotoPath)
+        try relocateCarrier(
+            old: TSPath.xmpSidecarPath(oldPhotoPath), new: TSPath.xmpSidecarPath(newPhotoPath),
+            oldPhotoPath: oldPhotoPath, newPhotoPath: newPhotoPath, timestamp: timestamp)
+    }
+
+    private func relocateCarrier(
+        old oldXmp: String, new newXmp: String,
+        oldPhotoPath: String, newPhotoPath: String, timestamp: String
+    ) throws -> String? {
         if oldXmp == newXmp { return nil }
         let movedDelivery = try DeliveryRepo(connection: connection).relocatePaths(
             oldXmpPath: oldXmp,
@@ -539,15 +575,21 @@ extension AssetRepo {
         let normalizedOld = TSPath.normalize(oldXmp)
         let normalizedNew = TSPath.normalize(newXmp)
         if normalizedOld == normalizedNew { return }
-        guard let oldBinding = try connection.prepare(
+        // 整组迁移时，首个成员已把绑定及其余成员一起迁到目标。其余情况下，
+        // 即便目标文件暂时离线，复制也不能接管另一条交付或恢复意图。
+        let fileId = try connection.prepare(
+            "SELECT asset_file_id FROM photos WHERE id = ?"
+        ).get([.text(photoId)])?[0].textValue ?? ""
+        if !fileId.isEmpty, try connection.prepare("""
+            SELECT 1 FROM sidecar_bindings b JOIN sidecar_binding_files f ON f.sidecar_binding_id = b.id
+            WHERE b.normalized_xmp_path = ? AND f.file_id = ?
+            """).get([.text(normalizedNew), .text(fileId)]) != nil { return }
+        try DeliveryRepo(connection: connection).requireFreeRelocationTarget(normalizedNew)
+        guard !fileId.isEmpty, let oldBinding = try connection.prepare(
             "SELECT id, binding_rule FROM sidecar_bindings WHERE normalized_xmp_path = ?"
         ).get([.text(normalizedOld)]) else { return }
         let oldBindingId = oldBinding[0].textValue ?? ""
         let bindingRule = oldBinding[1].textValue ?? "same_basename"
-        let fileId = try connection.prepare(
-            "SELECT asset_file_id FROM photos WHERE id = ?"
-        ).get([.text(photoId)])?[0].textValue ?? ""
-        guard !fileId.isEmpty else { return }
 
         let bindingId = newUUIDString()
         _ = try connection.prepare("""

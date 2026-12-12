@@ -19,6 +19,7 @@ import GatherProtocol
 import GatherPersistence
 import GatherAnalysis
 import GatherApplication
+import GatherDelivery
 import Observation
 import GatherUI
 
@@ -344,7 +345,9 @@ package final class AppBootstrap {
             delegate: delegate,
             appServices: appServices,
             wiring: wiring)
-        let workspaceFactory = SessionWorkspaceFactory(deps: rootDeps)
+        let workspaceFactory = SessionWorkspaceFactory(deps: rootDeps) { [delivery = composition.deliveryCoordinator] in
+            delivery.reloadAckGateEnabled
+        }
         let sessionStore = SessionStore(make: workspaceFactory.makeWorkspace)
         // P1 / D：LRU 淘汰/删除会话时停掉该会话的 FSEvents 监听，避免关闭后仍建扫描 job。
         sessionStore.onWorkspaceClosed = { sessionId in

@@ -1,45 +1,8 @@
 // desktop/native/gather-core/Sources/GatherApplication/Services/Maintenance/MetadataRetentionService.swift
-// P1 下一波 §3.1.4：metadata/template 交付与备份的**保留期回收**。
-//
-// 五件事，按顺序执行（每一步都可单独失败，失败只进 errors，不影响其它步）：
-// 1. 存量收编：仅有 metadata/template item、状态 written、无未完成 intent、照片仍在
-//    的交付按新策略自动确认（写入成功过一次，缺的只是确认动作）；
-// 2. 保留期回收：synced + 超过 metadata_backup_retention_days + 无未完成 intent，
-//    走 DeliveryCoordinator.finalizeForRetention（**同一条 intent 前滚**，不另写
-//    删除逻辑）；备份删除在 DB 事务提交之后；
-// 3. 零 item 行（photo 被删导致 CASCADE 清空 items）：删行 + 备份；
-// 4. 文件已消失行（xmp_path 不存在且无未完成 intent）：删行 + 既有备份；
-// 5. 孤儿备份：只在**扫描根的第一层**找受控命名（.gather-backup-/.gather-header-）
-//    且 mtime > 24h 且 DB 无 backup_path 指向它的文件；判定改用锚定式
-//    DeliveryBackupPath.anchoredXMPPath（从文件名反推 <xmp> 并复用 validate 的
-//    同目录/前缀/非常规文件校验），绝不按"名字含标记"盲删（P1-4）；同一循环顺手
-//    回收崩溃残留的 `.<photo>.gather-embedded-<uuid>` 照片拷贝临时文件（C6，
-//    独立计数，不进备份集合）。扫描根：全局 = 所有会话的 source_path；会话作用域
-//    = 本会话的 source_path。
-//
-// 会话作用域（P1-2）：run(policy:sessionId:) 的 sessionId 为 nil = 全局回收
-// （后台 24h job 只走这条）；非 nil 时只处理与该会话关联的交付，绝不碰其它会话的
-// 行与备份——"立即清理已确认备份"是会话内动作，原实现忽略 sessionId，会把它跑成
-// "确认并删除所有会话的已确认交付与备份"。
-//
-// 作用域的落地一律**下推**（sessionId 直接传给 MetadataLifecycleRepo 的候选查询）：
-// 候选查询自己在 SQL 里按 delivery_sessions 过滤，LIMIT 因此是"本会话的前 N 条"。
-// 上一版把过滤留在 Application 侧、靠"先取 8×limit 再逐条跳过别的会话"补偿饥饿，
-// 一旦别的会话的候选更多、更早，本会话依旧轮不到（且多读的行全是白读）。孤儿扫描
-// 同理：作用域只缩小**扫哪些目录**，但"是否被引用"永远用**全库**引用集合——按会话
-// 缩小引用集合会把其它会话仍在用的备份判成孤儿，等于删掉别人的唯一撤销点。
-//
-// 3/4/5 三条清理都在 policy.isEnabled 之内（P1-3）：metadata_backup_retention_days=0
-// 的语义是"不自动删"，设置必须能阻止这三条；手动"立即清理"（.immediate）的
-// isEnabled=true，因此仍然照常执行。
-//
-// 不可回收的三种：written/pending/conflict 一律跳过（备份是用户唯一撤销点）；
-// C1 门禁生效且会话未 reload-ack 时跳过 2（C1 仍显示旧值，备份是唯一还原点），
-// 用户可在设置页"立即清理"里显式忽略（policy.ignoreReloadAck）。
-//
-// 单次最多处理 batchLimit 条（默认 200）：避免长事务，进度由宿主后台 job 呈现。
-// 所有日志只输出 basename#hash，完整路径只留在返回的 errors 里。
-
+// 保留期维护只结束已确认且到期的交付。未确认、写入失败、遗漏回执的交付
+// 保留给用户处理。文件消失也可能是改名、离线或权限变更，不能据此清除备份。
+// 带备份的交付统一经过 DeliveryCoordinator 的修订校验、删除事务与失败回放。
+// 无备份、无写入记录的超龄占位和文件系统孤儿只由后台维护清理。
 import Foundation
 import GatherProtocol
 import GatherPersistence
@@ -60,23 +23,19 @@ public struct MetadataRetentionPolicy: Sendable, Equatable {
     public var ignoreReloadAck: Bool
     /// 是否扫描孤儿备份（默认开；测试可关掉以便只断言行/备份对）。
     public var includeOrphanBackups: Bool
-    /// 是否做存量收编（幂等，默认开）。
-    public var adoptLegacyRows: Bool
 
     public init(
         retentionDays: Int = 7,
         isEnabled: Bool = true,
         batchLimit: Int = 200,
         ignoreReloadAck: Bool = false,
-        includeOrphanBackups: Bool = true,
-        adoptLegacyRows: Bool = true
+        includeOrphanBackups: Bool = true
     ) {
         self.retentionDays = retentionDays
         self.isEnabled = isEnabled
         self.batchLimit = batchLimit
         self.ignoreReloadAck = ignoreReloadAck
         self.includeOrphanBackups = includeOrphanBackups
-        self.adoptLegacyRows = adoptLegacyRows
     }
 
     /// 从设置读（metadata_backup_retention_days；0 = 关闭自动回收）。
@@ -96,7 +55,8 @@ public struct MetadataRetentionPolicy: Sendable, Equatable {
     public static let immediate = MetadataRetentionPolicy(
         retentionDays: 0,
         isEnabled: true,
-        ignoreReloadAck: true
+        ignoreReloadAck: true,
+        includeOrphanBackups: false
     )
 }
 
@@ -111,14 +71,11 @@ public struct MetadataRetentionResult: Sendable, Equatable {
     /// 因未 ack / 未确认 / 有未完成 intent 等原因跳过的数量。
     public var skipped: Int
     public var errors: [String]
-    /// 存量收编确认的交付数。
-    public var adopted: Int
     public var orphanBackupsDeleted: Int
     /// 崩溃残留的内嵌写回临时文件（`.<photo>.gather-embedded-<uuid>`）被删数；
     /// 与 orphanBackupsDeleted 分开计数：它们不是备份，不能进撤销点统计（C6）。
     public var embeddedTempsDeleted: Int
     public var emptyRowsDeleted: Int
-    public var vanishedRowsDeleted: Int
     public var backupBytesFreed: Int64
 
     public init(
@@ -127,11 +84,9 @@ public struct MetadataRetentionResult: Sendable, Equatable {
         retainedDeliveries: Int = 0,
         skipped: Int = 0,
         errors: [String] = [],
-        adopted: Int = 0,
         orphanBackupsDeleted: Int = 0,
         embeddedTempsDeleted: Int = 0,
         emptyRowsDeleted: Int = 0,
-        vanishedRowsDeleted: Int = 0,
         backupBytesFreed: Int64 = 0
     ) {
         self.scanned = scanned
@@ -139,11 +94,9 @@ public struct MetadataRetentionResult: Sendable, Equatable {
         self.retainedDeliveries = retainedDeliveries
         self.skipped = skipped
         self.errors = errors
-        self.adopted = adopted
         self.orphanBackupsDeleted = orphanBackupsDeleted
         self.embeddedTempsDeleted = embeddedTempsDeleted
         self.emptyRowsDeleted = emptyRowsDeleted
-        self.vanishedRowsDeleted = vanishedRowsDeleted
         self.backupBytesFreed = backupBytesFreed
     }
 }
@@ -157,7 +110,6 @@ public struct MetadataRetentionService: Sendable {
     /// 孤儿备份的最小年龄（mtime 早于 24h）。
     static let orphanBackupMinimumAgeSeconds: TimeInterval = 86_400
 
-    /// #8：端口而非具体 repo（9 个方法，唯一消费者）。
     private let lifecycle: any MetadataRetentionStore
     private let coordinator: DeliveryCoordinator
     private let now: @Sendable () -> Date
@@ -182,128 +134,39 @@ public struct MetadataRetentionService: Sendable {
         policy: MetadataRetentionPolicy,
         sessionId: String? = nil
     ) async -> MetadataRetentionResult {
-        var result = MetadataRetentionResult()
-        let limit = max(1, policy.batchLimit)
-        // 空串按"全局"处理：MetadataCleanupInput.sessionId 是必填 String，调用方
-        // 若给了空串，绝不能把它当成一个真实会话去作用域过滤（那会静默什么都不做）。
-        let scope = sessionId.flatMap { $0.isEmpty ? nil : $0 }
-
-        if policy.adoptLegacyRows {
-            let adoption = await adoptLegacyRows(limit: limit, sessionId: scope)
-            result.adopted = adoption.adopted
-            result.skipped += adoption.skipped
-            result.errors.append(contentsOf: adoption.errors)
+        guard policy.isEnabled, !Task.isCancelled else { return MetadataRetentionResult() }
+        // 只有显式 nil 可触发全库维护。会话 ID 错误时不能扩大清理范围。
+        if let sessionId, sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return MetadataRetentionResult(errors: ["INVALID_PARAM: sessionId"])
         }
-        if policy.isEnabled {
-            // async 段单独取返回值再合并：inout 跨 await 不做（可读性 + 互斥访问）。
-            let retention = await retainExpired(
-                policy: policy, limit: limit, sessionId: scope)
-            result.scanned += retention.scanned
-            result.deletedDeliveries += retention.deletedDeliveries
-            result.retainedDeliveries += retention.retainedDeliveries
-            result.skipped += retention.skipped
-            result.errors.append(contentsOf: retention.errors)
-            // P1-3：三条清理纳入 isEnabled——原实现把它们放在 if 之外，
-            // metadata_backup_retention_days=0（"不自动删"）时仍会删备份。
-            purgeEmptyRows(limit: limit, sessionId: scope, result: &result)
-            purgeVanishedRows(limit: limit, sessionId: scope, result: &result)
-            // 孤儿回收在作用域下同样执行：扫的目录收窄到本会话 source_path，
-            // 引用集合仍是全库（见 purgeOrphanBackups）。
-            if policy.includeOrphanBackups {
-                purgeOrphanBackups(sessionId: scope, result: &result)
+        let limit = max(1, policy.batchLimit)
+        var result = await retainExpired(policy: policy, limit: limit, sessionId: sessionId)
+        if policy.retentionDays > 0, !Task.isCancelled {
+            let cutoff = isoString(now().addingTimeInterval(-Self.emptyRowMinimumAgeSeconds))
+            do {
+                result.emptyRowsDeleted = try lifecycle.deleteAbandonedRows(
+                    cutoff: cutoff, limit: limit, sessionId: sessionId)
+            } catch {
+                result.errors.append("METADATA_RETENTION_EMPTY_DELETE_FAILED: \(error)")
+            }
+            if policy.includeOrphanBackups, !Task.isCancelled {
+                await purgeOrphanBackups(sessionId: sessionId, result: &result)
             }
         }
 
         GatherLogger.log(
             "trace=gc/deletions phase=summary scanned=\(result.scanned) "
                 + "deleted=\(result.deletedDeliveries) retained=\(result.retainedDeliveries) "
-                + "skipped=\(result.skipped) adopted=\(result.adopted) "
+                + "skipped=\(result.skipped) "
                 + "orphan_backups=\(result.orphanBackupsDeleted) "
                 + "embedded_temps=\(result.embeddedTempsDeleted) "
                 + "empty_rows=\(result.emptyRowsDeleted) "
-                + "vanished_rows=\(result.vanishedRowsDeleted) "
                 + "errors=\(result.errors.count)",
             level: .info)
         return result
     }
 
-    // MARK: - 1. 存量收编
-
-    private struct AdoptionCandidate {
-        let xmpPath: String
-        let photoPath: String
-        let sessionId: String
-    }
-
-    /// 仅有 metadata/template item、状态 written、无未完成 intent、照片仍在的交付
-    /// 按新策略自动确认（写入成功过一次，缺的只是确认动作）。
-    ///
-    /// 逐会话 confirm（scope=.module）：一个会话里有 failed/conflict 时该会话整体
-    /// 被门禁挡住（计入 skipped），不会"收编一半"。failed/conflict 行本身不碰。
-    private func adoptLegacyRows(
-        limit: Int,
-        sessionId: String?
-    ) async -> (adopted: Int, skipped: Int, errors: [String]) {
-        var adopted = 0
-        var skipped = 0
-        var errors: [String] = []
-        var rows: [AdoptionCandidate]
-        do {
-            // 会话作用域已下推：作用域运行只返回本会话的关联行（LIMIT 也是本会话的），
-            // 不再需要"多取 + 在 Application 侧 filter"。
-            rows = try lifecycle.adoptionCandidates(limit: limit, sessionId: sessionId).map {
-                AdoptionCandidate(
-                    xmpPath: $0.xmpPath, photoPath: $0.photoPath,
-                    sessionId: $0.sessionId)
-            }
-        } catch {
-            errors.append("METADATA_RETENTION_ADOPT_QUERY_FAILED: \(String(describing: error))")
-            return (0, 0, errors)
-        }
-        // 照片仍在才收编：文件都没了，确认只会把不可写的行推成 synced。
-        var sessions = Set<String>()
-        for row in rows {
-            let photoExists = !row.photoPath.isEmpty
-                && FileManager.default.fileExists(atPath: row.photoPath)
-            let targetExists = FileManager.default.fileExists(atPath: row.xmpPath)
-            if photoExists || targetExists {
-                sessions.insert(row.sessionId)
-            } else {
-                skipped += 1
-            }
-        }
-        // 变量名不叫 sessionId：外层参数就是会话作用域，混淆会让"作用域过滤"
-        // 与"逐会话 confirm"看起来是同一件事。
-        for linkedSession in sessions.sorted() {
-            do {
-                let summary = try coordinator.confirm(sessionId: linkedSession, module: .metadata)
-                adopted += summary.deliveriesSynced
-                if summary.deliveriesSynced > 0 {
-                    GatherLogger.log(
-                        "trace=gc/adopt session="
-                            + "\(MetadataDeliveryService.sessionToken(linkedSession)) "
-                            + "deliveries=\(summary.deliveriesSynced) items=\(summary.itemsSynced)",
-                        level: .info)
-                }
-            } catch {
-                // 门禁（未确认项/未 reload）或并发状态变化：跳过该会话，下次再来。
-                skipped += 1
-                errors.append(
-                    "METADATA_RETENTION_ADOPT_SKIPPED: "
-                        + "\(MetadataDeliveryService.sessionToken(linkedSession)) "
-                        + "reason=\(String(describing: error))")
-            }
-        }
-        return (adopted, skipped, errors)
-    }
-
-    // MARK: - 2. 保留期回收
-
-    private struct RetentionCandidate {
-        let id: Int64
-        let xmpPath: String
-        let backupPath: String
-    }
+    // MARK: - 已确认交付
 
     private func retainExpired(
         policy: MetadataRetentionPolicy,
@@ -311,156 +174,40 @@ public struct MetadataRetentionService: Sendable {
         sessionId: String?
     ) async -> MetadataRetentionResult {
         var result = MetadataRetentionResult()
-        let cutoff = isoString(now().addingTimeInterval(-Double(policy.retentionDays) * 86_400))
-        let candidates: [RetentionCandidate]
+        let cutoff = isoString(now().addingTimeInterval(-Double(max(0, policy.retentionDays)) * 86_400))
         do {
-            // 会话作用域已下推：候选只剩本会话关联的交付，LIMIT 也是本会话的。
-            candidates = try lifecycle.expiredCandidates(
-                cutoff: cutoff, limit: limit, sessionId: sessionId).map {
-                    RetentionCandidate(
-                        id: $0.id, xmpPath: $0.xmpPath, backupPath: $0.backupPath)
+            // 仅进入收尾的交付占用额度。旧的离线记录或缺失的回执不应永久挡住后面的交付。
+            var cursor: MetadataRetentionCandidate.Cursor?
+            var remaining = limit
+            while remaining > 0 && !Task.isCancelled {
+                let candidates = try lifecycle.expiredCandidates(
+                    cutoff: cutoff, limit: limit, sessionId: sessionId, after: cursor)
+                for candidate in candidates {
+                    guard remaining > 0, !Task.isCancelled else { return result }
+                    result.scanned += 1
+                    let blocked = !policy.ignoreReloadAck && candidate.needsReload && coordinator.reloadAckGateEnabled
+                    guard !blocked, FileManager.default.fileExists(atPath: candidate.xmpPath) else {
+                        result.skipped += 1
+                        continue
+                    }
+                    remaining -= 1
+                    let summary = await coordinator.finalizeForRetention(
+                        candidate.row, sessionId: sessionId ?? candidate.firstSessionId)
+                    result.deletedDeliveries += summary.deletedCount
+                    result.retainedDeliveries += summary.retainedCount
+                    result.skipped += summary.skippedCount
+                    result.errors.append(contentsOf: summary.errors)
                 }
+                guard candidates.count == limit, let last = candidates.last else { break }
+                cursor = last.cursor
+            }
         } catch {
-            result.errors.append(
-                "METADATA_RETENTION_QUERY_FAILED: \(String(describing: error))")
-            return result
-        }
-
-        // 处理条数仍以 limit 封顶（processed 是配额，不是游标）。
-        var processed = 0
-        for candidate in candidates {
-            guard processed < limit else { break }
-            // linkedSessions 仍是必需的：reload-ack 门禁要看**全部**关联会话的确认态，
-            // 作用域过滤不能替代它（下推只回答"关联了本会话"，不回答"别的会话 ack 没有"）。
-            let sessions: [(id: String, acked: Bool)]
-            do {
-                sessions = try linkedSessions(deliveryId: candidate.id)
-            } catch {
-                result.skipped += 1
-                result.errors.append(
-                    "METADATA_RETENTION_SESSIONS_FAILED: "
-                        + "\(MetadataDeliveryService.pathToken(candidate.xmpPath)) "
-                        + "reason=\(String(describing: error))")
-                continue
-            }
-            processed += 1
-            result.scanned += 1
-            if !policy.ignoreReloadAck,
-               coordinator.reloadAckGateEnabled,
-               sessions.contains(where: { !$0.acked }) {
-                // C1 仍显示旧值：备份是唯一还原点，跳过（手动"立即清理"才越过）。
-                result.skipped += 1
-                GatherLogger.log(
-                    "trace=gc/deletions phase=retention skipped=reload-ack "
-                        + "xmp=\(MetadataDeliveryService.pathToken(candidate.xmpPath))",
-                    level: .info)
-                continue
-            }
-            // photoPath 解析用会话上下文：作用域运行用本会话，全局运行沿用旧行为
-            // （取排序后的第一个关联会话）。
-            let resolvingSession = sessionId ?? sessions.first?.id ?? ""
-            let summary = await coordinator.finalizeForRetention(
-                xmpPath: candidate.xmpPath, sessionId: resolvingSession)
-            result.deletedDeliveries += summary.deletedCount
-            result.retainedDeliveries += summary.retainedCount
-            result.skipped += summary.skippedCount
-            result.errors.append(contentsOf: summary.errors)
+            result.errors.append("METADATA_RETENTION_QUERY_FAILED: \(error)")
         }
         return result
     }
 
-    // MARK: - 3. 零 item 行
-
-    private func purgeEmptyRows(
-        limit: Int,
-        sessionId: String?,
-        result: inout MetadataRetentionResult
-    ) {
-        let cutoff = isoString(now().addingTimeInterval(-Self.emptyRowMinimumAgeSeconds))
-        let rows: [(id: Int64, xmpPath: String, backupPath: String)]
-        do {
-            // 会话作用域已下推：没关联到本会话的空行根本不会出现在候选里。
-            rows = try lifecycle.emptyCandidates(
-                cutoff: cutoff, limit: limit, sessionId: sessionId).map {
-                    ($0.id, $0.xmpPath, $0.backupPath)
-                }
-        } catch {
-            result.errors.append(
-                "METADATA_RETENTION_EMPTY_QUERY_FAILED: \(String(describing: error))")
-            return
-        }
-        var processed = 0
-        for row in rows {
-            guard processed < limit else { break }
-            processed += 1
-            do {
-                if try deleteRowIfEmpty(id: row.id, xmpPath: row.xmpPath) {
-                    result.emptyRowsDeleted += 1
-                    let freed = removeBackup(
-                        xmpPath: row.xmpPath, backupPath: row.backupPath,
-                        errors: &result.errors)
-                    result.backupBytesFreed += freed
-                } else {
-                    result.skipped += 1
-                }
-            } catch {
-                result.errors.append(
-                    "METADATA_RETENTION_EMPTY_DELETE_FAILED: "
-                        + "\(MetadataDeliveryService.pathToken(row.xmpPath)) "
-                        + "reason=\(String(describing: error))")
-            }
-        }
-    }
-
-    // MARK: - 4. 文件已消失行
-
-    private func purgeVanishedRows(
-        limit: Int,
-        sessionId: String?,
-        result: inout MetadataRetentionResult
-    ) {
-        let rows: [(id: Int64, xmpPath: String, backupPath: String)]
-        do {
-            // 会话作用域已下推：别的会话的已消失行不进候选，也就不会占本批配额。
-            rows = try lifecycle.vanishedCandidates(limit: limit, sessionId: sessionId).map {
-                ($0.id, $0.xmpPath, $0.backupPath)
-            }
-        } catch {
-            result.errors.append(
-                "METADATA_RETENTION_VANISHED_QUERY_FAILED: \(String(describing: error))")
-            return
-        }
-        let fileManager = FileManager.default
-        var processed = 0
-        for row in rows {
-            guard processed < limit else { break }
-            // 卷离线（父目录都不在）与文件真被删是两件事：只有后者才安全回收。
-            let directory = (row.xmpPath as NSString).deletingLastPathComponent
-            guard !directory.isEmpty,
-                  fileManager.fileExists(atPath: directory),
-                  !fileManager.fileExists(atPath: row.xmpPath) else { continue }
-            // 只有真正进入删除段的候选才占本批配额（卷离线的行不占，留给下次）。
-            processed += 1
-            do {
-                if try deleteRow(id: row.id, xmpPath: row.xmpPath) {
-                    result.vanishedRowsDeleted += 1
-                    let freed = removeBackup(
-                        xmpPath: row.xmpPath, backupPath: row.backupPath,
-                        errors: &result.errors)
-                    result.backupBytesFreed += freed
-                } else {
-                    result.skipped += 1
-                }
-            } catch {
-                result.errors.append(
-                    "METADATA_RETENTION_VANISHED_DELETE_FAILED: "
-                        + "\(MetadataDeliveryService.pathToken(row.xmpPath)) "
-                        + "reason=\(String(describing: error))")
-            }
-        }
-    }
-
-    // MARK: - 5. 孤儿备份 / 崩溃残留临时文件
+    // MARK: - 孤儿备份与崩溃残留临时文件
 
     /// 只扫**扫描根**第一层，删两类"DB 无引用且超过 24h"的文件：
     /// 1. 锚定通过的受控备份（`.gather-backup-`/`.gather-header-`）；
@@ -471,7 +218,7 @@ public struct MetadataRetentionService: Sendable {
     ///   作用域清理不该跑去别人的照片目录动手；
     /// - **引用集合**永远是全库（referencedBackupPaths 不接受 sessionId）：按会话缩小
     ///   引用集合会把其它会话仍在用的备份判成孤儿，删掉的正是别人的唯一撤销点。
-    private func purgeOrphanBackups(sessionId: String?, result: inout MetadataRetentionResult) {
+    private func purgeOrphanBackups(sessionId: String?, result: inout MetadataRetentionResult) async {
         let roots: [String]
         let referenced: Set<String>
         let awaitingReview: Set<String>
@@ -513,21 +260,17 @@ public struct MetadataRetentionService: Sendable {
                 guard isBackup || isEmbeddedTemp else { continue }
                 // 备份在 DB 里有引用就绝不删；临时文件不进 deliveries.backup_path，
                 // 这条判断对它恒为"无引用"（同一个删除守卫，不额外开岔路）。
-                guard !referenced.contains(full) else { continue }
-                let attributes: [FileAttributeKey: Any]?
+                guard !referenced.contains(XMPBackupNaming.fold(full)) else { continue }
                 do {
-                    attributes = try fileManager.attributesOfItem(atPath: full)
-                } catch {
-                    continue
-                }
-                guard let attributes,
-                      attributes[.type] as? FileAttributeType == .typeRegular,
-                      let modified = attributes[.modificationDate] as? Date,
-                      modified < cutoff else { continue }
-                let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
-                do {
-                    try fileManager.removeItem(atPath: full)
-                    // 计数分开：备份是用户撤销点，临时文件只是崩溃残留（C6）。
+                    let size: Int64?
+                    if let backupTarget {
+                        size = try await coordinator.withUnclaimedBackupTarget(backupTarget) {
+                            try Self.removeAgedOrphan(path: full, cutoff: cutoff)
+                        }
+                    } else {
+                        size = try Self.removeAgedOrphan(path: full, cutoff: cutoff)
+                    }
+                    guard let size else { continue }
                     if isBackup {
                         result.orphanBackupsDeleted += 1
                     } else {
@@ -546,65 +289,14 @@ public struct MetadataRetentionService: Sendable {
         }
     }
 
-    // MARK: - DB 删除（零 item / 文件消失两条专用路径）
-
-    /// 删除一条**零 item** 行：仓储在事务内重新确认"仍然没有 item"，避免与 upsert 竞态。
-    private func deleteRowIfEmpty(id: Int64, xmpPath: String) throws -> Bool {
-        try lifecycle.deleteRowIfEmpty(id: id, xmpPath: xmpPath)
-    }
-
-    /// 删除一条**文件已消失**行：文件检查在 Application，事务内复核 id/xmpPath。
-    private func deleteRow(id: Int64, xmpPath: String) throws -> Bool {
-        guard !FileManager.default.fileExists(atPath: xmpPath) else { return false }
-        return try lifecycle.deleteVanishedRow(id: id, xmpPath: xmpPath)
-    }
-
-    // MARK: - 备份删除（DB 提交之后）
-
-    /// 删除受控备份文件；返回释放字节数。
-    ///
-    /// 必须在行删除**提交之后**调用（与 finalize 的顺序契约一致）：先删文件再删行，
-    /// 一旦行删除失败就会留下指向已删文件的 backup_path（XMP_BACKUP_MISSING 永久失败）。
-    private func removeBackup(
-        xmpPath: String,
-        backupPath: String,
-        errors: inout [String]
-    ) -> Int64 {
-        guard !backupPath.isEmpty else { return 0 }
-        let validated: String
-        do {
-            validated = try DeliveryBackupPath.validate(xmpPath: xmpPath, backupPath: backupPath)
-        } catch {
-            errors.append(
-                "XMP_FINALIZE_BACKUP_PATH_INVALID: "
-                    + "\(MetadataDeliveryService.pathToken(xmpPath)) "
-                    + "reason=\(String(describing: error))")
-            return 0
-        }
-        let attributes: [FileAttributeKey: Any]?
-        do {
-            attributes = try FileManager.default.attributesOfItem(atPath: validated)
-        } catch {
-            // 不存在就读不到属性：下面的存在性判断会让它返回 0（幂等）。
-            attributes = nil
-        }
-        let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
-        guard FileManager.default.fileExists(atPath: validated) else { return 0 }
-        do {
-            try FileManager.default.removeItem(atPath: validated)
-            return size
-        } catch {
-            errors.append(
-                "XMP_FINALIZE_BACKUP_CLEANUP_FAILED: "
-                    + "\(MetadataDeliveryService.pathToken(xmpPath)) "
-                    + "reason=\(String(describing: error))")
-            return 0
-        }
-    }
-
-    // MARK: - 会话读取
-
-    private func linkedSessions(deliveryId: Int64) throws -> [(id: String, acked: Bool)] {
-        try lifecycle.linkedSessions(deliveryId: deliveryId)
+    /// 文件类型和修改时间可能在扫描后变化，删除前最后复核。
+    private static func removeAgedOrphan(path: String, cutoff: Date) throws -> Int64? {
+        let manager = FileManager.default
+        guard let attributes = try? manager.attributesOfItem(atPath: path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let modified = attributes[.modificationDate] as? Date,
+              modified < cutoff else { return nil }
+        try manager.removeItem(atPath: path)
+        return (attributes[.size] as? NSNumber)?.int64Value ?? 0
     }
 }

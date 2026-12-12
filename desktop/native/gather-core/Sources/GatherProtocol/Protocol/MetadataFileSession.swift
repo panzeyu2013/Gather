@@ -1,9 +1,4 @@
-// desktop/native/gather-core/Sources/GatherProtocol/Protocol/MetadataFileSession.swift
-// P1 下一波：内嵌写回的"一次打开、一次遍历"会话端口。
-//
-// 目的：把"指纹 / 备份 / 读属性 / 写盘 / 写后校验 / 写后回读"从 6–8 次整文件读
-// 收敛为 2 次顺序遍历；实现（JPEG 段布局、原子替换）留在 Host，Delivery 只依赖本协议。
-
+// JPEG 内嵌会话和文件替换前的持久化回调。实现位于 GatherMetadataIO。
 import Foundation
 
 /// 一次写回的结果（供 deliveries.base_fingerprint / backup_path 落库）。
@@ -18,12 +13,8 @@ public struct MetadataRewriteReport: Codable, Equatable, Sendable {
     public var headerBackupPath: String
 
     public init(
-        bytesBefore: Int64,
-        bytesAfter: Int64,
-        fingerprintAfter: String,
-        scanDigest: String,
-        touchedIIM: Bool,
-        headerBackupPath: String
+        bytesBefore: Int64, bytesAfter: Int64, fingerprintAfter: String,
+        scanDigest: String, touchedIIM: Bool, headerBackupPath: String
     ) {
         self.bytesBefore = bytesBefore
         self.bytesAfter = bytesAfter
@@ -53,4 +44,19 @@ public protocol MetadataRewriteSession: AnyObject, Sendable {
 /// 内嵌目标的会话工厂。返回 nil = 不是内嵌目标或不支持（sidecar/RAW/fake）。
 public protocol MetadataRewriteSessionFactory: Sendable {
     func open(photoPath: String) async throws -> (any MetadataRewriteSession)?
+}
+
+/// 文件写入者在校验完临时文件、替换目标前提供完整输出的 SHA-256。
+/// 回调失败时禁止替换。只有支持这个回调的写入者才可在崩溃后自动补确认。
+package typealias MetadataOutputRecorder = @Sendable (_ path: String, _ sha256: String) throws -> Void
+
+package protocol StagedMetadataProvider: XMPProvider {
+    func writeAttributes(
+        photoPath: String, attributes: MetadataWriteAttributes, beforeInstall: MetadataOutputRecorder?
+    ) async throws
+}
+
+package protocol StagedMetadataSession: MetadataRewriteSession {
+    func commit(_ attributes: MetadataWriteAttributes,
+                beforeInstall: MetadataOutputRecorder?) async throws -> MetadataRewriteReport
 }

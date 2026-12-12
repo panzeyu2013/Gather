@@ -1,6 +1,4 @@
-// desktop/native/gather-core/Sources/GatherDelivery/Writeback/WritebackService+Execute.swift
-// 拆分（final-sweep-code P1-1 / 纯移动）：WritebackService 按角色拆分——执行与写盘循环。
-// 源：HEAD ab7752e 的 Writeback/WritebackService.swift；仅调整跨文件访问级与文件头注释。
+// 每次 execute 独立持有租约，未获得租约的调用只报告失败，不修改持有者的项。
 import Foundation
 import os
 import GatherPersistence
@@ -10,7 +8,7 @@ extension WritebackService {
     // MARK: - 失败落库 / 目标解析
     /// 逐项失败落库：状态行写不进去时只记日志（旧实现同一处理），
     /// 但绝不静默——execute 的计数/errors 仍会反映本项失败。
-    private func persistItemFailure(itemId: Int64, message: String, owner: String? = nil) {
+    private func persistItemFailure(itemId: Int64, message: String, owner: String) {
         do {
             try stateWriter.markItem(itemId: itemId, status: .failed, errorMessage: message, leaseOwner: owner)
         } catch {
@@ -42,6 +40,7 @@ extension WritebackService {
         let deliveryModule = try mapModule(module)
         try assertNoActiveOtherModule(sessionId: sessionId, module: module)
 
+        let leaseOwner = "writeback-" + newUUIDString()
         var written = 0
         var failed = 0
         var skipped = 0
@@ -89,7 +88,7 @@ extension WritebackService {
         var unwritablePaths: [String: String] = [:]
         for path in groups.keys.sorted() {
             do {
-                if let row = try beginDeliveryWrite(xmpPath: path) {
+                if let row = try beginDeliveryWrite(xmpPath: path, leaseOwner: leaseOwner) {
                     writeClaimsByPath[path] = row
                 } else {
                     unwritablePaths[path] =
@@ -121,19 +120,14 @@ extension WritebackService {
             }
             for item in groupItems {
                 guard let itemId = item.id, let entry = entryById[itemId] else { continue }
-                persistItemFailure(itemId: Int64(itemId), message: message)
                 errors.append("\(path): \(message)")
                 failedItems.append(entryToItem(entry, sessionId: sessionId))
                 failed += 1
             }
         }
 
-        // batchAsync 的 body 并发执行：prepared/errors/failedItems/pathErrors 都是共享
-        // 可变状态，必须串行写入（实测并发 append 会 SIGSEGV 或静默丢项）——统一收进
-        // PhaseOneCollector 的锁内，快照在 await 返回后转单线程合并。
+        // 路径间并发，路径内按输入顺序写。写后摘要与各自的成功项一起收集。
         let phaseOne = PhaseOneCollector()
-        // 快路径（内嵌会话）的写后报告：commit 时就地算出指纹，Phase 2 不再重读整文件。
-        let rewriteReports = RewriteReportCollector()
         let writeClaims = writeClaimsByPath
         _ = try await batchAsync(runnableGroups, concurrency: 4) { group in
             let xmpPath = group.0
@@ -149,29 +143,22 @@ extension WritebackService {
                     entryById: entryById,
                     resolvedByPhoto: resolvedByPhoto,
                     phaseOne: phaseOne,
-                    rewriteReports: rewriteReports,
                     sessionId: sessionId
                 )
             }
         }
 
 
-        // 并发阶段结束：把锁内收集的状态并入单线程局部量（此后只有本任务读写）。
-        var prepared: [PreparedEntry] = []
-        prepared.append(contentsOf: phaseOne.preparedSnapshot)
+        let prepared = phaseOne.preparedSnapshot
         errors.append(contentsOf: phaseOne.errorsSnapshot)
         failedItems.append(contentsOf: phaseOne.failedItemsSnapshot)
         failed += phaseOne.failedCount
         var firstErrorByPath = phaseOne.pathErrorsSnapshot
         // 交付级 photo_path：markWritten 需要与交付行同源的路径。
-        var photoPathByPath: [String: String] = [:]
-        for entry in prepared where photoPathByPath[entry.delivery.xmpPath] == nil {
-            photoPathByPath[entry.delivery.xmpPath] = entry.writePhotoPath
-        }
+        var lastWrite: [String: PreparedEntry] = [:]
+        for entry in prepared { lastWrite[entry.delivery.xmpPath] = entry }
 
-        // Phase 2（无 await 的状态推进）：Phase 1 已经真实写盘，逐项落 written。
-        // 旧实现先入 outbox 再 flushSession 对照摘要——端口退场后摘要不再产生
-        // 写事件，继续用它会把已落盘的项误判 failed。
+        // Phase 2 在同一租约下将已落盘的项推进到 written。
         var writtenPaths = Set<String>()
         var keywordReceiptsByPath: [String: [WritebackKeywordReceipt]] = [:]
         var baseValuesByPath: [String: JSONValue] = [:]
@@ -211,17 +198,21 @@ extension WritebackService {
             }
         }
 
-        // 落盘后回读真实基线（S5c-2b-3b-1）：指纹取磁盘内容，base_values 取
-        // 持久化属性。回读失败只进 errors，不改判已落盘的 written，也不再把
-        // 两列留空等 outbox 镜像。
+        // 只保留每个目标最终成功写入的摘要。自带回读校验报告的内嵌会话无需重复解析。
         var fingerprintByPath: [String: String] = [:]
-        // 快路径的写后报告（内嵌会话在 commit 内已算出指纹与扫描摘要）。
-        let rewriteReportByPath = rewriteReports.snapshot
         for path in writtenPaths.sorted() {
-            let report = rewriteReportByPath[path]
+            guard let entry = lastWrite[path] else { continue }
+            let report = entry.rewriteReport
             if let report, !report.fingerprintAfter.isEmpty {
-                // 第 7 次整文件读在这里消失：指纹来自 commit 的增量哈希。
                 fingerprintByPath[path] = report.fingerprintAfter
+            } else if let digest = entry.outputSHA256 {
+                // 后续外部修改不能成为我们的写后基线。
+                if let stat = tsStat(path) {
+                    fingerprintByPath[path] = "\(stat.size):\(Int64(stat.mtimeMs.rounded())):\(digest)"
+                } else {
+                    errors.append("DELIVERY_FINGERPRINT_FAILED: \(path)")
+                    fingerprintByPath[path] = "unavailable:\(digest)"
+                }
             } else {
                 do {
                     fingerprintByPath[path] = try await MetadataFingerprint.contentFingerprint(path)
@@ -229,11 +220,8 @@ extension WritebackService {
                     errors.append("DELIVERY_FINGERPRINT_FAILED: \(path): \(error)")
                 }
             }
-            guard let photoPath = photoPathByPath[path] else { continue }
-            if report != nil {
-                // 第 8 次整文件读在这里消失：base_values 用本项已持有的写入属性。
-                continue
-            }
+            let photoPath = entry.writePhotoPath
+            if report != nil { continue }
             do {
                 baseValuesByPath[path] = try await xmp.readAttributes(photoPath: photoPath).asJSONValue
             } catch {
@@ -362,7 +350,6 @@ extension WritebackService {
         entryById: [Int: DeliveryWritebackEntry],
         resolvedByPhoto: [String: ResolvedPhotoAsset],
         phaseOne: PhaseOneCollector,
-        rewriteReports: RewriteReportCollector,
         sessionId: String
     ) async {
         var hasBackupEvidence = claim.hasOriginalTargetEvidence
@@ -379,7 +366,7 @@ extension WritebackService {
             let persistedItem = entryToItem(entry, sessionId: sessionId)
             guard !photoPath.isEmpty else {
                 let message = "Missing photo path for writeback item"
-                persistItemFailure(itemId: Int64(itemId), message: message, owner: leaseOwner)
+                persistItemFailure(itemId: Int64(itemId), message: message, owner: claim.leaseOwner)
                 phaseOne.recordPathError(path: xmpPath, message: message)
                 var failedItem = persistedItem
                 failedItem.photoPath = ""
@@ -407,8 +394,7 @@ extension WritebackService {
                         itemId: Int64(itemId),
                         claim: claim,
                         hasBackupEvidence: &hasBackupEvidence,
-                        phaseOne: phaseOne,
-                        rewriteReports: rewriteReports)
+                        phaseOne: phaseOne)
                     continue
                 }
                 let targetXmp = target.path(writePhotoPath)
@@ -425,7 +411,7 @@ extension WritebackService {
                         current = try await MetadataFingerprint.contentFingerprint(targetXmp)
                     } catch {
                         let message = "XMP_FINGERPRINT_FAILED: \(error)"
-                        persistItemFailure(itemId: Int64(itemId), message: message, owner: leaseOwner)
+                        persistItemFailure(itemId: Int64(itemId), message: message, owner: claim.leaseOwner)
                         phaseOne.recordPathError(path: xmpPath, message: message)
                         phaseOne.recordFailure(
                             message: "\(photoPath): \(message)", item: persistedItem)
@@ -450,8 +436,21 @@ extension WritebackService {
                     persistedItem: persistedItem)
                 let attributesToWrite = merged.attributes
                 let keywordsBeforeWrite = merged.keywordsBeforeWrite
-                try await xmp.writeAttributes(
-                    photoPath: writePhotoPath, attributes: attributesToWrite)
+                let outputSHA256: String?
+                if let staged = xmp as? any StagedMetadataProvider {
+                    let digest = OSAllocatedUnfairLock<String?>(initialState: nil)
+                    try await staged.writeAttributes(
+                        photoPath: writePhotoPath, attributes: attributesToWrite
+                    ) { path, sha256 in
+                        try self.recordOutput(claim: claim, path: path, sha256: sha256)
+                        digest.withLock { $0 = sha256 }
+                    }
+                    outputSHA256 = digest.withLock { $0 }
+                } else {
+                    try await xmp.writeAttributes(
+                        photoPath: writePhotoPath, attributes: attributesToWrite)
+                    outputSHA256 = nil
+                }
                 phaseOne.recordPrepared(PreparedEntry(
                     itemId: Int64(itemId),
                     delivery: entry.delivery,
@@ -459,12 +458,13 @@ extension WritebackService {
                     photoPath: photoPath,
                     writePhotoPath: writePhotoPath,
                     writtenAttributes: attributesToWrite,
-                    keywordsBeforeWrite: keywordsBeforeWrite
+                    keywordsBeforeWrite: keywordsBeforeWrite,
+                    outputSHA256: outputSHA256
                 ))
             } catch {
                 // 逐项隔离：本项失败只影响本项，错误以「错误码 + 路径 + 原因」上报。
                 let message = MetadataWritebackFailure.from(error, xmpPath: xmpPath).description
-                persistItemFailure(itemId: Int64(itemId), message: message, owner: leaseOwner)
+                persistItemFailure(itemId: Int64(itemId), message: message, owner: claim.leaseOwner)
                 phaseOne.recordPathError(path: xmpPath, message: message)
                 phaseOne.recordFailure(message: "\(photoPath): \(message)", item: persistedItem)
             }
@@ -501,8 +501,7 @@ extension WritebackService {
         itemId: Int64,
         claim: DeliveryRow,
         hasBackupEvidence: inout Bool,
-        phaseOne: PhaseOneCollector,
-        rewriteReports: RewriteReportCollector
+        phaseOne: PhaseOneCollector
     ) async throws {
         // 写前基线校验（P1）：与旧路径同一语义、同一稳定码，只是指纹改用会话快照
         // 里的值 —— 省掉第 1 次整文件读。
@@ -522,8 +521,14 @@ extension WritebackService {
         let merged = mergeAttributes(
             base: session.attributes, entry: entry, persistedItem: persistedItem)
         // The durable backup survives even a failed commit so a retry uses the same original.
-        let report = try await session.commit(merged.attributes)
-        rewriteReports.record(path: xmpPath, report: report)
+        let report: MetadataRewriteReport
+        if let staged = session as? any StagedMetadataSession {
+            report = try await staged.commit(merged.attributes) { path, sha256 in
+                try self.recordOutput(claim: claim, path: path, sha256: sha256)
+            }
+        } else {
+            report = try await session.commit(merged.attributes)
+        }
         phaseOne.recordPrepared(PreparedEntry(
             itemId: itemId,
             delivery: entry.delivery,
@@ -531,17 +536,29 @@ extension WritebackService {
             photoPath: photoPath,
             writePhotoPath: writePhotoPath,
             writtenAttributes: merged.attributes,
-            keywordsBeforeWrite: merged.keywordsBeforeWrite
+            keywordsBeforeWrite: merged.keywordsBeforeWrite,
+            rewriteReport: report
         ))
+    }
+
+    private func recordOutput(claim: DeliveryRow, path: String, sha256: String) throws {
+        guard TSPath.normalize(path) == claim.xmpPath else {
+            throw WritebackConflictError(path: path)
+        }
+        guard try stateWriter.renewWriting(
+            xmpPath: claim.xmpPath, revision: claim.revision,
+            leaseOwner: claim.leaseOwner, stagedSHA256: sha256) else {
+            throw DeliveryRepoError.writeNotPersisted(claim.xmpPath)
+        }
     }
 
     private func persistOriginalTarget(_ claim: DeliveryRow, backupPath: String) throws {
         guard try stateWriter.prepareBackup(
             xmpPath: claim.xmpPath, revision: claim.revision,
-            leaseOwner: leaseOwner, backupPath: backupPath) else {
+            leaseOwner: claim.leaseOwner, backupPath: backupPath) else {
             let current = try deliveryRepo.get(claim.xmpPath)
             throw DeliveryRepoError.leaseLost(
-                xmpPath: claim.xmpPath, leaseOwner: leaseOwner,
+                xmpPath: claim.xmpPath, leaseOwner: claim.leaseOwner,
                 currentOwner: current?.leaseOwner ?? "", status: current?.status ?? "")
         }
     }
@@ -615,21 +632,6 @@ extension WritebackService {
             attributesToWrite.triageSignal = signal
         }
         return (attributesToWrite, keywordsBeforeWrite)
-    }
-}
-
-/// 快路径的写后报告收集（并发 body 写入，Phase 2 单线程读快照）。
-/// 与 PhaseOneCollector 同锁纪律：锁内不含 await。
-final class RewriteReportCollector: Sendable {
-    private let reports = OSAllocatedUnfairLock<[String: MetadataRewriteReport]>(initialState: [:])
-
-    /// 同一交付（xmpPath）在一个组内串行写：后一次覆盖前一次，最终指纹以最后一次为准。
-    func record(path: String, report: MetadataRewriteReport) {
-        reports.withLock { $0[path] = report }
-    }
-
-    var snapshot: [String: MetadataRewriteReport] {
-        reports.withLock { $0 }
     }
 }
 

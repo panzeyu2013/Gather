@@ -119,8 +119,9 @@ public final class CullingViewModel: SessionPageModel {
     /// 同步状态/辅助查询（groups/sync_status/history/conflicts）失败时记录，
     /// 用于 UI 提示"同步状态加载失败"（业务查询失败不阻断主列表）。
     public internal(set) var lastSyncError: CommandError?
-    /// reloadMetadata() 成功后才置位（对齐旧版"reload 成功才写 durable ack"语义）；
-    /// confirm 按钮需 ack + written 才可用（deriveSyncControls 保守策略）。
+    /// 生产环境复用交付服务的实时门禁。未安装 C1 时允许确认，仍保留真实回执状态。
+    @ObservationIgnored package var reloadAckGateEnabled: @MainActor () -> Bool = { true }
+    var needsReloadAck: Bool { !reloadAcked && reloadAckGateEnabled() }
     public internal(set) var reloadAcked = false
     public var filterState = FilterState()
 
@@ -441,7 +442,7 @@ public final class CullingViewModel: SessionPageModel {
     var loadGeneration = 0
     @ObservationIgnored var conflictRefreshGeneration = 0
     /// refreshSyncStatus 的 latest-wins 代数（事件风暴下只落最后一次）。
-    private var syncStatusRequestID = 0
+    private(set) var syncStatusRequestID = 0
     /// 上次已通知自动 reload 的 written 计数（避免每次刷新重复触发同一批）。
     private var lastAutoReloadWritten: Int?
     @ObservationIgnored var refreshTask: Task<Void, Never>?
@@ -560,32 +561,16 @@ public final class CullingViewModel: SessionPageModel {
         }
     }
 
-    /// 对齐 deriveSyncControls：syncing/c1Read/safeToCleanup 才可重载元数据。
-    public var canLoadMetadata: Bool {
+    private var syncControls: SyncFlowControls {
         CullingSyncFlow.deriveControls(
             syncState: syncFlowState(),
             hasWritten: (syncStatus?.written ?? 0) > 0,
-            acked: reloadAcked
-        ).canLoadMetadata
+            acked: !needsReloadAck)
     }
 
-    /// 对齐 deriveSyncControls：确认需（c1Read + 存在 written 行 + ack）或 safeToCleanup。
-    public var canConfirmSync: Bool {
-        CullingSyncFlow.deriveControls(
-            syncState: syncFlowState(),
-            hasWritten: (syncStatus?.written ?? 0) > 0,
-            acked: reloadAcked
-        ).canConfirmSync
-    }
-
-    /// 对齐 deriveSyncControls：清理仅 safeToCleanup 可用。
-    public var canCleanup: Bool {
-        CullingSyncFlow.deriveControls(
-            syncState: syncFlowState(),
-            hasWritten: (syncStatus?.written ?? 0) > 0,
-            acked: reloadAcked
-        ).canCleanup
-    }
+    public var canLoadMetadata: Bool { reloadAckGateEnabled() && syncControls.canLoadMetadata }
+    public var canConfirmSync: Bool { syncControls.canConfirmSync }
+    public var canCleanup: Bool { syncControls.canCleanup }
     // Cut 4 / 4a-3b-1：删除 VM 内的文案漏斗（`Self.message(for:)`）——
     // 错误只以 `CommandError`（码/参数/诊断）落地，文案统一在 View 渲染期
     // 经 `L10n` 解析；原始诊断只进日志。
@@ -706,6 +691,11 @@ public final class CullingViewModel: SessionPageModel {
     /// 已记过的质量失败诊断（去重；超过上限清空，避免无限增长）。
     private var loggedQualityDiagnostics: Set<String> = []
 
+    func applySyncSnapshot(_ status: CullingSyncStatus?) {
+        applySyncStatus(status?.summary)
+        reloadAcked = status?.reloadAckedAt?.isEmpty == false
+    }
+
     /// 同步摘要统一入口：状态赋值 + 把失败/冲突行的**原始诊断**写日志
     ///（UI 只展示漏斗后的文案，见 CullingView.displayedReason）。
     func applySyncStatus(_ summary: MetadataSyncSummary?) {
@@ -742,11 +732,10 @@ public final class CullingViewModel: SessionPageModel {
         do {
             let status = try await cullingAPI.syncStatus(sessionId)
             guard requestID == syncStatusRequestID else { return }
-            applySyncStatus(status.summary)
-            reloadAcked = status.reloadAckedAt != nil
+            applySyncSnapshot(status)
             // P1：写回批次收敛后交给自动 reload 协调器（debounce/串行/抑制在协调器内）。
-            // 同一 written 计数只通知一次：确认前的普通刷新/页面出现不重复触发 reload。
-            let written = status.summary.written
+            // 重载成功广播回执时归零，避免回执触发新重载，也允许等量的新写入。
+            let written = needsReloadAck ? status.summary.written : 0
             if written > 0, written != lastAutoReloadWritten,
                let roundTrip = captureOne as? any C1RoundTripReloading {
                 roundTrip.noteDeliveryStateChanged(sessionId: sessionId)
@@ -754,6 +743,7 @@ public final class CullingViewModel: SessionPageModel {
             lastAutoReloadWritten = written
         } catch {
             guard requestID == syncStatusRequestID else { return }
+            applySyncSnapshot(nil)
             failure = CommandError(error)
         }
         do {

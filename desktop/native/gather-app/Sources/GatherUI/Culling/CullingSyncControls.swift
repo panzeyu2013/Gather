@@ -64,19 +64,17 @@ struct CullingSyncControls: View {
                   ? l10n("把这些淘汰照片在 C1 里的色标改为红色（覆盖原色标）；不写星级、关键词与 pick")
                   : l10n(C1RejectedColorTagCopy.emptyHint))
             if (viewModel.syncStatus?.written ?? 0) > 0 {
-                Button(l10n("在 Capture One 中加载元数据")) { Task { await viewModel.reloadCaptureOne() } }
-                    .disabled(!viewModel.canLoadMetadata || isBusy)
-                    .help(syncLoadHint)
-                // G2：脚本失败/没有选中项时 confirm 会被 reload-ack 门禁永久挡住；
-                // 用户在 C1 手动 Load Metadata 后由这里显式写 ack（唯一兜底出口）。
-                if !viewModel.reloadAcked {
+                if viewModel.needsReloadAck {
+                    Button(l10n("在 Capture One 中加载元数据")) { Task { await viewModel.reloadCaptureOne() } }
+                        .disabled(!viewModel.canLoadMetadata || isBusy)
+                        .help(syncLoadHint)
                     Button(l10n("我已在 Capture One 手动加载元数据")) {
                         Task { await viewModel.acknowledgeManualReload() }
                     }
                     .disabled(isBusy)
                     .help(l10n("在 Capture One 手动执行 Load Metadata 后点击；记录重载确认，解除确认/结束同步的门禁"))
                 }
-                Button(l10n("已在 Capture One 加载")) { Task { await viewModel.confirmSync() } }
+                Button(viewModel.reloadAcked ? l10n("已在 Capture One 加载") : l10n("确认同步")) { Task { await viewModel.confirmSync() } }
                     .disabled(!viewModel.canConfirmSync || isBusy)
                     .help(syncConfirmHint)
             }
@@ -104,7 +102,7 @@ struct CullingSyncControls: View {
         .menuStyle(.borderlessButton)
         .controlSize(.small)
         .fixedSize()
-        .help(l10n("先在 Capture One 中 Load Metadata，再返回 Gather 确认同步"))
+        .help(viewModel.needsReloadAck ? l10n("先在 Capture One 中 Load Metadata，再返回 Gather 确认同步") : l10n("同步与写回"))
         .accessibilityLabel(l10n("同步与写回"))
         .sheet(item: $handoffMode) { mode in
             if let bridge = viewModel.captureOne as? any CaptureOneHandoffBridging {
@@ -150,10 +148,11 @@ struct CullingSyncControls: View {
     }
 
     private var syncConfirmHint: String {
+        if viewModel.canConfirmSync { return l10n("确认同步") }
         switch viewModel.syncFlowState() {
         case .synced: return l10n("已完成同步")
         default:
-            return viewModel.reloadAcked
+            return !viewModel.needsReloadAck
                 ? l10n("请先等待写入完成或处理失败项")
                 : l10n("请先在 Capture One 中加载元数据，再确认同步")
         }

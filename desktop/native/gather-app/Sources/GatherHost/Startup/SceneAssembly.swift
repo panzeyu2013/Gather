@@ -262,12 +262,7 @@ extension AppBootstrap {
             }
         })
         CaptureOneBridge.shared = captureOneBridge
-        // P1：自动 reload 协调器（手动/自动共用串行队列；C1 未运行时 preflight 会跳过）。
-        // P1-10：再注入"本机是否装了 C1"（与组合根门禁同一份 C1Installation 判定）。
-        // 事件源（CullingViewModel.refreshSyncStatus）在每轮 writeback 收敛后都会通知，
-        // 没装 C1 的用户原本会一路走到 bridge.preflight()（spawn osascript 做
-        // System Events 探测）→ 非预期的自动化授权弹窗。有了这道短路，
-        // c1_auto_reload 保持默认 "1" 也不会对没装 C1 的机器发起任何子进程。
+        // 手动和自动重载共用一条队列。未安装 C1 时跳过自动化预检。
         let c1RoundTrip = C1RoundTripCoordinator(
             bridge: captureOneBridge,
             syncStatus: { try await appServices.culling.syncStatus($0) },
@@ -279,9 +274,12 @@ extension AppBootstrap {
             extras: C1RoundTripExtras(
                 select: { try await captureOneBridge.selectVariants(paths: $0) },
                 hints: { captureOneBridge.adjustmentHints(paths: $0) }))
-        // Wave3：UI 侧门面 = 协调器（reload/选中）+ 具体桥（变体级写回）。
-        // rootDeps.captureOne 换成门面后，UI 的 as? C1RoundTripReloading/Extending
-        // 仍成立（门面同时实现两个端口），写回走具体桥。
+        // 自动重载及其它页面的手动重载也会更新回执，通知所有工作区内的状态条。
+        c1RoundTrip.onStatus = { sessionId, outcome in
+            if case .reloaded = outcome {
+                GatherEventCenter.shared.postC1SyncStatusChange(sessionId: sessionId)
+            }
+        }
         let c1BridgeFacade = CaptureOneBridgeFacade(
             coordinator: c1RoundTrip, bridge: captureOneBridge)
 

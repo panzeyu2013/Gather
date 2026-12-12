@@ -366,7 +366,8 @@ private final class Wave1FakeC1RoundTrip: C1RoundTripReloading, C1RoundTripExten
         if let reloadError { throw reloadError }
     }
 
-    func noteDeliveryStateChanged(sessionId: String) {}
+    var autoReloadRequests: [String] = []
+    func noteDeliveryStateChanged(sessionId: String) { autoReloadRequests.append(sessionId) }
 
     func currentAutoReloadFailure() -> C1AutoReloadFailure? { autoReloadFailure }
 
@@ -423,6 +424,60 @@ private func wave1AckedSyncStatus() -> CullingSyncStatus {
 @Suite("C1BridgeWave1 VM 动作（G2/G10）")
 @MainActor
 struct C1BridgeWave1ViewModelTests {
+    @Test("没有安装 Capture One 时使用服务门禁，不需要伪造回执或发起自动重载")
+    func noCaptureOneDoesNotRequireAcknowledgement() async {
+        let fake = Wave1FakeC1RoundTrip()
+        let (viewModel, culling) = makeWave1CullingStack(captureOne: fake)
+        viewModel.reloadAckGateEnabled = { false }
+        culling.syncStatusResult = CullingSyncStatus(summary: b8SyncSummary(written: 2))
+        await viewModel.refreshSyncStatus()
+        #expect(!viewModel.reloadAcked)
+        #expect(!viewModel.needsReloadAck)
+        #expect(!viewModel.canLoadMetadata)
+        #expect(viewModel.canConfirmSync)
+        #expect(fake.autoReloadRequests.isEmpty)
+        #expect(culling.acknowledgeManualReloadCalls.isEmpty)
+
+        culling.syncStatusResult = CullingSyncStatus(summary: b8SyncSummary(pending: 1, written: 2))
+        await viewModel.refreshSyncStatus()
+        #expect(!viewModel.canConfirmSync)
+        viewModel.reloadAckGateEnabled = { true }
+        culling.syncStatusResult = CullingSyncStatus(summary: b8SyncSummary(written: 2), reloadAckedAt: "")
+        await viewModel.refreshSyncStatus()
+        #expect(viewModel.needsReloadAck)
+        #expect(!viewModel.canConfirmSync)
+        #expect(fake.autoReloadRequests == ["s1"])
+    }
+
+    @Test("回执读取失败撤回上一批的确认入口")
+    func unreadableAckClearsStaleControls() async {
+        let (viewModel, culling) = makeWave1CullingStack(captureOne: Wave1FakeC1RoundTrip())
+        culling.syncStatusResult = wave1AckedSyncStatus()
+        await viewModel.refreshSyncStatus()
+        #expect(viewModel.canConfirmSync)
+        culling.syncStatusError = GatherError(code: .SESSION_NOT_FOUND)
+        await viewModel.refreshSyncStatus()
+        #expect(!viewModel.canConfirmSync)
+        #expect(!viewModel.reloadAcked)
+        #expect(viewModel.lastSyncError != nil)
+    }
+
+    @Test("重载回执刷新不会重复入队，下一批同样数量的照片仍触发重载")
+    func acknowledgementStopsTheNotificationLoop() async {
+        let fake = Wave1FakeC1RoundTrip()
+        let (viewModel, culling) = makeWave1CullingStack(captureOne: fake)
+        let unacknowledged = CullingSyncStatus(summary: wave1AckedSyncStatus().summary)
+        culling.syncStatusResult = unacknowledged
+        await viewModel.refreshSyncStatus()
+        culling.syncStatusResult = wave1AckedSyncStatus()
+        await viewModel.refreshSyncStatus()
+        await viewModel.refreshSyncStatus()
+        #expect(fake.autoReloadRequests == ["s1"])
+        culling.syncStatusResult = unacknowledged
+        await viewModel.refreshSyncStatus()
+        #expect(fake.autoReloadRequests == ["s1", "s1"])
+    }
+
     @Test("acknowledgeManualReload：写 ack、置 reloadAcked、可确认同步")
     func manualAckRefreshesGate() async {
         let fake = Wave1FakeC1RoundTrip()

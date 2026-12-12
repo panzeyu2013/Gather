@@ -108,6 +108,23 @@ private func lifecycleContents(_ path: String) -> String? {
     #expect(try fixture.service.state(sessionId: "s1").synced == 1)
 }
 
+@Test("重载回执读取失败时不开放确认，修复后按实际回执刷新")
+func unreadableReloadAckDoesNotPermitConfirmation() throws {
+    let fixture = try MetadataDeliveryFixture(gate: .c1)
+    defer { fixture.cleanup() }
+    try fixture.seedDelivery(photoId: "p1")
+    #expect(try fixture.service.state(sessionId: "s1").requiresReloadAck)
+
+    _ = try fixture.db.exec("ALTER TABLE sessions RENAME COLUMN reload_acked_at TO unavailable_ack")
+    #expect(throws: DBError.self) { try fixture.service.state(sessionId: "s1") }
+    _ = try fixture.db.exec("ALTER TABLE sessions RENAME COLUMN unavailable_ack TO reload_acked_at")
+
+    try fixture.markReloadAcked()
+    let refreshed = try fixture.service.state(sessionId: "s1")
+    #expect(!refreshed.requiresReloadAck && refreshed.written == 1)
+    #expect(try fixture.service.confirmSync(sessionId: "s1").synced == 1)
+}
+
 @Test func autoConfirmCanBeDisabledBySetting() throws {
     let fixture = try MetadataDeliveryFixture(
         gate: .noC1, settings: [MetadataDeliveryService.autoConfirmKey: "0"])
@@ -202,4 +219,24 @@ private func lifecycleContents(_ path: String) -> String? {
     #expect(!FileManager.default.fileExists(atPath: seeded.backupPath), "startup replay 补删孤儿备份")
     #expect(try rowCount(fixture.db, "SELECT COUNT(*) FROM delivery_intents") == 0)
     #expect(lifecycleContents(seeded.xmpPath) == "gather-written-p1")
+}
+
+@Test("手动确认模式下，后台维护和立即清理都必须保留未确认的交付及备份", arguments: [false, true])
+func manualConfirmationSurvivesMaintenance(immediate: Bool) async throws {
+    let settings = [MetadataDeliveryService.autoConfirmKey: "0", "metadata_backup_retention_days": "7"]
+    let fixture = try MetadataDeliveryFixture(gate: .noC1, settings: settings)
+    defer { fixture.cleanup() }
+    let delivery = try fixture.seedDelivery(photoId: "new")
+    try #require(fixture.service.autoConfirmAfterWrite(sessionId: "s1") == .disabled)
+    try #require(try fixture.service.state(sessionId: "s1").written == 1)
+    let policy = immediate ? MetadataRetentionPolicy.immediate :
+        MetadataRetentionPolicy.fromSettings(ClosureSettingsReader { settings[$0.rawValue] })
+    let result = await fixture.retention.run(policy: policy, sessionId: immediate ? "s1" : nil)
+    let state = try fixture.service.state(sessionId: "s1")
+    #expect(result.errors.isEmpty)
+    #expect(result.deletedDeliveries == 0)
+    #expect(state.written == 1)
+    #expect(state.synced == 0)
+    #expect(FileManager.default.fileExists(atPath: delivery.backupPath))
+    #expect(try rowCount(fixture.db, "SELECT COUNT(*) FROM delivery_sessions WHERE confirmed_at <> ''") == 0)
 }

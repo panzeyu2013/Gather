@@ -8,32 +8,37 @@
 import Foundation
 import GatherProtocol
 
-public struct MetadataLifecycleRow: Sendable, Equatable {
-    public let id: Int64
-    public let xmpPath: String
-    public let photoPath: String
-    public let backupPath: String
-    public let sessionId: String
-    public let status: String
-    public let updatedAt: String
+/// 保留期筛选时的交付快照。路径可复用，清理前还要比对身份、版本和备份。
+package struct MetadataLifecycleRow: Sendable, Equatable {
+    package let id: Int64
+    package let xmpPath: String
+    package let revision: Int64
+    package let updatedAt: String
+    package let backupPath: String
 
-    public init(
-        id: Int64,
-        xmpPath: String,
-        photoPath: String = "",
-        backupPath: String = "",
-        sessionId: String = "",
-        status: String = "",
-        updatedAt: String = ""
-    ) {
+    package init(id: Int64, xmpPath: String, revision: Int64, updatedAt: String, backupPath: String) {
         self.id = id
         self.xmpPath = xmpPath
-        self.photoPath = photoPath
-        self.backupPath = backupPath
-        self.sessionId = sessionId
-        self.status = status
+        self.revision = revision
         self.updatedAt = updatedAt
+        self.backupPath = backupPath
     }
+
+    package init(_ row: DeliveryRow) {
+        self.init(
+            id: row.id, xmpPath: row.xmpPath, revision: row.revision,
+            updatedAt: row.updatedAt, backupPath: row.backupPath)
+    }
+}
+
+/// 回执覆盖所有关联会话。首个会话用于全库维护时解析照片路径。
+public struct MetadataRetentionCandidate: Sendable {
+    public typealias Cursor = (updatedAt: String, id: Int64)
+    public var cursor: Cursor { (row.updatedAt, row.id) }
+    public var xmpPath: String { row.xmpPath }
+    package let row: MetadataLifecycleRow
+    public let firstSessionId: String
+    public let needsReload: Bool
 }
 
 /// 交付状态投影的一行（一个交付 × 一个模块；调用方按 xmpPath 聚合）。
@@ -72,181 +77,104 @@ public final class MetadataLifecycleRepo: Sendable {
         self.connection = connection
     }
 
-    // MARK: - 保留期 / 收编候选
-    //
-    // 会话作用域一律**下推**到 SQL（`sessionId: String? = nil`）：
-    // - nil = 全库（后台 24h job 只走这条，SQL 与行为逐字不变）；
-    // - 非 nil = 只取"关联了该会话"的交付，LIMIT 因此是"本会话的前 N 条"。
-    // 以前把过滤留在 Application 侧（先取 8×limit 再逐条跳过别的会话）：既可能被别的
-    // 会话的候选饿死，也让 LIMIT 的语义在两层之间分叉（SQL 里是"全库前 N 条"）。
+    // MARK: - 保留期候选
 
-    /// 会话作用域谓词（主查询别名固定为 `d`）。
-    ///
-    /// 只判断"交付关联了该会话"，不掺确认态：reload-ack 门禁要看**全部**关联会话的
-    /// 状态，那是调用方的读取（linkedSessions），塞进 SQL 只会把语义摊薄。
-    /// 末尾带换行，便于直接拼在整个 WHERE 之后、ORDER BY 之前。
+    /// 会话作用域仅用于筛选。确认条件仍检查所有关联会话。
     private static let sessionScopePredicate = """
+
         AND EXISTS (
           SELECT 1 FROM delivery_sessions ds
           WHERE ds.delivery_id = d.id AND ds.session_id = ?
         )
         """
 
-    /// 仅有 metadata/template item、状态 written、无未完成 intent 的交付（供存量收编）。
-    ///
-    /// - Parameter sessionId: 会话作用域。非 nil 时只返回本会话那条关联（JOIN 出来的
-    ///   `ds` 行）：收编的落点是 synced，而 synced 是"所有关联会话都已确认"的跨会话
-    ///   结论，不能因为 A 会话点了"立即清理"就把 B 会话的 written 推过去。
-    public func adoptionCandidates(
-        limit: Int,
-        sessionId: String? = nil
-    ) throws -> [MetadataLifecycleRow] {
-        var sql = """
-            SELECT d.id, d.xmp_path, d.photo_path, ds.session_id
-            FROM deliveries d
-            JOIN delivery_sessions ds ON ds.delivery_id = d.id
-            WHERE d.status = 'written'
-              AND NOT EXISTS (
-                SELECT 1 FROM delivery_intents i
-                WHERE i.xmp_path = d.xmp_path AND i.phase <> 'applied'
-              )
-              AND EXISTS (
-                SELECT 1 FROM delivery_items di
-                WHERE di.delivery_id = d.id AND di.module = 'metadata'
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM delivery_items other
-                WHERE other.delivery_id = d.id
-                  AND other.module NOT IN ('metadata', 'template')
-              )
-            """
-        var values: [DBValue?] = []
-        if let sessionId {
-            // 不复用 sessionScopePredicate：`ds` 已经就是这里 JOIN 出来的关联行，
-            // 直接收窄它比再开一个同别名子查询更直白（结果等价）。
-            sql += "  AND ds.session_id = ?\n"
-            values.append(.text(sessionId))
-        }
-        sql += "ORDER BY d.updated_at ASC\nLIMIT ?"
-        values.append(.int(Int64(max(0, limit))))
-        return try connection.prepare(sql).query(values).compactMap { row in
-            guard let id = row[0].intValue,
-                  let xmpPath = row[1].textValue, !xmpPath.isEmpty,
-                  let linkedSession = row[3].textValue, !linkedSession.isEmpty else { return nil }
-            return MetadataLifecycleRow(
-                id: id, xmpPath: xmpPath, photoPath: row[2].textValue ?? "",
-                sessionId: linkedSession)
-        }
-    }
-
-    /// 已确认、超过保留期、无未完成 intent 的交付。
+    /// 仅回收完全确认并已过期的元数据交付。其他模块仍有条目时保留共享备份。
     ///
     /// - Parameter sessionId: 会话作用域（nil = 全库）；作用域内的 LIMIT 就是
     ///   "本会话的前 N 条"，不会再被其它会话的更早候选挤掉。
     public func expiredCandidates(
         cutoff: String,
         limit: Int,
-        sessionId: String? = nil
-    ) throws -> [MetadataLifecycleRow] {
+        sessionId: String? = nil,
+        after: MetadataRetentionCandidate.Cursor? = nil
+    ) throws -> [MetadataRetentionCandidate] {
         var sql = """
-            SELECT d.id, d.xmp_path, d.backup_path
+            SELECT d.id, d.xmp_path, d.revision, d.updated_at, d.backup_path,
+                   (SELECT MIN(ds.session_id) FROM delivery_sessions ds WHERE ds.delivery_id = d.id),
+                   EXISTS (
+                       SELECT 1 FROM delivery_sessions ds LEFT JOIN sessions s ON s.id = ds.session_id
+                       WHERE ds.delivery_id = d.id AND COALESCE(s.reload_acked_at, '') = ''
+                   )
             FROM deliveries d
-            WHERE d.status = 'synced'
-              AND d.updated_at < ?
+            WHERE d.status = 'synced' AND d.lease_owner = ''
+              AND d.updated_at <= ?
               AND (d.backup_path <> '' OR d.original_target_absent = 1)
               AND NOT EXISTS (
-                SELECT 1 FROM delivery_intents i
-                WHERE i.xmp_path = d.xmp_path AND i.phase <> 'applied'
+                SELECT 1 FROM delivery_sessions ds
+                WHERE ds.delivery_id = d.id AND ds.confirmed_at = ''
               )
-              AND EXISTS (
-                SELECT 1 FROM delivery_items di
-                WHERE di.delivery_id = d.id
-                  AND di.module IN ('metadata', 'template')
-              )
-            """
-        var values: [DBValue?] = [.text(cutoff)]
-        if let sessionId {
-            sql += MetadataLifecycleRepo.sessionScopePredicate
-            values.append(.text(sessionId))
-        }
-        sql += "ORDER BY d.updated_at ASC\nLIMIT ?"
-        values.append(.int(Int64(max(0, limit))))
-        return try connection.prepare(sql).query(values).compactMap { row in
-            guard let id = row[0].intValue,
-                  let xmpPath = row[1].textValue, !xmpPath.isEmpty else { return nil }
-            return MetadataLifecycleRow(
-                id: id, xmpPath: xmpPath, backupPath: row[2].textValue ?? "")
-        }
-    }
-
-    /// 没有任何 item、且超过最小年龄的孤儿交付行。
-    ///
-    /// - Parameter sessionId: 会话作用域（nil = 全库）；作用域外的空行留给全局回收。
-    public func emptyCandidates(
-        cutoff: String,
-        limit: Int,
-        sessionId: String? = nil
-    ) throws -> [MetadataLifecycleRow] {
-        var sql = """
-            SELECT d.id, d.xmp_path, d.backup_path
-            FROM deliveries d
-            WHERE d.updated_at < ?
-              AND NOT EXISTS (
-                SELECT 1 FROM delivery_items di WHERE di.delivery_id = d.id
-              )
-            """
-        var values: [DBValue?] = [.text(cutoff)]
-        if let sessionId {
-            sql += MetadataLifecycleRepo.sessionScopePredicate
-            values.append(.text(sessionId))
-        }
-        sql += "ORDER BY d.updated_at ASC\nLIMIT ?"
-        values.append(.int(Int64(max(0, limit))))
-        return try connection.prepare(sql).query(values).compactMap { row in
-            guard let id = row[0].intValue,
-                  let xmpPath = row[1].textValue, !xmpPath.isEmpty else { return nil }
-            return MetadataLifecycleRow(
-                id: id, xmpPath: xmpPath, backupPath: row[2].textValue ?? "")
-        }
-    }
-
-    /// 非 writing、无租约、无未完成 intent、带 metadata/template item 的交付
-    /// （文件是否真的消失由 Application 侧判断：卷离线不能当删除）。
-    ///
-    /// - Parameter sessionId: 会话作用域（nil = 全库）。下推后"作用域外的行不占本批
-    ///   配额"是查询的自然结果，调用方不必再自己跳过。
-    public func vanishedCandidates(
-        limit: Int,
-        sessionId: String? = nil
-    ) throws -> [MetadataLifecycleRow] {
-        var sql = """
-            SELECT d.id, d.xmp_path, d.backup_path
-            FROM deliveries d
-            WHERE d.status <> 'writing'
-              AND d.lease_owner = ''
               AND NOT EXISTS (
                 SELECT 1 FROM delivery_intents i
                 WHERE i.xmp_path = d.xmp_path AND i.phase <> 'applied'
               )
-              AND EXISTS (
+              AND NOT EXISTS (
                 SELECT 1 FROM delivery_items di
                 WHERE di.delivery_id = d.id
-                  AND di.module IN ('metadata', 'template')
+                  AND (di.status <> 'synced' OR di.module NOT IN ('metadata', 'template'))
               )
             """
-        var values: [DBValue?] = []
-        if let sessionId {
-            sql += MetadataLifecycleRepo.sessionScopePredicate
-            values.append(.text(sessionId))
+        var values: [DBValue?] = [.text(cutoff)]
+        if let after {
+            // 本轮会删掉已处理的行，按排序键续查才能避免 OFFSET 漏行。
+            sql += "\nAND (d.updated_at, d.id) > (?, ?)"
+            values += [.text(after.updatedAt), .int(after.id)]
         }
-        sql += "ORDER BY d.updated_at ASC\nLIMIT ?"
+        if let sessionId {
+            // 会话内仅清理状态条能看到的交付。关联会话本身不保证有本会话的元数据项。
+            sql += Self.sessionScopePredicate + """
+
+                AND EXISTS (
+                  SELECT 1 FROM delivery_items di JOIN photos p ON p.id = di.photo_id
+                  WHERE di.delivery_id = d.id AND p.session_id = ?
+                    AND di.module IN ('metadata', 'template')
+                )
+                """
+            values += [.text(sessionId), .text(sessionId)]
+        }
+        sql += "\nORDER BY d.updated_at ASC, d.id ASC LIMIT ?"
         values.append(.int(Int64(max(0, limit))))
         return try connection.prepare(sql).query(values).compactMap { row in
             guard let id = row[0].intValue,
-                  let xmpPath = row[1].textValue, !xmpPath.isEmpty else { return nil }
-            return MetadataLifecycleRow(
-                id: id, xmpPath: xmpPath, backupPath: row[2].textValue ?? "")
+                  let path = row[1].textValue, !path.isEmpty,
+                  let revision = row[2].intValue, let updated = row[3].textValue,
+                  let backup = row[4].textValue else { return nil }
+            let snapshot = MetadataLifecycleRow(
+                id: id, xmpPath: path, revision: revision, updatedAt: updated, backupPath: backup)
+            return MetadataRetentionCandidate(
+                row: snapshot, firstSessionId: row[5].textValue ?? "", needsReload: row[6].intValue != 0)
         }
+    }
+
+    /// 只清理一直没有开始写入的空占位。子项也可能因照片删除而消失，不能据此
+    /// 删除用户的备份。资格检查和删除在同一条 SQL 内，关联会话由外键级联清理。
+    public func deleteAbandonedRows(cutoff: String, limit: Int, sessionId: String?) throws -> Int {
+        var sql = """
+            DELETE FROM deliveries WHERE id IN (
+              SELECT d.id FROM deliveries d
+              WHERE d.updated_at < ? AND d.status = 'pending'
+                AND d.lease_owner = '' AND d.attempt_count = 0
+                AND d.backup_path = '' AND d.original_target_absent = 0
+                AND NOT EXISTS (SELECT 1 FROM delivery_items di WHERE di.delivery_id = d.id)
+                AND NOT EXISTS (SELECT 1 FROM delivery_intents i WHERE i.xmp_path = d.xmp_path)
+            """
+        var values: [DBValue?] = [.text(cutoff)]
+        if let sessionId {
+            sql += Self.sessionScopePredicate
+            values.append(.text(sessionId))
+        }
+        sql += "\nORDER BY d.updated_at ASC, d.id ASC LIMIT ?)"
+        values.append(.int(Int64(max(0, limit))))
+        return try connection.prepare(sql).run(values)
     }
 
     // MARK: - 备份引用 / 会话
@@ -275,7 +203,7 @@ public final class MetadataLifecycleRepo: Sendable {
             SELECT backup_path FROM deliveries WHERE backup_path <> ''
             """).query().compactMap { row -> String? in
                 guard let path = row[0].textValue, !path.isEmpty else { return nil }
-                return TSPath.normalize(path)
+                return XMPBackupNaming.fold(TSPath.normalize(path))
             })
     }
 
@@ -287,80 +215,6 @@ public final class MetadataLifecycleRepo: Sendable {
             """).query().compactMap { row in
                 row[0].textValue.map { XMPBackupNaming.fold(TSPath.normalize($0)) }
             })
-    }
-
-    /// 交付关联的会话 + reload-ack 状态（C1 未重载时保留备份）。
-    public func linkedSessions(deliveryId: Int64) throws -> [(id: String, acked: Bool)] {
-        try connection.prepare("""
-            SELECT ds.session_id, s.reload_acked_at
-            FROM delivery_sessions ds
-            JOIN sessions s ON s.id = ds.session_id
-            WHERE ds.delivery_id = ?
-            ORDER BY ds.session_id ASC
-            """).query([.int(deliveryId)]).compactMap { row in
-                guard let sessionId = row[0].textValue, !sessionId.isEmpty else { return nil }
-                let acked = !(row[1].textValue ?? "").isEmpty
-                return (sessionId, acked)
-            }
-    }
-
-    // MARK: - 删除（单事务）
-
-    /// 事务内重新确认"仍然没有 item"再删行（与 upsert 竞态安全）。
-    public func deleteRowIfEmpty(id: Int64, xmpPath: String) throws -> Bool {
-        try connection.transaction {
-            guard try rowExists(id: id, xmpPath: xmpPath) else { return false }
-            let items = try connection.prepare("""
-                SELECT COUNT(*) FROM delivery_items WHERE delivery_id = ?
-                """).get([.int(id)])?[0].intValue ?? 0
-            guard items == 0 else { return false }
-            return try deleteRowInTransaction(id: id)
-        }
-    }
-
-    /// 删除一条已由调用方确认"文件已消失"的行。
-    ///
-    /// B6：事务内除了 id/xmpPath 还要复核**可删除前提**（与 vanishedCandidates 同一
-    /// 谓词：非 writing、无租约、无未完成 intent）。原实现只复核 id/xmpPath —— 候选
-    /// 列表读出到真正删除之间，另一条写回可能把该行重新置成 writing / 拿到租约 /
-    /// 建下新 intent，那时删行等于把"正在写的交付"从账上抹掉（撤销点与状态一起丢）。
-    public func deleteVanishedRow(id: Int64, xmpPath: String) throws -> Bool {
-        try connection.transaction {
-            guard try rowStillVanished(id: id, xmpPath: xmpPath) else { return false }
-            return try deleteRowInTransaction(id: id)
-        }
-    }
-
-    /// 事务内复核"仍是可删的消失行"（谓词与 vanishedCandidates 保持一致）。
-    private func rowStillVanished(id: Int64, xmpPath: String) throws -> Bool {
-        let count = try connection.prepare("""
-            SELECT COUNT(*) FROM deliveries d
-            WHERE d.id = ? AND d.xmp_path = ?
-              AND d.status <> 'writing'
-              AND d.lease_owner = ''
-              AND NOT EXISTS (
-                SELECT 1 FROM delivery_intents i
-                WHERE i.xmp_path = d.xmp_path AND i.phase <> 'applied'
-              )
-            """).get([.int(id), .text(xmpPath)])?[0].intValue ?? 0
-        return count == 1
-    }
-
-    private func rowExists(id: Int64, xmpPath: String) throws -> Bool {
-        let count = try connection.prepare("""
-            SELECT COUNT(*) FROM deliveries WHERE id = ? AND xmp_path = ?
-            """).get([.int(id), .text(xmpPath)])?[0].intValue ?? 0
-        return count == 1
-    }
-
-    private func deleteRowInTransaction(id: Int64) throws -> Bool {
-        _ = try connection.prepare("DELETE FROM delivery_items WHERE delivery_id = ?")
-            .run([.int(id)])
-        _ = try connection.prepare("DELETE FROM delivery_sessions WHERE delivery_id = ?")
-            .run([.int(id)])
-        let removed = try connection.prepare("DELETE FROM deliveries WHERE id = ?")
-            .run([.int(id)])
-        return removed == 1
     }
 
     // MARK: - 状态投影 / 备份统计

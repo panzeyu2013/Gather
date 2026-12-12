@@ -1,18 +1,5 @@
 // desktop/native/gather-core/Tests/GatherCoreTests/Services/MetadataRetentionTests.swift
-// P1 下一波 §3.1.4 验收：保留期 GC 的三态与四条补充规则。
-//
-// 覆盖：
-// 1. 已确认 + 超过保留期 → 行与备份都回收；
-// 2. written（未确认）不回收——备份是用户唯一撤销点；
-// 3. C1 门禁：会话未 reload-ack 时跳过，ack 之后才回收（手动"立即清理"可越过）；
-// 4. 备份删除失败：行已删、备份保留、错误可见，replay 补删后闭环；
-// 5. 零 item 行（CASCADE 清空）→ 删行 + 备份；
-// 6. 文件已消失行（父目录仍在）→ 删行 + 备份；卷离线（父目录不在）不碰；
-// 7. 孤儿备份：只删受控命名 + mtime>24h + DB 无引用的文件，普通文件/新备份/被引用备份不删；
-// 8. 存量收编：仅有 metadata item 的 written 交付按新策略自动确认；
-// 9. 会话作用域（P1-2）：只动本会话的行与备份；候选过滤与 LIMIT 一起下推到 SQL
-//    （旧实现"先全库截断再在 Application 侧跳过"会让本会话被别的会话的候选饿死）；
-// 10. 会话内孤儿回收：作用域只收窄扫描根，"是否被引用"仍用全库引用集合。
+// 验证后台保留期和会话内立即清理的边界。确认、写回和维护共用真实数据库与临时目录。
 
 import Foundation
 import Testing
@@ -30,14 +17,7 @@ private func ageRetentionDelivery(_ fixture: MetadataDeliveryFixture, id: Int64,
         .run([.text(stamp), .int(id)])
 }
 
-private let retentionPolicy = MetadataRetentionPolicy(
-    retentionDays: 7,
-    isEnabled: true,
-    batchLimit: 200,
-    ignoreReloadAck: false,
-    includeOrphanBackups: false,
-    adoptLegacyRows: false
-)
+private let retentionPolicy = MetadataRetentionPolicy(includeOrphanBackups: false)
 
 // MARK: - 1/2. 已确认回收 vs 未确认保留
 
@@ -97,6 +77,30 @@ private let retentionPolicy = MetadataRetentionPolicy(
     #expect(!FileManager.default.fileExists(atPath: delivery.backupPath))
 }
 
+@Test func retentionLimitCountsOnlyReachableAckedCandidates() async throws {
+    let fixture = try MetadataDeliveryFixture(gate: .c1)
+    defer { fixture.cleanup() }
+    try fixture.addSession("s2", sourcePath: fixture.dir)
+    let missing = try fixture.seedDelivery(photoId: "missing", confirm: true)
+    try FileManager.default.removeItem(atPath: missing.xmpPath)
+    let unacked = try fixture.seedDelivery(photoId: "unacked", confirm: true, sessionId: "s2")
+    let next = try fixture.seedDelivery(photoId: "next", confirm: true)
+    let remaining = try fixture.seedDelivery(photoId: "remaining", confirm: true)
+    try fixture.markReloadAcked()
+    // 同毫秒确认的批次按 id 续查。离线、未收到回执的记录不得长期挤占额度。
+    _ = try fixture.db.prepare("UPDATE deliveries SET updated_at = ?")
+        .run([.text("2025-01-01T00:00:00.000Z")])
+    let result = await fixture.retention.run(
+        policy: MetadataRetentionPolicy(batchLimit: 1, includeOrphanBackups: false))
+    #expect(result.skipped == 2)
+    #expect(result.deletedDeliveries == 1)
+    #expect(try fixture.repo.get(next.xmpPath) == nil)
+    for delivery in [missing, unacked, remaining] {
+        #expect(try fixture.repo.get(delivery.xmpPath) != nil)
+        #expect(FileManager.default.fileExists(atPath: delivery.backupPath))
+    }
+}
+
 @Test func retentionImmediatePolicyIgnoresReloadAckGate() async throws {
     let fixture = try MetadataDeliveryFixture(gate: .c1)
     defer { fixture.cleanup() }
@@ -129,60 +133,71 @@ private let retentionPolicy = MetadataRetentionPolicy(
 
 // MARK: - 5. 零 item 行
 
-@Test func retentionDeletesEmptyItemRows() async throws {
+@Test func retentionDeletesOnlyAbandonedPlaceholders() async throws {
     let fixture = try MetadataDeliveryFixture()
     defer { fixture.cleanup() }
-    let delivery = try fixture.seedDelivery(photoId: "p1", modules: [])
-    try ageRetentionDelivery(fixture, id: delivery.row.id, days: 1)
+    let pending = try fixture.repo.createOrGet(xmpPath: fixture.dir + "/empty.xmp", photoPath: "")
+    try ageRetentionDelivery(fixture, id: pending.id, days: 1)
+    let fresh = try fixture.repo.createOrGet(xmpPath: fixture.dir + "/fresh.xmp", photoPath: "")
+    // 删除照片可能级联清空交付项。只剩备份时仍不能替用户确认或删除。
+    let written = try fixture.seedDelivery(photoId: "p1")
+    _ = try fixture.db.prepare("DELETE FROM delivery_items WHERE delivery_id = ?").run([.int(written.row.id)])
+    try ageRetentionDelivery(fixture, id: written.row.id, days: 30)
 
     let result = await fixture.retention.run(policy: retentionPolicy)
+    #expect(result.errors.isEmpty)
     #expect(result.emptyRowsDeleted == 1)
-    #expect(try fixture.repo.get(delivery.xmpPath) == nil)
-    #expect(!FileManager.default.fileExists(atPath: delivery.backupPath))
+    #expect(try fixture.repo.get(pending.xmpPath) == nil)
+    #expect(try fixture.repo.get(fresh.xmpPath) != nil)
+    #expect(try fixture.repo.get(written.xmpPath)?.typedStatus == .written)
+    #expect(FileManager.default.fileExists(atPath: written.backupPath))
 }
 
-@Test func retentionKeepsFreshEmptyRows() async throws {
-    // mirror 写路径可能"先建行、后插 item"（两个事务）：一小时内的空行不动。
+@Test func retentionKeepsEmptyRowsWithActiveWritesOrBackups() async throws {
     let fixture = try MetadataDeliveryFixture()
     defer { fixture.cleanup() }
-    let delivery = try fixture.seedDelivery(photoId: "p1", modules: [])
-
+    let writing = try fixture.repo.createOrGet(xmpPath: fixture.dir + "/writing.xmp", photoPath: "")
+    _ = try fixture.repo.claimWriting(xmpPath: writing.xmpPath, revision: 0, leaseOwner: "writer")
+    try ageRetentionDelivery(fixture, id: writing.id, days: 1)
+    let pending = try fixture.repo.createOrGet(xmpPath: fixture.dir + "/pending.xmp", photoPath: "")
+    _ = try fixture.db.prepare("UPDATE deliveries SET backup_path = ? WHERE id = ?")
+        .run([.text(pending.xmpPath + ".gather-backup-a"), .int(pending.id)])
+    try ageRetentionDelivery(fixture, id: pending.id, days: 1)
     let result = await fixture.retention.run(policy: retentionPolicy)
+    #expect(result.errors.isEmpty)
     #expect(result.emptyRowsDeleted == 0)
-    #expect(try fixture.repo.get(delivery.xmpPath) != nil)
+    #expect(try rowCount(fixture.db, "SELECT COUNT(*) FROM deliveries") == 2)
 }
 
-// MARK: - 6. 文件已消失行
+// MARK: - 6. 目标消失或离线
 
-@Test func retentionDeletesVanishedFileRows() async throws {
+@Test("原路径缺失无法证明用户放弃了备份", arguments: [false, true])
+func retentionPreservesMissingTargets(confirmed: Bool) async throws {
     let fixture = try MetadataDeliveryFixture()
     defer { fixture.cleanup() }
-    let delivery = try fixture.seedDelivery(photoId: "p1")
+    let delivery = try fixture.seedDelivery(photoId: "p1", confirm: confirmed)
+    try ageRetentionDelivery(fixture, id: delivery.row.id, days: 30)
     try FileManager.default.removeItem(atPath: delivery.xmpPath)
 
     let result = await fixture.retention.run(policy: retentionPolicy)
-    #expect(result.vanishedRowsDeleted == 1)
-    #expect(try fixture.repo.get(delivery.xmpPath) == nil)
-    #expect(!FileManager.default.fileExists(atPath: delivery.backupPath))
+    #expect(result.errors.isEmpty)
+    #expect(result.deletedDeliveries == 0)
+    #expect(try fixture.repo.get(delivery.xmpPath)?.id == delivery.row.id)
+    #expect(FileManager.default.fileExists(atPath: delivery.backupPath))
 }
 
 @Test func retentionKeepsRowsWhenVolumeLooksOffline() async throws {
-    // 父目录不存在 = 卷离线，不能把"暂时读不到"当成"文件已删除"。
     let fixture = try MetadataDeliveryFixture()
     defer { fixture.cleanup() }
-    let delivery = try fixture.seedDelivery(photoId: "p1")
-    let offlineDir = fixture.dir + "/offline-volume"
-    let movedXmp = offlineDir + "/" + TSPath.basename(delivery.xmpPath)
-    try FileManager.default.createDirectory(
-        atPath: offlineDir, withIntermediateDirectories: true)
-    try FileManager.default.moveItem(atPath: delivery.xmpPath, toPath: movedXmp)
+    let delivery = try fixture.seedDelivery(photoId: "p1", confirm: true)
+    let movedXmp = fixture.dir + "/offline-volume/" + TSPath.basename(delivery.xmpPath)
     _ = try fixture.db.prepare("UPDATE deliveries SET xmp_path = ? WHERE id = ?")
         .run([.text(movedXmp), .int(delivery.row.id)])
-    try FileManager.default.removeItem(atPath: offlineDir)
-
+    try ageRetentionDelivery(fixture, id: delivery.row.id, days: 30)
     let result = await fixture.retention.run(policy: retentionPolicy)
-    #expect(result.vanishedRowsDeleted == 0)
-    #expect(try rowCount(fixture.db, "SELECT COUNT(*) FROM deliveries") == 1)
+    #expect(result.skipped == 1)
+    #expect(try fixture.repo.get(movedXmp)?.id == delivery.row.id)
+    #expect(FileManager.default.fileExists(atPath: delivery.backupPath))
 }
 
 // MARK: - 7. 孤儿备份
@@ -225,8 +240,7 @@ private let retentionPolicy = MetadataRetentionPolicy(
     let result = await fixture.retention.run(policy: MetadataRetentionPolicy(
         retentionDays: 7,
         isEnabled: true,
-        includeOrphanBackups: true,
-        adoptLegacyRows: false))
+        includeOrphanBackups: true))
     #expect(result.orphanBackupsDeleted == 1)
     #expect(!fileManager.fileExists(atPath: orphan))
     for path in protected { #expect(fileManager.fileExists(atPath: path)) }
@@ -235,21 +249,114 @@ private let retentionPolicy = MetadataRetentionPolicy(
     #expect(fileManager.fileExists(atPath: unknown.backupPath))
 }
 
-// MARK: - 8. 存量收编
-
-@Test func retentionAdoptsLegacyWrittenRows() async throws {
+@Test func retentionRechecksBackupClaimAfterWaitingForRename() async throws {
     let fixture = try MetadataDeliveryFixture()
     defer { fixture.cleanup() }
-    let delivery = try fixture.seedDelivery(photoId: "p1")
-    #expect(delivery.row.typedStatus == .written)
+    let photo = fixture.dir + "/moved.jpg"
+    let target = TSPath.xmpSidecarPath(photo)
+    let backup = XMPBackupNaming.make(xmpPath: target, suffix: UUID().uuidString)
+    try Data("original".utf8).write(to: URL(fileURLWithPath: backup))
+    try FileManager.default.setAttributes(
+        [.modificationDate: Date().addingTimeInterval(-2 * 86_400)], ofItemAtPath: backup)
 
-    let result = await fixture.retention.run(policy: MetadataRetentionPolicy(
-        retentionDays: 7,
-        isEnabled: false,
-        includeOrphanBackups: false,
-        adoptLegacyRows: true))
-    #expect(result.adopted == 1)
-    #expect(try fixture.repo.get(delivery.xmpPath)?.typedStatus == .synced)
+    // 模拟搬完备份、库内路径尚未提交的窗口。回收必须在同一目标的锁后复核。
+    let lock = fixture.coordinator.fileLock
+    let retention = fixture.retention
+    let repo = fixture.repo
+    let work = try await lock.run(path: target) {
+        let task = Task { await retention.run(policy: MetadataRetentionPolicy()) }
+        let queued = await waitUntilConditionAsync {
+            await lock.waiterCount(path: target) > 0
+        }
+        #expect(queued)
+        _ = try repo.createOrGet(xmpPath: target, photoPath: photo)
+        _ = try repo.claimWriting(xmpPath: target, revision: 0, leaseOwner: "writer")
+        _ = try repo.prepareBackup(
+            xmpPath: target, revision: 0, leaseOwner: "writer", backupPath: backup)
+        return task
+    }
+
+    let result = await work.value
+    #expect(result.errors.isEmpty)
+    #expect(result.orphanBackupsDeleted == 0)
+    #expect(FileManager.default.fileExists(atPath: backup))
+}
+
+@Test func retentionImmediateOnlyCleansConfirmedRowsInValidScope() async throws {
+    let fixture = try MetadataDeliveryFixture()
+    defer { fixture.cleanup() }
+    let confirmed = try fixture.seedDelivery(photoId: "confirmed", confirm: true)
+    try ageRetentionDelivery(fixture, id: confirmed.row.id, days: 1)
+    let pending = try fixture.seedDelivery(photoId: "written")
+    let orphan = XMPBackupNaming.make(xmpPath: fixture.dir + "/unused.xmp", suffix: UUID().uuidString)
+    try Data("orphan".utf8).write(to: URL(fileURLWithPath: orphan))
+    try FileManager.default.setAttributes(
+        [.modificationDate: Date().addingTimeInterval(-2 * 86_400)], ofItemAtPath: orphan)
+    let invalid = await fixture.retention.run(policy: .immediate, sessionId: " ")
+    #expect(!invalid.errors.isEmpty)
+    #expect(FileManager.default.fileExists(atPath: confirmed.backupPath))
+    let result = await fixture.retention.run(policy: .immediate, sessionId: "s1")
+    #expect(result.deletedDeliveries == 1)
+    #expect(result.errors.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: confirmed.backupPath))
+    #expect(FileManager.default.fileExists(atPath: pending.backupPath))
+    #expect(try fixture.repo.get(pending.xmpPath)?.typedStatus == .written)
+    #expect(FileManager.default.fileExists(atPath: orphan))
+}
+
+// MARK: - 8. 维护不能改变确认态，也不能沿用已过时的清理计划
+
+@Test func retentionDisabledLeavesAllDeliveriesUntouched() async throws {
+    let fixture = try MetadataDeliveryFixture()
+    defer { fixture.cleanup() }
+    let expired = try fixture.seedDelivery(photoId: "p2", confirm: true)
+    let written = try fixture.seedDelivery(photoId: "p1")
+    try ageRetentionDelivery(fixture, id: expired.row.id, days: 30)
+    let policy = MetadataRetentionPolicy.fromSettings(ClosureSettingsReader { _ in "0" })
+    let result = await fixture.retention.run(policy: policy)
+    #expect(result == MetadataRetentionResult())
+    #expect(try fixture.repo.get(written.xmpPath)?.typedStatus == .written)
+    #expect(try fixture.repo.get(expired.xmpPath)?.typedStatus == .synced)
+    #expect(FileManager.default.fileExists(atPath: expired.backupPath))
+}
+
+@Test func retentionRejectsStaleCandidateAfterRevisionChange() async throws {
+    let fixture = try MetadataDeliveryFixture()
+    defer { fixture.cleanup() }
+    let delivery = try fixture.seedDelivery(photoId: "p1", confirm: true)
+    try ageRetentionDelivery(fixture, id: delivery.row.id, days: 30)
+    let candidates = try MetadataLifecycleRepo(connection: fixture.db)
+        .expiredCandidates(cutoff: nowISOString(), limit: 1, sessionId: "s1")
+    let candidate = try #require(candidates.first?.row)
+    _ = try fixture.db.prepare("UPDATE deliveries SET revision = revision + 1 WHERE id = ?")
+        .run([.int(candidate.id)])
+    let result = await fixture.coordinator.finalizeForRetention(candidate, sessionId: "s1")
+    #expect(result.skippedCount == 1)
+    #expect(try fixture.repo.get(delivery.xmpPath)?.revision == delivery.row.revision + 1)
+    #expect(FileManager.default.fileExists(atPath: delivery.backupPath))
+}
+
+@Test func retentionScopedCleanupSkipsForeignItemsAndUnconfirmedLinks() async throws {
+    let fixture = try MetadataDeliveryFixture()
+    defer { fixture.cleanup() }
+    try fixture.addSession("s2", sourcePath: fixture.dir)
+    let foreign = try fixture.seedDelivery(photoId: "p1", confirm: true, sessionId: "s2")
+    _ = try fixture.repo.linkSession(xmpPath: foreign.xmpPath, sessionId: "s1")
+    _ = try fixture.repo.confirm(scope: .session, sessionId: "s1", requireReloadAck: false)
+    let mixed = try fixture.seedDelivery(photoId: "p2", modules: [.metadata, .culling], confirm: true)
+    let linked = try fixture.seedDelivery(photoId: "p3", confirm: true)
+    _ = try fixture.repo.linkSession(xmpPath: linked.xmpPath, sessionId: "s2")
+    for delivery in [foreign, mixed, linked] {
+        try ageRetentionDelivery(fixture, id: delivery.row.id, days: 30)
+    }
+
+    let result = await fixture.retention.run(policy: .immediate, sessionId: "s1")
+    #expect(result.errors.isEmpty)
+    #expect(result.scanned == 0)
+    for delivery in [foreign, mixed, linked] {
+        #expect(try fixture.repo.get(delivery.xmpPath) != nil)
+        #expect(FileManager.default.fileExists(atPath: delivery.backupPath))
+    }
 }
 
 // MARK: - 9. 会话作用域（P1-2）
@@ -274,7 +381,7 @@ private let retentionPolicy = MetadataRetentionPolicy(
     _ = try fixture.db.prepare("UPDATE deliveries SET updated_at = ?")
         .run([.text("2026-01-01T00:00:00.000Z")])
     let scoped = MetadataRetentionPolicy(
-        retentionDays: 0, isEnabled: true, includeOrphanBackups: false, adoptLegacyRows: false)
+        retentionDays: 0, isEnabled: true, includeOrphanBackups: false)
 
     // 作用域 = s2：一条都不能删（行与备份都在）。
     let otherScope = await fixture.retention.run(policy: scoped, sessionId: "s2")
@@ -307,7 +414,7 @@ private func checkScopedLimit(foreignCount: Int, foreignAge: Double, ownAge: Dou
     let result = await fixture.retention.run(
         policy: MetadataRetentionPolicy(
             retentionDays: 7, isEnabled: true, batchLimit: 1,
-            includeOrphanBackups: false, adoptLegacyRows: false),
+            includeOrphanBackups: false),
         sessionId: "s1")
 
     #expect(result.scanned == 1)
@@ -363,7 +470,7 @@ private func checkScopedLimit(foreignCount: Int, foreignAge: Double, ownAge: Dou
     let result = await fixture.retention.run(
         policy: MetadataRetentionPolicy(
             retentionDays: 7, isEnabled: true,
-            includeOrphanBackups: true, adoptLegacyRows: false),
+            includeOrphanBackups: true),
         sessionId: "s1")
 
     #expect(result.orphanBackupsDeleted == 1)

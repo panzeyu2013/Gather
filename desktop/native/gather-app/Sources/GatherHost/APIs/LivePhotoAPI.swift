@@ -28,6 +28,7 @@
 import Foundation
 import GatherProtocol
 import GatherPersistence
+import GatherDelivery
 import GatherAnalysis
 import GatherApplication
 
@@ -58,6 +59,8 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
     public init(
         photoRepo: PhotoRepo,
         assetRepo: AssetRepo,
+        transactions: any TransactionRunner,
+        fileLock: XMPFileLock,
         filterEngine: FilterEngine,
         imagePreloadService: ImagePreloadService,
         settingsService: SettingsService,
@@ -79,7 +82,7 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
         self.semanticKeywords = semanticKeywords
         self.pathPolicy = LivePhotoPathPolicy(photoRepo: photoRepo)
         self.fileOps = fileOps ?? PhotoFileOpsService(
-            photoRepo: photoRepo,
+            photoRepo: photoRepo, transactions: transactions, fileLock: fileLock,
             relocate: { photoId, oldPath, newPath, sharesSidecar in
                 // 路径迁移与 photos.filepath / sidecar 绑定 / 交付与关键词来源
                 // 在同一事务内完成（AssetRepo 内部 connection.transaction）。

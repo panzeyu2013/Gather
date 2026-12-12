@@ -12,27 +12,11 @@
 //   restore/remove 的复核 → 文件 → 事后复核在锁内；
 // - 不同路径互不阻塞，批次/顺序语义不变（执行仍按 xmpPath 排序分组）。
 //
-// 锁只覆盖文件阶段，绝不覆盖 DB 事务/await 之外的编排：调用方在锁内不得再次
-// 以同一路径调用 run(path:)（锁不可重入，会自锁）。当前唯一嵌套面
-// （writeGroupItems 内部不再取锁）已按此约束实现。
+// 持锁时允许短同步数据库事务，禁止持有数据库连接再进文件锁，也不能重入同一路径。
 
 import GatherProtocol
-import Foundation
-import GatherPersistence
 
-/// 按归一化 xmpPath 串行化 XMP 文件阶段（进程内、跨服务共享）。
-///
-/// 用法：
-/// ```swift
-/// let value = try await fileLock.run(path: xmpPath) {
-///     // 只放文件读写；不要在这里再取同一路径的锁。
-/// }
-/// ```
-///
-/// 同一把锁实例必须由组合根注入 DeliveryCoordinator、WritebackService 与
-/// LiveMetadataAPI（生产：组合根构造唯一实例；测试：显式构造同一实例）。
-/// R5 起不再提供 `.shared` 兜底——漏注入是**编译错误**（不会静默退化）；
-/// 真实残余风险是调用方各自 new 一个实例，类型层面无法约束，靠组合根/测试夹具保证。
+/// 组合根注入的共享文件锁，不可重入。涉及多条路径时一次请求全部键。
 public actor XMPFileLock {
 
     /// 当前持有锁（含排队中已转交所有权）的归一化路径。
@@ -53,19 +37,26 @@ public actor XMPFileLock {
     ) async throws -> T {
         let key = TSPath.normalize(path)
         await acquire(key)
-        // 排队期间被取消：不再执行文件阶段，直接把所有权交给下一位。
-        if Task.isCancelled {
-            release(key)
-            throw CancellationError()
+        defer { release(key) }
+        try Task.checkCancellation()
+        return try await operation()
+    }
+
+    /// 文件改名同时涉及照片本体和两端侧车。去重后按同一顺序取锁，避免反向搬移互等。
+    package func run<T: Sendable>(
+        paths: [String],
+        _ operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        let keys = Set(paths.map(TSPath.normalize)).sorted()
+        var held = 0
+        defer { for key in keys.prefix(held).reversed() { release(key) } }
+        for key in keys {
+            try Task.checkCancellation()
+            await acquire(key)
+            held += 1
         }
-        do {
-            let value = try await operation()
-            release(key)
-            return value
-        } catch {
-            release(key)
-            throw error
-        }
+        try Task.checkCancellation()
+        return try await operation()
     }
 
     /// 只读探针（测试/诊断用）：该路径当前是否被持有或排队。

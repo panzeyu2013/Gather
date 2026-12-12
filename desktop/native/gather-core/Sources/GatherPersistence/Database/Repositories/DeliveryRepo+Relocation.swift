@@ -6,6 +6,17 @@ import Foundation
 import GatherProtocol
 
 extension DeliveryRepo {
+    func requireFreeRelocationTarget(_ newXmp: String) throws {
+        // 即使原文件尚未交付，也不可接管其他照片遗留的交付或未完成的恢复意图。
+        guard try connection.prepare("""
+            SELECT 1 FROM deliveries WHERE xmp_path = ?
+            UNION ALL SELECT 1 FROM delivery_intents WHERE xmp_path = ? AND phase <> 'applied'
+            LIMIT 1
+            """).get([.text(newXmp), .text(newXmp)]) == nil else {
+            throw PersistenceError(code: .ASSET_RELINK_OUTBOX_CONFLICT)
+        }
+    }
+
     /// 把 oldXmpPath 的交付行（若有）迁到 newXmpPath，并同步 delivery_intents.xmp_path
     /// 与 payload JSON 中的 xmp/photo 字符串。返回是否实际迁移了一条交付。
     public func relocatePaths(
@@ -18,6 +29,7 @@ extension DeliveryRepo {
         let oldXmp = TSPath.normalize(oldXmpPath)
         let newXmp = TSPath.normalize(newXmpPath)
         guard oldXmp != newXmp else { return false }
+        try requireFreeRelocationTarget(newXmp)
         guard let existing = try connection.prepare(
             "SELECT status, backup_path FROM deliveries WHERE xmp_path = ?"
         ).get([.text(oldXmp)]) else {
@@ -32,10 +44,6 @@ extension DeliveryRepo {
         }
         let status = existing[0].textValue ?? ""
         if status == "writing" { throw PersistenceError(code: .ASSET_RELINK_XMP_BUSY) }
-        let target = try connection.prepare(
-            "SELECT 1 FROM deliveries WHERE xmp_path = ?"
-        ).get([.text(newXmp)])
-        if target != nil { throw PersistenceError(code: .ASSET_RELINK_OUTBOX_CONFLICT) }
 
         // 备份路径也是「xmp 的同目录兄弟」契约（DeliveryBackupPath 要求同目录 + 新名前缀）：
         // 只改 xmp_path 会让 cleanup/finalize 在回放时判 notSibling/unexpectedName 并终态丢弃。

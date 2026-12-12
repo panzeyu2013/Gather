@@ -95,13 +95,15 @@ public struct DeliveryStateWriter: Sendable {
         xmpPath: String,
         revision: Int64,
         leaseOwner: String,
-        heartbeatAt: String? = nil
+        heartbeatAt: String? = nil,
+        stagedSHA256: String? = nil
     ) throws -> Bool {
         try repo.renewWriting(
             xmpPath: xmpPath,
             revision: revision,
             leaseOwner: leaseOwner,
-            heartbeatAt: heartbeatAt
+            heartbeatAt: heartbeatAt,
+            stagedSHA256: stagedSHA256
         )
     }
 

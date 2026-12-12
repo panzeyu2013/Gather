@@ -569,45 +569,27 @@ public struct DeliveryCoordinator: Sendable {
     ///
     /// 不抛出：单条失败进 summary.errors，intent 保留，下次 GC/replay 重试。
     /// 备份删除仍在 DB 事务提交之后（与 finalize 的顺序契约一致）。
-    public func finalizeForRetention(
-        xmpPath: String,
+    package func finalizeForRetention(
+        _ candidate: MetadataLifecycleRow,
         sessionId: String = ""
     ) async -> DeliveryFinalizeSummary {
-        guard !xmpPath.isEmpty else {
-            return DeliveryFinalizeSummary(
-                deletedCount: 0,
-                skippedCount: 0,
-                errors: ["DELIVERY_COORDINATOR_INVALID_ARGUMENT: xmpPath 不能为空"],
-                retainedCount: 0
-            )
+        // 传递筛选时的原始快照。若同一路径被重写或重新建单，finalizeStep 会跳过。
+        let summary = await makeCleanupFlow().finalizeDeliveryRow(candidate, sessionId: sessionId)
+        if summary.deletedCount > 0 {
+            emitStateChanged(sessionId)
         }
-        do {
-            guard let row = try deliveryRepo.get(xmpPath) else {
-                return DeliveryFinalizeSummary(
-                    deletedCount: 0,
-                    skippedCount: 1,
-                    errors: ["XMP_FINALIZE_SKIPPED: \(xmpPath) reason=row-not-found"],
-                    retainedCount: 0
-                )
-            }
-            let summary = await makeCleanupFlow().finalizeDeliveryRow(row, sessionId: sessionId)
-            if summary.deletedCount > 0 {
-                emitStateChanged(sessionId)
-            }
-            return summary
-        } catch {
-            return DeliveryFinalizeSummary(
-                deletedCount: 0,
-                skippedCount: 0,
-                errors: [Self.retentionFailure(xmpPath, error)],
-                retainedCount: 0
-            )
-        }
+        return summary
     }
 
-    /// GC 的错误串同样带完整路径（错误仍可定位），只进 summary，不进日志。
-    private static func retentionFailure(_ xmpPath: String, _ error: Error) -> String {
-        "XMP_FINALIZE_DB_FAILED: \(xmpPath) reason=\(String(describing: error))"
+    /// 改名会保留备份的 mtime。扫描时看似过期的孤儿，等目标锁交接后可能已被
+    /// 迁入的交付认领。锁内按唯一目标键复核，当前有交付时保守保留该目标的备份。
+    package func withUnclaimedBackupTarget<Value: Sendable>(
+        _ target: String, _ operation: @Sendable () throws -> Value?
+    ) async throws -> Value? {
+        try await fileLock.run(path: target) {
+            guard try deliveryRepo.get(target) == nil else { return nil }
+            return try operation()
+        }
     }
 
     // MARK: - 写回镜像

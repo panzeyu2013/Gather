@@ -81,6 +81,8 @@ extension DeliveryRepo {
         let changed = try connection.prepare("""
             UPDATE deliveries
             SET status = ?, lease_owner = ?, heartbeat_at = ?, error_message = '',
+                base_values_json = CASE WHEN status IN ('failed', 'conflict')
+                  THEN json_remove(base_values_json, '$._stagedOutput') ELSE base_values_json END,
                 attempt_count = attempt_count + CASE
                   WHEN status = ? AND lease_owner = ? THEN 0 ELSE 1 END,
                 updated_at = ?
@@ -112,13 +114,31 @@ extension DeliveryRepo {
         xmpPath: String,
         revision: Int64,
         leaseOwner: String,
-        heartbeatAt: String? = nil
+        heartbeatAt: String? = nil,
+        stagedSHA256: String? = nil
     ) throws -> Bool {
         guard !leaseOwner.isEmpty else {
             throw DeliveryRepoError.invalidArgument("renewWriting 必须提供非空 leaseOwner")
         }
         let path = try normalizedPath(xmpPath)
         let nowText = nowISOString()
+        // 临时文件校验完毕时一并登记完整输出的摘要。首次备份必须先于这次续租落库。
+        if let stagedSHA256 {
+            guard stagedSHA256.utf8.count == 64 else {
+                throw DeliveryRepoError.invalidArgument("renewWriting requires SHA-256")
+            }
+            return try connection.prepare("""
+                UPDATE deliveries
+                SET base_values_json = json_set(base_values_json, '$._stagedOutput', ?),
+                    heartbeat_at = ?, updated_at = ?
+                WHERE xmp_path = ? AND revision = ? AND status = 'writing' AND lease_owner = ?
+                  AND (backup_path <> '' OR original_target_absent = 1)
+                  AND json_type(base_values_json) = 'object'
+                """).run([
+                    .text("\(revision):\(stagedSHA256)"), .text(heartbeatAt ?? nowText), .text(nowText),
+                    .text(path), .int(revision), .text(leaseOwner),
+                ]) == 1
+        }
         let changed = try connection.prepare("""
             UPDATE deliveries SET heartbeat_at = ?, updated_at = ?
             WHERE xmp_path = ? AND revision = ? AND status = ? AND lease_owner = ?

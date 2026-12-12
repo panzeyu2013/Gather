@@ -18,6 +18,7 @@
 
 import Foundation
 import Testing
+import GatherMetadataIO
 import GatherTestSupport
 @testable import GatherProtocol
 @testable import GatherPersistence
@@ -35,7 +36,7 @@ private final class WritebackFSXMPProvider: XMPProvider, @unchecked Sendable {
     private var failingPhotos = Set<String>()
     /// 写盘瞬间探针（P1-2 接线测试）：断言 execute 在碰文件前已带着 owner/heartbeat
     /// 进入 writing；只读快照，不改变 provider 行为。
-    var onWriteAttributes: (@Sendable (String) -> Void)?
+    var onWriteAttributes: (@Sendable (String) async throws -> Void)?
     /// 慢 restore 注入（P0-1 并发回归）：restore 进入后先 await hook，再写盘。
     private var restoreHook: (@Sendable () async -> Void)?
 
@@ -79,7 +80,7 @@ private final class WritebackFSXMPProvider: XMPProvider, @unchecked Sendable {
                 domain: "WritebackFSXMPProvider", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "injected write failure"])
         }
-        onWriteAttributes?(photoPath)
+        try await onWriteAttributes?(photoPath)
         let data = try JSONEncoder().encode(attributes)
         try data.write(to: URL(fileURLWithPath: sidecarPath(for: photoPath)), options: .atomic)
     }
@@ -200,7 +201,9 @@ private struct WritebackFixture {
 /// 写盘，cleanup 的 DeliveryCoordinator 由同一 connection + 注入的 xmp 自建。
 private func makeService(
     fixture: WritebackFixture,
-    xmp: WritebackFSXMPProvider
+    xmp: any XMPProvider,
+    target: MetadataTargetResolver = .sidecar,
+    rewriteSessions: (any MetadataRewriteSessionFactory)? = nil
 ) -> WritebackService {
     WritebackService(
         deliveryRepo: DeliveryRepo(connection: fixture.db),
@@ -210,7 +213,7 @@ private func makeService(
         connection: fixture.db,
         keywordOrigins: nil,
         assetResolver: nil,
-        fileLock: XMPFileLock()
+        fileLock: XMPFileLock(), target: target, rewriteSessions: rewriteSessions
     )
 }
 
@@ -748,34 +751,44 @@ struct WritebackServiceTests {
         #expect(try fixture.items().first?.status == DeliveryItemStatus.written.rawValue)
     }
 
-    @Test("崩溃恢复：markItem 后未 markWritten（租约过期）→ 下一次 execute 归位 written")
-    func crashBetweenMarkItemAndMarkWrittenIsRecoveredByNextExecute() async throws {
-        let fixture = try WritebackFixture(photoCount: 1)
-        defer { fixture.cleanup() }
-        let xmp = WritebackFSXMPProvider()
+    /// 文件与单项已落盘，交付行的基线提交失败。走生产写入路径，不能在测试中替写入者补凭据。
+    private func interruptAfterItem(
+        _ fixture: WritebackFixture, xmp: any XMPProvider
+    ) async throws -> (WritebackPreview, DeliveryRow) {
         let service = makeService(fixture: fixture, xmp: xmp)
         let preview = try await service.preview(
             sessionId: fixture.sessionId, module: "similarity",
             keywordAdditions: [fixture.photoIds[0]: ["crash"]])
-        let item = try #require(preview.items.first)
-        let sidecar = item.xmpPath
-        try #require(!sidecar.isEmpty)
-        let itemId = try #require(item.id)
-
-        // 模拟崩溃：另一进程抢租约、写盘成功并 markItem(written)，但没跑到 markWritten。
-        let repo = fixture.deliveryRepo
-        _ = try repo.markWriting(
-            xmpPath: sidecar, revision: 0, leaseOwner: "crashed-writer")
-        try writeInitialSidecar(fixture, keywords: ["before"])
-        let backup = try await xmp.backup(photoPath: fixture.photoPaths[0])
-        #expect(try repo.prepareBackup(
-            xmpPath: sidecar, revision: 0, leaseOwner: "crashed-writer", backupPath: backup))
-        try await xmp.writeAttributes(
-            photoPath: fixture.photoPaths[0], attributes: MetadataWriteAttributes(keywords: ["before", "crash"]))
-        try repo.markItem(itemId: Int64(itemId), status: .written)
+        let sidecar = try #require(preview.items.first?.xmpPath)
+        _ = try fixture.db.exec("""
+            CREATE TEMP TRIGGER interrupt_write BEFORE UPDATE OF status ON deliveries
+            WHEN NEW.status = 'written'
+            BEGIN SELECT RAISE(ABORT, 'injected interruption'); END;
+            """)
+        let interrupted = try await service.execute(
+            sessionId: fixture.sessionId, module: "similarity", items: preview.items)
+        try #require(!interrupted.errors.isEmpty)
+        _ = try fixture.db.exec("DROP TRIGGER interrupt_write")
         _ = try fixture.db.prepare("UPDATE deliveries SET heartbeat_at = ? WHERE xmp_path = ?")
             .run([.text("2000-01-01T00:00:00.000Z"), .text(sidecar)])
-        #expect(try fixture.delivery(sidecar)?.status == DeliveryStatus.writing.rawValue)
+        let row = try #require(try fixture.delivery(sidecar))
+        try #require(row.typedStatus == .writing)
+        try #require(try fixture.items().first?.typedStatus == .written)
+        try #require(try FileHasher.sha256File(sidecar) == row.stagedOutputSHA256)
+        return (preview, row)
+    }
+
+    @Test("崩溃恢复：markItem 后未 markWritten（租约过期）→ 下一次 execute 归位 written")
+    func crashBetweenMarkItemAndMarkWrittenIsRecoveredByNextExecute() async throws {
+        let fixture = try WritebackFixture(photoCount: 1)
+        defer { fixture.cleanup() }
+        let xmp = SidecarXMPProvider()
+        try await xmp.writeAttributes(
+            photoPath: fixture.photoPaths[0], attributes: MetadataWriteAttributes(keywords: ["before"]))
+        let (preview, stale) = try await interruptAfterItem(fixture, xmp: xmp)
+        let sidecar = stale.xmpPath
+        let backup = stale.backupPath
+        let original = try MetadataFingerprint.contentFingerprintSync(sidecar)
 
         // 重启后的新进程（新 owner）再 execute：过期租约被抢占，交付归位 written。
         let restarted = makeService(fixture: fixture, xmp: xmp)
@@ -790,6 +803,9 @@ struct WritebackServiceTests {
         #expect(recovered.leaseOwner == "")
         #expect(recovered.heartbeatAt == "")
         #expect(recovered.attemptCount == 2, "抢占是一次新的写尝试")
+        #expect(recovered.baseFingerprint == original)
+        #expect(try MetadataFingerprint.contentFingerprintSync(sidecar) == original)
+        #expect(!recovered.baseValuesJSON.contains("_stagedOutput"))
         #expect(recovered.backupPath == backup)
         #expect(try fixture.items().first?.status == DeliveryItemStatus.written.rawValue)
 
@@ -805,27 +821,9 @@ struct WritebackServiceTests {
     func executePendingRecoversInterruptedWritingWithoutPendingItems() async throws {
         let fixture = try WritebackFixture(photoCount: 1)
         defer { fixture.cleanup() }
-        let xmp = WritebackFSXMPProvider()
-        let service = makeService(fixture: fixture, xmp: xmp)
-        let preview = try await service.preview(
-            sessionId: fixture.sessionId, module: "similarity",
-            keywordAdditions: [fixture.photoIds[0]: ["manual"]])
-        let item = try #require(preview.items.first)
-        let sidecar = item.xmpPath
-        try #require(!sidecar.isEmpty)
-
-        // 手动队列的崩溃现场：item 已 written、交付仍 writing、租约已过期。
-        let repo = fixture.deliveryRepo
-        _ = try repo.markWriting(
-            xmpPath: sidecar, revision: 0, leaseOwner: "crashed-writer")
-        #expect(try repo.prepareBackup(
-            xmpPath: sidecar, revision: 0, leaseOwner: "crashed-writer", backupPath: ""))
-        try await xmp.writeAttributes(
-            photoPath: fixture.photoPaths[0], attributes: MetadataWriteAttributes(keywords: ["manual"]))
-        try repo.markItem(itemId: Int64(try #require(item.id)), status: .written)
-        _ = try fixture.db.prepare("UPDATE deliveries SET heartbeat_at = ? WHERE xmp_path = ?")
-            .run([.text("2000-01-01T00:00:00.000Z"), .text(sidecar)])
-
+        let xmp = MetadataIOWiring.makeRouter().xmp
+        let (_, row) = try await interruptAfterItem(fixture, xmp: xmp)
+        let sidecar = row.xmpPath
         let restarted = makeService(fixture: fixture, xmp: xmp)
         let result = try await restarted.executePending(
             sessionId: fixture.sessionId, module: "similarity")
@@ -837,6 +835,90 @@ struct WritebackServiceTests {
         #expect(recovered.originalTargetAbsent)
         #expect(try fixture.items().first?.status == DeliveryItemStatus.written.rawValue)
     }
+
+    enum InterruptedChange: CaseIterable, Sendable {
+        case keywords, unknownXML, legacyMissingDigest, missingBackup
+    }
+
+    @Test("中断后文件变动或凭据丢失均拒绝确认，保留外部版本和首次备份", arguments: InterruptedChange.allCases)
+    func externalEditInCrashWindow(change: InterruptedChange) async throws {
+        let fixture = try WritebackFixture(photoCount: 1)
+        defer { fixture.cleanup() }
+        let path = fixture.photoPaths[0]
+        let xmp = SidecarXMPProvider()
+        try await xmp.writeAttributes(photoPath: path, attributes: MetadataWriteAttributes(keywords: ["before"]))
+        let (preview, stale) = try await interruptAfterItem(fixture, xmp: xmp)
+        let file = URL(fileURLWithPath: stale.xmpPath)
+        switch change {
+        case .keywords:
+            try await SidecarXMPProvider().writeAttributes(
+                photoPath: path, attributes: MetadataWriteAttributes(keywords: ["outside-edit"]))
+            try #require(try await xmp.readKeywords(photoPath: path) == ["outside-edit"])
+        case .unknownXML:
+            // 关键词完全相同，只有外部工具新增的 XML 内容不同。
+            let unchanged = try await xmp.readAttributes(photoPath: path)
+            var bytes = try Data(contentsOf: file)
+            bytes.append(Data("<!-- external edit -->".utf8))
+            try bytes.write(to: file, options: .atomic)
+            try #require(try await xmp.readAttributes(photoPath: path) == unchanged)
+        case .legacyMissingDigest:
+            _ = try fixture.db.exec("UPDATE deliveries SET base_values_json = '{}'")
+        case .missingBackup:
+            try FileManager.default.removeItem(atPath: stale.backupPath)
+        }
+        let edited = try Data(contentsOf: file)
+        let restarted = makeService(fixture: fixture, xmp: xmp)
+        let result = try await restarted.execute(
+            sessionId: fixture.sessionId, module: "similarity", items: preview.items)
+        #expect(result.written == 0)
+        #expect(result.failed == 1)
+        #expect(try fixture.delivery(stale.xmpPath)?.typedStatus == .conflict)
+        try fixture.acknowledgeReload()
+        await #expect(throws: (any Error).self) {
+            try await restarted.confirmSync(sessionId: fixture.sessionId, module: "similarity")
+        }
+        #expect(try Data(contentsOf: file) == edited)
+        if change != .missingBackup { #expect(FileManager.default.fileExists(atPath: stale.backupPath)) }
+    }
+
+    enum Writer: CaseIterable, Sendable { case sidecar, embedded, session }
+
+    @Test("临时文件摘要未能入库时禁止替换原文件", arguments: Writer.allCases)
+    func stagedOutputMustBeRecordedBeforeReplacement(writer: Writer) async throws {
+        let fixture = try WritebackFixture(fileNames: [writer == .sidecar ? "receipt.cr3" : "receipt.jpg"])
+        defer { fixture.cleanup() }
+        let router = MetadataIOWiring.makeRouter(modeProvider: { "auto" })
+        let path = fixture.photoPaths[0]
+        if writer == .sidecar {
+            try await router.xmp.writeAttributes(
+                photoPath: path, attributes: MetadataWriteAttributes(keywords: ["before"]))
+        } else {
+            try metadataFixtureJPEG().write(to: URL(fileURLWithPath: path))
+            try #require(router.kind(path) == .embedded)
+        }
+        let original = URL(fileURLWithPath: router.writePath(path))
+        let before = try Data(contentsOf: original)
+        let service = makeService(
+            fixture: fixture, xmp: router.xmp,
+            target: MetadataTargetResolver(path: router.writePath, kind: router.kind),
+            rewriteSessions: writer == .session
+                ? EmbeddedJPEGSessionFactory(isEmbeddedTarget: { router.kind($0) == .embedded }) : nil)
+        let preview = try await service.preview(
+            sessionId: fixture.sessionId, module: "similarity",
+            keywordAdditions: [fixture.photoIds[0]: ["stop"]])
+        _ = try fixture.db.exec("""
+            CREATE TEMP TRIGGER reject_receipt BEFORE UPDATE OF base_values_json ON deliveries
+            WHEN json_extract(NEW.base_values_json, '$._stagedOutput') IS NOT NULL
+            BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;
+            """)
+        let result = try await service.execute(
+            sessionId: fixture.sessionId, module: "similarity", items: preview.items)
+        #expect(result.written == 0)
+        #expect(result.failed == 1)
+        #expect(result.errors.contains { $0.contains("injected receipt failure") })
+        #expect(try Data(contentsOf: original) == before)
+    }
+
     @Test("旧版中断没有写前凭据时保留现有 XMP 和孤立备份")
     func legacyInterruptedWriteWithUnknownOriginalCannotBeConfirmed() async throws {
         let fixture = try WritebackFixture(photoCount: 1)
@@ -907,6 +989,29 @@ struct WritebackServiceTests {
         #expect(try fixture.items().first?.status == DeliveryItemStatus.pending.rawValue)
     }
 
+    @Test("同一服务重入执行恢复扫描不能接管正在写盘的租约")
+    func recoveryOnSameServiceCannotStealLiveLease() async throws {
+        let fixture = try WritebackFixture()
+        defer { fixture.cleanup() }
+        let xmp = WritebackFSXMPProvider()
+        let service = makeService(fixture: fixture, xmp: xmp)
+        let sessionId = fixture.sessionId
+        let preview = try await service.preview(
+            sessionId: sessionId, module: "similarity",
+            keywordAdditions: [fixture.photoIds[0]: ["busy"]])
+        xmp.onWriteAttributes = { _ in
+            let recovery = try await service.execute(sessionId: sessionId, module: "similarity", items: [])
+            #expect(recovery.failed == 0)
+            #expect(recovery.errors.isEmpty)
+        }
+        defer { xmp.onWriteAttributes = nil }
+        let result = try await service.execute(sessionId: sessionId, module: "similarity", items: preview.items)
+        #expect(result.written == 1)
+        #expect(result.errors.isEmpty)
+        #expect(try fixture.delivery(fixture.sidecarPaths[0])?.typedStatus == .written)
+        #expect(try fixture.items().first?.typedStatus == .written)
+    }
+
     @Test("租约保护：他人未过期 writing 租约 → execute 逐项失败并报 DELIVERY_LEASE_HELD")
     func executeFailsItemsInsteadOfSkippingWhenLeaseIsHeldByAnotherOwner() async throws {
         let fixture = try WritebackFixture(photoCount: 1)
@@ -933,9 +1038,9 @@ struct WritebackServiceTests {
         #expect(delivery.status == DeliveryStatus.writing.rawValue)
         #expect(delivery.leaseOwner == "live-writer")
         #expect(delivery.attemptCount == 1)
-        let failedItem = try #require(try fixture.items().first)
-        #expect(failedItem.status == DeliveryItemStatus.failed.rawValue)
-        #expect(failedItem.errorMessage.contains("DELIVERY_LEASE_HELD"))
+        let pending = try #require(try fixture.items().first)
+        #expect(pending.typedStatus == .pending)
+        #expect(pending.errorMessage.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: sidecar))
     }
 

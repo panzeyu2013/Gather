@@ -1,13 +1,5 @@
-// desktop/native/gather-core/Sources/GatherMetadataIO/MetadataWriteRouter.swift
-// 写目标路由：把 XMPProvider 的调用按 MetadataTargetPolicy 分派到 sidecar 或 JPEG 内嵌。
-//
-// 存在的意义：交付队列（deliveries/delivery_items/WritebackService）已经把"目标"
-// 当成一个可指纹、可备份、可恢复的文件；路由只决定这个文件是谁，其余机制不动。
-//
-// 备份语义：
-// - sidecar：原样委托（复制 .xmp）。
-// - 内嵌：只备份 SOI…SOS 头部（几 KB–几百 KB），restore = 旧头部 + 当前 scan。
-//   backup() 生成的路径会挂到 pending，write() 复用它（避免两份备份/孤儿文件）。
+// 按目标选择 XMP 侧车或 JPEG 内嵌写入。备份保存完整侧车或 JPEG 头部，
+// 写入时复用首次备份和文件版本，并把验证过的完整输出摘要交回交付层。
 import Foundation
 import os
 import GatherAnalysis
@@ -38,7 +30,7 @@ enum MetadataWriteRouterError: MetadataCodedError, Equatable, CustomStringConver
     }
 }
 
-final class MetadataWriteRouter: XMPProvider {
+final class MetadataWriteRouter: StagedMetadataProvider {
     /// 唯一可变状态收进 OSAllocatedUnfairLock（本身 Sendable），因此本类天然 Sendable，
     /// 不需要 @unchecked。
     private let sidecar: SidecarXMPProvider
@@ -92,6 +84,12 @@ final class MetadataWriteRouter: XMPProvider {
     }
 
     func writeAttributes(photoPath: String, attributes: MetadataWriteAttributes) async throws {
+        try await writeAttributes(photoPath: photoPath, attributes: attributes, beforeInstall: nil)
+    }
+
+    func writeAttributes(
+        photoPath: String, attributes: MetadataWriteAttributes, beforeInstall: MetadataOutputRecorder?
+    ) async throws {
         let target = target(for: photoPath)
         let pendingBackup = takePendingBackup(for: photoPath)
         if let pendingBackup, pendingBackup.target != target {
@@ -107,13 +105,15 @@ final class MetadataWriteRouter: XMPProvider {
                 throw MetadataWriteRouterError.externalConflict(target.writePath)
             }
             try sidecar.writeAttributes(xmpPath: target.writePath, attributes: attributes,
-                                        revision: revision, backup: pendingBackup?.file)
+                                        revision: revision, backup: pendingBackup?.file,
+                                        beforeInstall: beforeInstall)
         case .embedded:
             do {
                 _ = try await JPEGMetadataWriter.write(
                     photoPath: photoPath, attributes: attributes, backup: pendingBackup?.file,
                     expectedRevision: pendingBackup?.revision, keepBackup: pendingBackup != nil,
-                    dcSubjectStyle: dcSubjectStyle, isEmbeddedTarget: { self.target(for: $0).kind == .embedded })
+                    dcSubjectStyle: dcSubjectStyle, beforeInstall: beforeInstall,
+                    isEmbeddedTarget: { self.target(for: $0).kind == .embedded })
             } catch EmbeddedSessionError.externalConflict {
                 throw MetadataWriteRouterError.externalConflict(target.writePath)
             } catch {

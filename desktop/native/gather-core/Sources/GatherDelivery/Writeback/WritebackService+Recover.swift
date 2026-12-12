@@ -1,12 +1,11 @@
-// desktop/native/gather-core/Sources/GatherDelivery/Writeback/WritebackService+Recover.swift
-// 拆分（final-sweep-code P1-1 / 纯移动）：WritebackService 按角色拆分——写租约与崩溃归位。
-// 源：HEAD ab7752e 的 Writeback/WritebackService.swift；仅调整跨文件访问级与文件头注释。
+// 先恢复过期租约，再允许执行新的写入。
 import Foundation
 import GatherPersistence
 import GatherProtocol
 
 extension WritebackService {
     private static let missingWritebackEvidence = "XMP_WRITEBACK_ORIGINAL_UNKNOWN"
+    private static let unverifiedOutput = "XMP_EXTERNAL_EDIT_CONFLICT"
     // MARK: - 交付写租约 trace（P2）
 
     /// 写租约事件：`trace=delivery:<id>/rev:<revision>/lease` + op/phase/reason。
@@ -51,16 +50,15 @@ extension WritebackService {
     // MARK: - 写租约与崩溃归位（P1-2）
     /// execute 的逐交付租约入口（P1-2）：pending/failed/conflict → writing；
     /// written/synced（仍有新的 pending item）→ 新输入重开后再抢租约；
-    /// writing → claim（同 owner 续租 / 过期抢占 / 未过期拒绝），不再无条件复用；
-    /// cleaned（审计终态）或 CAS 失配返回 nil，由调用方把本交付的项标 failed。
-    func beginDeliveryWrite(xmpPath: String) throws -> DeliveryRow? {
+    /// 尚在 writing 的交付由恢复流程独占处理，禁止绕过写后摘要校验。
+    func beginDeliveryWrite(xmpPath: String, leaseOwner: String) throws -> DeliveryRow? {
         guard let current = try deliveryRepo.get(xmpPath) else { return nil }
-        if current.errorMessage == Self.missingWritebackEvidence { return nil }
+        if current.errorMessage == Self.missingWritebackEvidence
+            || current.errorMessage == Self.unverifiedOutput { return nil }
         switch current.typedStatus {
         case .some(.writing):
-            // 崩溃遗留或并发写者：只有本 owner 续租、或旧 heartbeat 过期才能接管。
-            return try stateWriter.claimWriting(
-                xmpPath: xmpPath, revision: current.revision, leaseOwner: leaseOwner)
+            throw DeliveryRepoError.leaseHeld(
+                xmpPath: xmpPath, leaseOwner: current.leaseOwner, heartbeatAt: current.heartbeatAt)
         case .some(.pending), .some(.failed), .some(.conflict):
             // 必须走 claim：读与写之间若被并发写者抢成 writing，markWriting 会
             // 无条件覆盖对方租约；claim 会按 owner/heartbeat 拒绝或续租。
@@ -88,18 +86,15 @@ extension WritebackService {
 
     /// 崩溃归位（P1-2）：把本会话/模块下停在 writing 的交付收敛掉。
     ///
-    /// 文件阶段在 execute Phase 1 完成、markItem(written) 在 Phase 2 才落库，因此：
-    /// - 已有 written item：文件已写完（markItem 只在写盘成功后调用），只需补
-    ///   markWritten（指纹/基线按当前盘上内容补齐，备份沿用交付行）；
-    /// - 没有任何 written item：崩溃发生在写盘前/写盘中，归 failed 并记明确错误，
-    ///   下一次重试可从 failed 重新抢租约，而不是永久卡在 writing。
-    ///
-    /// 只有本 owner 能续租或抢到过期租约才动行；他人未过期的租约留给持有者：
+    /// 只有写前凭据、候选文件摘要与当前盘上内容相符时，才补齐交付基线。
+    /// 缺证据的旧版写入、写后被改的文件必须保留备份并交给冲突处理。
+    /// 每次扫描使用独立身份，只能接管过期租约，避免干扰同服务的并发写入。
     /// 真正有输入项时由 beginDeliveryWrite 逐项显式失败，恢复扫描不误报并发写者。
     func recoverInterruptedWrites(
         sessionId: String,
         entries: [DeliveryWritebackEntry]
     ) async -> LeaseRecoveryResult {
+        let leaseOwner = "writeback-recover-" + newUUIDString()
         var result = LeaseRecoveryResult()
         var byPath: [String: [DeliveryWritebackEntry]] = [:]
         for entry in entries where entry.delivery.typedStatus == .writing {
@@ -134,42 +129,45 @@ extension WritebackService {
                 continue
             }
             let itemWasWritten = group.contains { $0.item.typedStatus == .written }
-            let unknownOriginal = itemWasWritten && !row.hasOriginalTargetEvidence
-            // An unreceipted file at a previously absent target could be ours or an external edit.
-            let unreceiptedSidecar = !itemWasWritten && row.backupPath.isEmpty
-                && xmp.fileExists(path)
-            if unknownOriginal || unreceiptedSidecar {
+            let hasOriginal = row.originalTargetAbsent
+                || (!row.backupPath.isEmpty && xmp.fileExists(row.backupPath))
+            let stagedDigest = row.stagedOutputSHA256
+            var fingerprint = ""
+            if itemWasWritten, hasOriginal, stagedDigest != nil {
+                do {
+                    fingerprint = try await MetadataFingerprint.contentFingerprint(path)
+                } catch {
+                    result.errors.append("DELIVERY_FINGERPRINT_FAILED: \(path): \(error)")
+                }
+            }
+            // 仅凭已知字段相同无法排除外部改动（未知命名空间、JPEG 扫描段等）。
+            let canVerify = stagedDigest.map { fingerprint.hasSuffix(":" + $0) } ?? false
+            let uncertain = itemWasWritten ? !canVerify : row.hasOriginalTargetEvidence || xmp.fileExists(path)
+            if uncertain {
+                let reason = hasOriginal ? Self.unverifiedOutput : Self.missingWritebackEvidence
                 do {
                     if try stateWriter.markConflict(
                         xmpPath: path, revision: row.revision,
-                        errorMessage: Self.missingWritebackEvidence,
-                        leaseOwner: leaseOwner) != nil {
+                        errorMessage: reason, leaseOwner: leaseOwner) != nil {
                         result.failed += 1
                     }
-                    result.errors.append("\(Self.missingWritebackEvidence): \(path)")
+                    result.errors.append("\(reason): \(path)")
                 } catch {
                     result.errors.append("DELIVERY_WRITE_FAILED: \(path): \(error)")
                 }
                 continue
             }
             if itemWasWritten {
-                var baseValues = stale.baseValues
+                var baseValues = row.baseValues
                 let photoId = group.first?.item.photoId ?? ""
                 let photoPath = recoveryPhotoPath(
-                    sessionId: sessionId, delivery: stale, photoId: photoId)
+                    sessionId: sessionId, delivery: row, photoId: photoId)
                 if !photoPath.isEmpty {
                     do {
                         baseValues = try await xmp.readAttributes(photoPath: photoPath).asJSONValue
                     } catch {
                         result.errors.append("DELIVERY_BASE_VALUES_FAILED: \(path): \(error)")
                     }
-                }
-                var fingerprint = stale.baseFingerprint
-                do {
-                    let fresh = try await MetadataFingerprint.contentFingerprint(path)
-                    if !fresh.isEmpty { fingerprint = fresh }
-                } catch {
-                    result.errors.append("DELIVERY_FINGERPRINT_FAILED: \(path): \(error)")
                 }
                 do {
                     // 归位前还有两次 await 读盘：先续租，租约被接管就停止收敛。

@@ -155,6 +155,7 @@ enum JPEGMetadataWriter {
         expectedRevision: MetadataFileRevision? = nil,
         keepBackup: Bool = true,
         dcSubjectStyle: KeywordDCSubjectStyle = .leaf,
+        beforeInstall: MetadataOutputRecorder? = nil,
         isEmbeddedTarget: @Sendable (String) -> Bool = { _ in true }
     ) async throws -> EmbeddedMetadataWriteReport {
         guard !attributes.isEmpty else {
@@ -189,8 +190,13 @@ enum JPEGMetadataWriter {
         }
 
         var hasher = CryptoKit.SHA256()
+        var outputHasher = beforeInstall == nil ? nil : CryptoKit.SHA256()
+        outputHasher?.update(data: rewritten.header)
         let staged = try stage(for: photoPath, header: rewritten.header, source: source,
-                               prefix: original.scanner.scanRemainder) { hasher.update(data: $0) }
+                               prefix: original.scanner.scanRemainder) { chunk in
+            hasher.update(data: chunk)
+            outputHasher?.update(data: chunk)
+        }
         let digest = hasher.finalize()
         var installed = false
         defer { if !installed { staged.discard() } }
@@ -234,6 +240,9 @@ enum JPEGMetadataWriter {
         }
         guard isEmbeddedTarget(photoPath) else {
             throw EmbeddedSessionError.externalConflict("write target changed during commit")
+        }
+        if let outputHasher {
+            try beforeInstall?(photoPath, jpegDigestHex(outputHasher.finalize()))
         }
         try saved?.requireUnchanged()
         try install(staged, at: photoPath, replacing: revision)

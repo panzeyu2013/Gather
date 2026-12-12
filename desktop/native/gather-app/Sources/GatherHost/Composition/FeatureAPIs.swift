@@ -80,6 +80,7 @@ struct FeatureAPIs {
         LivePhotoAPI(
             photoRepo: composition.photoRepo,
             assetRepo: composition.assetRepo,
+            transactions: composition.db, fileLock: composition.xmpFileLock,
             filterEngine: composition.filterEngine,
             imagePreloadService: composition.imagePreloadService,
             settingsService: composition.settingsService,

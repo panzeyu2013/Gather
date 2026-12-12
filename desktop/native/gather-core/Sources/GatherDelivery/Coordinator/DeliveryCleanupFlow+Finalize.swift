@@ -44,7 +44,8 @@ extension DeliveryCleanupFlow {
 
         for candidate in candidates {
             let step = try await finalizeStep(
-                candidate, sessionId: sessionId, module: module, blockedByIntent: activeIntents)
+                MetadataLifecycleRow(candidate), sessionId: sessionId,
+                module: module, blockedByIntent: activeIntents)
             if let prepared = step.preparedIntentPath {
                 activeIntents.insert(prepared)
             }
@@ -75,7 +76,7 @@ extension DeliveryCleanupFlow {
     /// - Parameter sessionId: 关联会话（只用于 photoPath 解析；空串表示"没有会话上下文"，
     ///   此时解析器必须退回 delivery.photoPath —— 生产默认解析器正是如此）。
     func finalizeDeliveryRow(
-        _ candidate: DeliveryRow,
+        _ candidate: MetadataLifecycleRow,
         sessionId: String
     ) async -> DeliveryFinalizeSummary {
         let blockedByIntent: Set<String>
@@ -110,7 +111,7 @@ extension DeliveryCleanupFlow {
     /// 抛出只来自交付行读取（SQL）；其余失败一律进 step.errors，
     /// 与既有 finalize"单交付失败不拖垮整批"的纪律一致。
     private func finalizeStep(
-        _ candidate: DeliveryRow,
+        _ candidate: MetadataLifecycleRow,
         sessionId: String,
         module: DeliveryModule?,
         blockedByIntent: Set<String>
@@ -123,7 +124,7 @@ extension DeliveryCleanupFlow {
         }
         // 候选查询与文件阶段之间状态可能漂移：重新读一次再 prepare。
         guard let current = try deliveryRepo.get(candidate.xmpPath),
-              current.id == candidate.id,
+              MetadataLifecycleRow(current) == candidate,
               DeliveryStateMachine.isCleanupCandidate(current.typedStatus)
         else {
             var step = FinalizeStepOutcome()

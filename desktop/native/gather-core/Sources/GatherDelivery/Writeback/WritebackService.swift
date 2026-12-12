@@ -76,9 +76,6 @@ public final class WritebackService: @unchecked Sendable {
     /// 交付状态变化后的会话级通知：宿主据此刷新 C1 同步徽标。
     /// 旧 MetadataSyncCoordinator 的 eventSink 等价物（2b-3 删除旧协调器后仍能推送）。
     let eventSink: (@Sendable (String) -> Void)?
-    /// 本服务实例的写租约 owner（P1-2）：进程内稳定，跨 execute 复用同一身份，
-    /// 崩溃后新进程会拿到新 owner，只能等旧 heartbeat 过期后抢占。
-    let leaseOwner: String
     /// 写目标解析（sidecar 或照片自身）；冲突指纹与恢复校验都按它取路径。
     let target: MetadataTargetResolver
     /// 内嵌写回快路径（plan §3.2）：一次打开 + 两次顺序遍历替代 6–8 次整文件读。
@@ -109,7 +106,6 @@ public final class WritebackService: @unchecked Sendable {
         self.assetResolver = assetResolver
         self.eventSink = eventSink
         self.fileLock = fileLock
-        self.leaseOwner = "writeback-" + newUUIDString()
         self.target = target
         self.rewriteSessions = rewriteSessions
         self.delivery = delivery ?? DeliveryCoordinator(

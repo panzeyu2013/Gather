@@ -134,17 +134,10 @@ public final class LiveMetadataAPI: MetadataAPI {
         _ input: Confirmed<MetadataCleanupInput>
     ) async throws -> MetadataCleanupSummary {
         guard let retention else { throw Self.lifecycleNotWired("cleanupRetention") }
-        // P1-2：会话作用域。原实现只读 ignoreReloadAck，把 run(policy:) 跑成全局，
-        // 于是在某个会话点"立即清理已确认备份"会确认（written→synced）并删除
-        // **所有会话**的已确认交付与备份。sessionId 必填且此处校验非空白：
-        // 破坏性入口不允许因为空串而静默退化成"全库清理"。
+        // 手动清理只处理当前会话已确认的交付，不运行后台孤儿文件回收。
         let sessionId = try LiveAPIInput.requireSessionId(input.value.sessionId)
-        let policy: MetadataRetentionPolicy = input.value.ignoreReloadAck
-            ? .immediate
-            : MetadataRetentionPolicy(
-                retentionDays: 0, isEnabled: true, batchLimit: 200,
-                ignoreReloadAck: false, includeOrphanBackups: true,
-                adoptLegacyRows: false)
+        var policy = MetadataRetentionPolicy.immediate
+        policy.ignoreReloadAck = input.value.ignoreReloadAck
         let result = await retention.run(policy: policy, sessionId: sessionId)
         return MetadataCleanupSummary(
             deleted: result.deletedDeliveries,

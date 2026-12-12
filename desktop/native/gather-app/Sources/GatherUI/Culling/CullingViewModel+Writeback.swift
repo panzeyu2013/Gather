@@ -164,7 +164,10 @@ extension CullingViewModel {
         reloadAcked = true
         clearC1AutoReloadFailure()
         postMetadataChange()
-        GatherEventCenter.shared.postC1SyncStatusChange(sessionId: sessionId)
+        // 协调器统一广播脚本成功，直连桥需要在此补发。
+        if !(captureOne is any C1RoundTripReloading) {
+            GatherEventCenter.shared.postC1SyncStatusChange(sessionId: sessionId)
+        }
         await refreshSyncStatus()
     }
 
@@ -459,7 +462,7 @@ extension CullingViewModel {
     public func confirmSync() async {
         do {
             _ = try await cullingAPI.confirmSync(sessionId)
-            notice = CullingNotice("已确认 Capture One 同步")
+            notice = reloadAcked ? CullingNotice("已确认 Capture One 同步") : CullingNotice("已确认同步")
             postMetadataChange()
             await loadPage(reset: true)
         } catch {

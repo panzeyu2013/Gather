@@ -9,7 +9,7 @@ import Foundation
 import GatherProtocol
 
 /// 资产仓库（TS AssetRepository）。
-public final class AssetRepo {
+public final class AssetRepo: Sendable {
     let connection: DBConnection
 
     public init(connection: DBConnection) {

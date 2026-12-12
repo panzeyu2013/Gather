@@ -74,6 +74,7 @@ public enum C1AutoReloadSkipReason: String, Equatable, Sendable {
     case preflightUnavailable
     /// 本批没有成功写回的行。
     case noWrittenRows
+    case alreadyAcknowledged
     /// 仍在写入或存在冲突：等下一次状态事件。
     case notSettled
     /// 同一批已经失败过：不重试（避免风暴），等新批次或用户手动重试。
@@ -128,9 +129,7 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
 
     private let bridge: any CaptureOneBridging
     private let syncStatus: @MainActor (String) async throws -> CullingSyncStatus
-    /// P1-10：本机是否装了 Capture One（生产 = 组合根同一份 C1Installation 判定）。
-    /// 没装时自动路径直接短路，既不排 debounce 也不做 preflight——preflight 才是
-    /// spawn osascript（System Events 探测）的地方，没装 C1 的机器会被弹自动化授权框。
+    /// 未安装时跳过预检，避免触发系统自动化授权。
     private let isC1Installed: @Sendable () -> Bool
     private let settings: @MainActor () -> C1AutoReloadSettings
     private let clock: @MainActor () -> String
@@ -179,11 +178,6 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
     /// 只排一个 debounce 定时器；同一会话的多次事件合并。
     public func noteDeliveryStateChanged(sessionId: String) {
         guard !sessionId.isEmpty else { return }
-        // P1-10：本机没装 Capture One —— 直接短路，连 debounce 定时器都不排。
-        // 这个入口每轮写回收敛后都会被调用；原实现照常排定时器 →
-        // performAutoReload → bridge.preflight() → spawn osascript（System Events
-        // 探测），没装 C1 的用户就会看到非预期的自动化授权弹窗。
-        // 判定与组合根 c1Required 是同一份实现（C1Installation）。
         guard isC1Installed() else {
             // 报原因时优先反映用户设置：显式关掉自动 reload 时"没装 C1"不是重点。
             publish(
@@ -301,8 +295,6 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
     private func performAutoReload(sessionId: String) async -> C1RoundTripOutcome {
         let config = settings()
         guard config.enabled else { return .skipped(.autoReloadDisabled) }
-        // P1-10 第二道短路（覆盖经串行队列/C4 重试进来的调用）：没装 C1 时不读库、
-        // 不进 preflight（唯一的 spawn 点），也不写 lastFailure。
         guard isC1Installed() else { return .skipped(.c1Unavailable) }
         let status: CullingSyncStatus
         do {
@@ -312,6 +304,12 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
             return .failed(
                 code: GatherErrorCode.C1_SCRIPT_FAILED.rawValue,
                 message: "读取同步状态失败: " + String(describing: error))
+        }
+        // 排队期间用户可能已经在其他页面加载并确认了本批。
+        if status.reloadAckedAt?.isEmpty == false {
+            suppressed.removeValue(forKey: sessionId)
+            settleRetries.removeValue(forKey: sessionId)
+            return .skipped(.alreadyAcknowledged)
         }
         let signal = Self.signal(from: status, sessionId: sessionId)
         guard signal.hasWork else { return .skipped(.noWrittenRows) }

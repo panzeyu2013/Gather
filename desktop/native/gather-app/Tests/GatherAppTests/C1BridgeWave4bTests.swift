@@ -480,14 +480,79 @@ private struct Wave4bStubBridge: CaptureOneBridging {
 @Suite("C1BridgeWave4b MetadataSyncBar")
 @MainActor
 struct C1BridgeWave4bMetadataSyncBarTests {
-    @Test("待 C1 重载 = requiresReloadAck && written>0（ack 已写后不再显示）")
-    func awaitingAckFormula() {
-        #expect(MetadataSyncBar.shouldWaitForReloadAck(
-            requiresReloadAck: true, written: 1))
-        #expect(!MetadataSyncBar.shouldWaitForReloadAck(
-            requiresReloadAck: false, written: 1))
-        #expect(!MetadataSyncBar.shouldWaitForReloadAck(
-            requiresReloadAck: true, written: 0))
+    @Test("C1 重载与确认分步完成，无 C1 的会话直接确认")
+    func reloadAndConfirmationAreExclusive() {
+        var delivery = MetadataDeliveryState(written: 2, requiresReloadAck: true)
+        let waiting = MetadataSyncControls(delivery)
+        #expect(waiting.needsReload && !waiting.canConfirm)
+        #expect(!waiting.canFinalize && !waiting.canClean)
+        delivery.requiresReloadAck = false
+        let ready = MetadataSyncControls(delivery)
+        #expect(!ready.needsReload && ready.canConfirm)
+        #expect(!ready.canFinalize && !ready.canClean)
+        delivery.written = 0
+        delivery.synced = 2
+        let synced = MetadataSyncControls(delivery)
+        #expect(!synced.needsReload && !synced.canConfirm)
+        #expect(synced.canFinalize && synced.canClean)
+    }
+
+    @Test("未完成的写入阻止确认，已确认记录仍可按门禁独立清理")
+    func blockedAndMixedBatches() {
+        for delivery in [
+            MetadataDeliveryState(pending: 1, written: 1),
+            MetadataDeliveryState(written: 1, failed: 1),
+            MetadataDeliveryState(written: 1, conflict: 1),
+            MetadataDeliveryState(requiresReloadAck: true)
+        ] {
+            let controls = MetadataSyncControls(delivery)
+            #expect(!controls.needsReload && !controls.canConfirm)
+            #expect(!controls.canFinalize && !controls.canClean)
+        }
+        let mixed = MetadataSyncControls(MetadataDeliveryState(
+            written: 1, synced: 1, requiresReloadAck: true))
+        #expect(mixed.needsReload && !mixed.canConfirm)
+        #expect(!mixed.canFinalize && mixed.canClean)
+    }
+
+    @Test("删除前拒绝相同数量的新交付或新修订，结束同步仍需重载回执")
+    func removalScopeCannotChangeWhilePresented() {
+        let state = MetadataDeliveryState(synced: 1, rows: [
+            MetadataDeliveryRow(xmpPath: "a.xmp", status: "synced", modules: ["metadata"], updatedAt: "t1")
+        ])
+        let cleanup = MetadataRemovalRequest(action: .cleanup, snapshot: state)
+        let finalize = MetadataRemovalRequest(action: .finalize, snapshot: state)
+        #expect(cleanup.isCurrent(state) && finalize.isCurrent(state))
+        var latest = state
+        latest.requiresReloadAck = true
+        #expect(!finalize.isCurrent(latest))
+        latest.rows[0].updatedAt = "t2"
+        #expect(!cleanup.isCurrent(latest))
+        latest = state
+        latest.rows[0].xmpPath = "b.xmp"
+        #expect(!cleanup.isCurrent(latest) && !finalize.isCurrent(latest))
+    }
+
+    @Test("迟到的读取失效，命令互斥，期间收到的刷新合并为一次")
+    func refreshOrderingAndCommandExclusion() throws {
+        var requests = MetadataSyncRequests()
+        let firstRead = requests.beginRead()
+        let secondRead = requests.beginRead()
+        let first = try #require(firstRead)
+        let second = try #require(secondRead)
+        #expect(!requests.accepts(first) && requests.accepts(second))
+        let started = requests.beginAction()
+        let overlapped = requests.beginAction()
+        #expect(started && !overlapped)
+        #expect(!requests.accepts(second))
+        let queued = [requests.beginRead(), requests.beginRead()]
+        #expect(queued == [nil, nil])
+        let shouldRefresh = requests.endAction()
+        #expect(shouldRefresh)
+        let nextStarted = requests.beginAction()
+        let nextRefresh = requests.endAction()
+        #expect(nextStarted && !nextRefresh)
+        #expect(!requests.isBusy)
     }
 
     @Test("C1 动作注入后无环境工作区也可用；未注入时不可用")

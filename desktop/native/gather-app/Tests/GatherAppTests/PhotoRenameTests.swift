@@ -13,6 +13,7 @@ import Foundation
 import Testing
 import GatherProtocol
 import GatherPersistence
+import GatherDelivery
 import GatherAnalysis
 import GatherApplication
 @testable import GatherUI
@@ -38,6 +39,7 @@ private struct PhotoFileOpsAPIFixture {
         self.api = LivePhotoAPI(
             photoRepo: photoRepo,
             assetRepo: AssetRepo(connection: db),
+            transactions: db, fileLock: XMPFileLock(),
             filterEngine: FilterEngine(connection: db),
             imagePreloadService: ImagePreloadService(),
             settingsService: settingsService,

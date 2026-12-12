@@ -1,7 +1,7 @@
 # Delivery 锁序契约（XMP → DB 单向）
 
-> 适用：`GatherDelivery`（cleanup / finalize / replay / writeback）与 `XMPFileLock`。
-> 结论：**XMP → DB 允许；DB → XMP 禁止。** 当前无反向后路径，无死锁。
+> 写回、清理、恢复、图库迁移和淘汰移出共用组合根提供的 `XMPFileLock`。
+> **先取得文件锁，再访问数据库。** 持有数据库连接时禁止等待文件锁。
 
 ## 1. 允许的锁序
 
@@ -41,10 +41,16 @@ rg -n 'transaction.*\{|fileLock\.run' desktop/native/gather-core/Sources/GatherD
 - `WritebackService.writeGroupItems`：锁内 backup/read/writeAttributes；失败落库
   `markItem` 也发生在锁内（允许方向）。
 - `DeliveryFilePhase.removeFinalizeBackup`：锁内先读行归属、校验备份路径、再 remove。
+- `PhotoFileOpsService` 通过 `run(paths:)` 一次申请源和目标的照片与侧车路径。锁按归一化路径
+  去重、排序取得并逆序释放。取得整批锁后枚举目录，按源侧车分组执行文件操作和数据库事务。
+  文件操作在事务外完成，事务失败时仍持有文件锁并逆序补偿。
+- `CullingRejectMoveService` 逐张锁住源照片和侧车。`MetadataRetentionService` 删除疑似孤儿备份前，
+  通过 `withUnclaimedBackupTarget` 取得对应照片或侧车的锁，并再次查询是否已被交付认领。
 
 ## 4. 残余风险
 
 - XMPFileLock 是**进程内**锁；外部编辑器（Capture One）与第二个 Gather 进程不受约束。
+- 文件补偿日志在内存中。文件迁移中强制终止进程，仍可能需要人工核对磁盘路径和数据库路径。
 - 锁内 DB 读会等待单连接全局锁：长 DB 事务会放大文件锁持有时间（P2-5 残余），
   但不会反向取 XMP 锁，因此不构成死锁。
 - 若未来把某个 `DeliveryRepo` 方法改成 async 并在内部取 XMP 锁，本契约失效；

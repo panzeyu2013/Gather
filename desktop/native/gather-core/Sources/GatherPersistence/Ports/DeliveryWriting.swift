@@ -19,7 +19,7 @@ public protocol DeliveryWriting: Sendable {
         now: Date
     ) throws -> DeliveryRow?
     func renewWriting(
-        xmpPath: String, revision: Int64, leaseOwner: String, heartbeatAt: String?
+        xmpPath: String, revision: Int64, leaseOwner: String, heartbeatAt: String?, stagedSHA256: String?
     ) throws -> Bool
     func prepareBackup(
         xmpPath: String, revision: Int64, leaseOwner: String, backupPath: String

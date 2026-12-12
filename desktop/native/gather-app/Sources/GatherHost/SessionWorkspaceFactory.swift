@@ -21,8 +21,11 @@ import GatherUI
 package struct SessionWorkspaceFactory {
     private let deps: RootShellDependencies
 
-    package init(deps: RootShellDependencies) {
+    private let reloadAckGateEnabled: @MainActor () -> Bool
+
+    package init(deps: RootShellDependencies, reloadAckGateEnabled: @escaping @MainActor () -> Bool = { true }) {
         self.deps = deps
+        self.reloadAckGateEnabled = reloadAckGateEnabled
     }
 
     /// 构造一个会话的 7 个 VM。参数顺序与 RootView 现有创建点逐项对齐：
@@ -41,6 +44,7 @@ package struct SessionWorkspaceFactory {
             photo: deps.photo,
             session: deps.session
         )
+        cullingViewModel.reloadAckGateEnabled = reloadAckGateEnabled
         // SettingsAPI 是 async；先构造 VM（默认开），再异步读取 Beta 开关。
         // 已打开会话内设置变更由 settingsChanged 通知触发重读。
         let settings = deps.settings

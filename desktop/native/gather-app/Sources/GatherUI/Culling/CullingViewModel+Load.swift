@@ -20,11 +20,7 @@ extension CullingViewModel {
         var page: CullingPage?
         var summary: CullingSummary?
         var groups: [CullingGroup]?
-        var syncStatus: MetadataSyncSummary?
-        /// 耐久 reload-ack（sessions.reload_acked_at）；reloadAckResolved 区分
-        /// 「未查询」与「查询到 nil」。
-        var reloadAckedAt: String?
-        var reloadAckResolved = false
+        var syncStatus: CullingSyncStatus?
         var history: [CullingHistoryOperation]?
         var conflicts: [MetadataConflict]?
         var conflictError: CommandError?
@@ -38,6 +34,7 @@ extension CullingViewModel {
 
     func startSilentRefresh(forcePage: Bool) {
         let version = loadGeneration
+        let syncVersion = syncStatusRequestID
         conflictRefreshGeneration &+= 1
         let conflictGeneration = conflictRefreshGeneration
         let api = cullingAPI
@@ -72,12 +69,12 @@ extension CullingViewModel {
             )
             await MainActor.run {
                 guard !Task.isCancelled, !self.isShutdown else { return }
-                self.applySnapshot(snapshot, version: version, conflictGeneration: conflictGeneration)
+                self.applySnapshot(snapshot, version: version, syncVersion: syncVersion, conflictGeneration: conflictGeneration)
             }
         }
     }
 
-    private func applySnapshot(_ snapshot: RefreshSnapshot, version: Int, conflictGeneration: Int) {
+    private func applySnapshot(_ snapshot: RefreshSnapshot, version: Int, syncVersion: Int, conflictGeneration: Int) {
         // 续页只使旧窗口失效。工作区冲突有独立的更新顺序，切换人物与导航组只改投影。
         let hasLatestConflicts = conflictGeneration == conflictRefreshGeneration
         let conflictError = hasLatestConflicts ? snapshot.conflictError : nil
@@ -93,8 +90,7 @@ extension CullingViewModel {
         if !similarityGroups.contains(where: { $0.groupId == selectedSimilarityGroupId }) {
             selectedSimilarityGroupId = ""
         }
-        if let syncStatus = snapshot.syncStatus { applySyncStatus(syncStatus) }
-        if snapshot.reloadAckResolved { reloadAcked = snapshot.reloadAckedAt != nil }
+        if syncVersion == syncStatusRequestID { applySyncSnapshot(snapshot.syncStatus) }
         if let history = snapshot.history { self.history = history }
         if hasLatestConflicts, let conflicts = snapshot.conflicts {
             conflictsTask?.cancel()
@@ -147,10 +143,7 @@ extension CullingViewModel {
         }
         guard !Task.isCancelled else { return snapshot }
         do {
-            let status = try await api.syncStatus(sessionId)
-            snapshot.syncStatus = status.summary
-            snapshot.reloadAckedAt = status.reloadAckedAt
-            snapshot.reloadAckResolved = true
+            snapshot.syncStatus = try await api.syncStatus(sessionId)
         } catch {
             snapshot.auxError = snapshot.auxError ?? CommandError(error)
         }
@@ -276,15 +269,17 @@ extension CullingViewModel {
                 if !similarityGroups.contains(where: { $0.groupId == selectedSimilarityGroupId }) {
                     selectedSimilarityGroupId = ""
                 }
+                let syncVersion = syncStatusRequestID
                 do {
                     let status = try await cullingAPI.syncStatus(sessionId)
                     guard generation == loadGeneration else { return }
-                    applySyncStatus(status.summary)
-                    reloadAcked = status.reloadAckedAt != nil
+                    if syncVersion == syncStatusRequestID { applySyncSnapshot(status) }
                 } catch {
                     guard generation == loadGeneration else { return }
-                    applySyncStatus(nil)
-                    lastSyncError = CommandError(error)
+                    if syncVersion == syncStatusRequestID {
+                        applySyncSnapshot(nil)
+                        lastSyncError = CommandError(error)
+                    }
                 }
                 do {
                     let historyQuery = try CullingHistoryQuery(

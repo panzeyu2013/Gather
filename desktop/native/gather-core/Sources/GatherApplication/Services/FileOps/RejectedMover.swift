@@ -6,11 +6,7 @@
 // - 逐张独立执行，失败不中断整批；
 // - 移动成功后立刻改写 photos.filepath 并写 archived_at（同一事务由 relocate 闭包负责）。
 //
-// P0 / A1（2026-10-28）：
-// - 同一 sidecar 被多个变体共享（RAW+JPEG 同 stem）：只要还有兄弟留在工作区，sidecar 与
-//   <xmp>.gather-backup-* 必须**复制**过去，绝不能整份搬走——否则留下的文件失去
-//   同名 .xmp。全部移出时才移动一次。
-// - 回滚要区分 copy / move：复制出来的目标删掉即可，移动过的搬回原路径。
+// 其他变体仍使用侧车时只复制侧车，共享备份留在原交付。内嵌备份始终跟随 JPEG。
 import Foundation
 import GatherProtocol
 import GatherPersistence
@@ -68,13 +64,6 @@ public final class RejectedMover: @unchecked Sendable {
         self.relocate = relocate
     }
 
-    /// 文件系统副作用（回滚按 isCopy 逆操作）。
-    private struct FileAction {
-        let source: String
-        let target: String
-        let isCopy: Bool
-    }
-
     /// photos: 调用方保证这批照片已确认淘汰、且已按资产展开。
     /// 备份文件搬迁失败（目标已存在等）：整张移出按失败回滚，绝不覆盖既有备份。
     public enum MoveError: Error, Equatable, CustomStringConvertible {
@@ -87,102 +76,53 @@ public final class RejectedMover: @unchecked Sendable {
         }
     }
 
-    /// 把旧 xmp 的 <xmp>.gather-backup-* 搬到新 xmp 旁边并改成新名前缀。
-    ///
-    /// sharesSidecar = true 时**不搬也不复制**：旧 .xmp 仍属留下的兄弟，备份必须
-    /// 留在它的交付生命周期里（cleanup/finalize 按旧 xmp 找备份）。复制到 _rejects
-    /// 只会产生没有任何 deliveries 引用的孤儿文件。
-    private func moveSidecarBackups(
-        oldPhotoPath: String,
-        newPhotoPath: String,
-        sharesSidecar: Bool
-    ) throws -> [FileAction] {
-        if sharesSidecar { return [] }
-        let oldXmp = TSPath.xmpSidecarPath(oldPhotoPath)
-        let newXmp = TSPath.xmpSidecarPath(newPhotoPath)
-        let oldDir = (oldXmp as NSString).deletingLastPathComponent
-        let newDir = (newXmp as NSString).deletingLastPathComponent
-        let newBase = (newXmp as NSString).lastPathComponent
-        let entries: [String]
-        do {
-            entries = try fileManager.contentsOfDirectory(atPath: oldDir)
-        } catch {
-            // 目录存在却读不到 = 无法确认备份是否已搬：fail-closed（否则 DB 会指向
-            // 一个根本没搬走的备份路径）。目录本身不存在时上游搬照片就会先失败。
-            if fileManager.fileExists(atPath: oldDir) { throw error }
-            return []
-        }
-        var actions: [FileAction] = []
-        for entry in entries.sorted() {
-            // 大小写/Unicode 不敏感（盘上可能是 IMG_1.XMP.gather-backup-*）。
-            guard let suffix = XMPBackupNaming.suffix(ofBackupFile: entry, forXMPPath: oldXmp)
-            else { continue }
-            let source = (oldDir as NSString).appendingPathComponent(entry)
-            let target = (newDir as NSString).appendingPathComponent(
-                XMPBackupNaming.make(xmpPath: newBase, suffix: suffix))
-            // 同目录同名的"搬到自己"：跳过，否则 moveItem 会误判冲突让整张失败。
-            if (source as NSString).standardizingPath == (target as NSString).standardizingPath {
-                continue
-            }
-            guard !fileManager.fileExists(atPath: target) else {
-                throw MoveError.backupConflict(target)
-            }
-            try fileManager.moveItem(atPath: source, toPath: target)
-            actions.append(FileAction(source: source, target: target, isCopy: false))
-        }
-        return actions
-    }
-
     public func move(items: [RejectedMoveItem], destinationRoot: String) -> RejectedMoveResult {
         var moved: [String] = []
         var newPaths: [String] = []
         var failed: [RejectedMoveFailure] = []
         for item in items {
-            var actions: [FileAction] = []
+            var actions: [PhotoFileAction] = []
             do {
                 try fileManager.createDirectory(atPath: destinationRoot, withIntermediateDirectories: true)
                 let name = (item.filepath as NSString).lastPathComponent
                 let base = (name as NSString).deletingPathExtension
                 let ext = (name as NSString).pathExtension
-                let sidecar = TSPath.xmpSidecarPath(item.filepath)
-                let hasSidecar = fileManager.fileExists(atPath: sidecar)
+                let files = try PhotoCompanions(paths: [item.filepath], manager: fileManager)
+                let sidecar = files.sidecar(for: item.filepath)
+                let shares = item.sharesSidecar || files.hasSibling(of: item.filepath, excluding: [item.filepath])
                 // 同名冲突：加序号；照片与 sidecar 必须同时可用，绝不覆盖也绝不让
                 // sidecar 撞名导致照片已移走、元数据留在原地。
                 var target = (destinationRoot as NSString).appendingPathComponent(name)
                 var index = 2
                 while fileManager.fileExists(atPath: target)
-                    || (hasSidecar && fileManager.fileExists(
-                        atPath: (target as NSString).deletingPathExtension + ".xmp")) {
+                    || fileManager.fileExists(atPath: TSPath.xmpSidecarPath(target)) {
                     target = (destinationRoot as NSString)
                         .appendingPathComponent(base + "-" + String(index) + "." + ext)
                     index += 1
                 }
                 try fileManager.moveItem(atPath: item.filepath, toPath: target)
-                actions.append(FileAction(source: item.filepath, target: target, isCopy: false))
+                actions.append(PhotoFileAction(source: item.filepath, target: target, isCopy: false))
 
                 // sidecar 必须跟着走：只移照片会把 XMP 留在原目录，元数据与照片失联。
                 // 共享 sidecar（兄弟仍在工作区）必须复制：搬走会让留下的 RAW 失去 .xmp，
                 // Capture One 读到的是"无元数据"。
-                if hasSidecar {
+                if let sidecar {
                     let destSidecar = (target as NSString).deletingPathExtension + ".xmp"
-                    if item.sharesSidecar {
+                    if shares {
                         try fileManager.copyItem(atPath: sidecar, toPath: destSidecar)
                     } else {
                         try fileManager.moveItem(atPath: sidecar, toPath: destSidecar)
                     }
-                    actions.append(FileAction(
-                        source: sidecar, target: destSidecar, isCopy: item.sharesSidecar))
+                    actions.append(PhotoFileAction(
+                        source: sidecar, target: destSidecar, isCopy: shares))
                 }
 
-                // 交付备份（<xmp>.gather-backup-*）也要跟着走并改成新名前缀：
-                // cleanup/finalize 回放要求备份是新 xmp 的同目录兄弟，留在旧目录会被
-                // DeliveryBackupPath 判 invalidBackup 并终态丢弃，备份也永久滞留。
-                actions.append(contentsOf: try moveSidecarBackups(
-                    oldPhotoPath: item.filepath, newPhotoPath: target,
-                    sharesSidecar: item.sharesSidecar))
+                try files.moveBackups(
+                    from: item.filepath, to: target, moveSidecar: !shares,
+                    manager: fileManager, actions: &actions)
 
                 if let relocate {
-                    try relocate(item.photoId, item.filepath, target, item.sharesSidecar)
+                    try relocate(item.photoId, item.filepath, target, shares)
                 } else {
                     try photoRepo.updateFilepath(photoId: item.photoId, filepath: target)
                 }

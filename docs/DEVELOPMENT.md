@@ -111,6 +111,9 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
   这些用例检查预览后目标变化、备份丢失、临时文件被替换时的中止与清理，也验证正常提交的读取量和恢复结果。
   JPEG 兼容路径会完整回读临时文件并用 ImageIO 校验，快速路径复核头部并在拷贝时计算扫描段摘要。
   两条路径都在校验通过后替换目标。12 MiB 读取量上限针对快速路径。
+- 改名、移动或清理交付时，运行 `./scripts/test.sh core --filter 'PhotoRelocationTests|PhotoFileOps|RejectedMoverTests|WritebackServiceTests|retention|manualConfirmationSurvivesMaintenance'`。
+  用例包含中断后外部修改、共享侧车、备份搬迁回滚、目标锁等待与取消，以及关闭自动确认时的两种维护入口。
+  状态条与挑片确认入口用 `./scripts/test.sh app --filter 'C1BridgeWave4bMetadataSyncBarTests|C1BridgeWave1ViewModelTests|C1RoundTripCoordinatorTests'`。
 - 调度改动可用 `./scripts/test.sh core --filter 'JobServiceTests|AnalysisJobRepoTests'`。
   其中取消与停机用例通过 SQLite 触发器注入终态写入失败，覆盖重试窗口内取消和重启的先后顺序。
 - **一次性测试文件默认使用内存卷**。本地和 CI 的 Swift 测试入口复用 `scripts/lib/test_ram.py`。
@@ -347,6 +350,10 @@ GatherApplication（服务编排；交付在 GatherDelivery）
   请求。同一会话一次只执行一个索引任务，目录游标在任务持久化后推进。
 - 元数据写回经 `DeliveryCoordinator` + `deliveries/delivery_sessions/delivery_items/
   delivery_intents`，支持失败重试、冲突处理和重启后恢复。
+  每次执行单独持有租约。替换前把临时输出的 SHA-256 与修订写入交付记录。重启时若单项已写入，
+  只有当前内容匹配且原始备份或原目标不存在的证据仍在，才能继续确认写入结果。证据不足时保留冲突供用户检查。
+- 保留期维护和立即清理只结束已确认的交付。立即清理可忽略保留期和重载回执，但仍需核对会话、模块和修订。
+  失联文件保留原记录，按更新时间和 ID 续查后面的候选。孤儿备份删除前要在[文件锁](delivery-lock-order.md)内复核归属。
 - Capture One 按写盘照片快照分批重载，复读可核对的评分和色标。全部目标通过且交付
   修订仍一致时写入回执。XMP 附属文件和内嵌 XMP 共用整数星级编码。升级时清理待
   确认交付的旧回执，新链接的共享交付需要当前会话重新重载。
