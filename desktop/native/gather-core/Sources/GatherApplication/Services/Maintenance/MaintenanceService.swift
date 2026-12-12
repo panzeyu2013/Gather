@@ -189,7 +189,7 @@ public actor MaintenanceService {
             } catch {
                 throw MaintenanceError.backupPermissionDenied("无法设置备份权限：\(error)")
             }
-            let verification = try BackupVerifier.verify(path: urls.partial.path)
+            let verification = try await BackupVerifier.verifySnapshot(path: urls.partial.path)
             let createdAt = ISO8601DateFormatter().string(from: Date())
             let record = BackupRecord(
                 fileName: urls.final.lastPathComponent,

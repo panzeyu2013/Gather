@@ -19,6 +19,29 @@ public struct BackupVerification: Sendable, Equatable {
 
 public enum BackupVerifier {
     public static func verify(path: String) throws -> BackupVerification {
+        try verifySerially(path: path, size: readHeaderAndSize(path))
+    }
+
+    /// 只用于刚写完、仍由备份锁保护的副本。SQLite 与 SHA-256 各自只读，
+    /// 任一失败时结构化并发也会等另一项结束，调用方才可清理或发布文件。
+    package static func verifySnapshot(path: String) async throws -> BackupVerification {
+        let size = try readHeaderAndSize(path)
+        guard DBConnection.isLargeLocalSnapshot(path: path, bytes: size) else {
+            return try verifySerially(path: path, size: size)
+        }
+        async let digest = FileHasher.sha256File(path)
+        let info = try inspectDatabase(path, largeScan: true)
+        return try await BackupVerification(
+            schemaVersion: info.version, tableCount: info.tables, sizeBytes: size, sha256: digest)
+    }
+
+    private static func verifySerially(path: String, size: Int64) throws -> BackupVerification {
+        let info = try inspectDatabase(path, largeScan: false)
+        return try BackupVerification(
+            schemaVersion: info.version, tableCount: info.tables, sizeBytes: size, sha256: FileHasher.sha256File(path))
+    }
+
+    private static func readHeaderAndSize(_ path: String) throws -> Int64 {
         let url = URL(fileURLWithPath: path)
         guard let handle = BestEffort.optional("open backup for verification", {
             try FileHandle(forReadingFrom: url)
@@ -34,10 +57,10 @@ public enum BackupVerifier {
         guard header == Data("SQLite format 3\0".utf8) else {
             throw MaintenanceError.backupVerifyFailed("文件头不是 SQLite 3")
         }
-        let size = BestEffort.value("backup verification size", default: 0) {
-            try FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64 ?? 0
-        }
+        return Int64(try handle.seekToEnd())
+    }
 
+    private static func inspectDatabase(_ path: String, largeScan: Bool) throws -> (version: Int, tables: Int) {
         let connection: DBConnection
         do {
             connection = try DBConnection(path: path, readOnly: true)
@@ -45,6 +68,7 @@ public enum BackupVerifier {
             throw MaintenanceError.backupVerifyFailed("只读打开失败：\(error)")
         }
         defer { connection.close() }
+        if largeScan { connection.prepareBackupScan() }
 
         let check = try readQuickCheck(connection)
         guard check.lowercased() == "ok" else {
@@ -63,13 +87,7 @@ public enum BackupVerifier {
                 || shape.fingerprint == SchemaCurrent.preWritebackEvidenceFingerprint else {
             throw MaintenanceError.backupVerifyFailed("形状不符：\(issues.joined(separator: "；"))")
         }
-        let sha = try FileHasher.sha256File(path)
-        return BackupVerification(
-            schemaVersion: Int(rawVersion),
-            tableCount: Int(tableCount),
-            sizeBytes: size,
-            sha256: sha
-        )
+        return (Int(rawVersion), Int(tableCount))
     }
 
     private static func readQuickCheck(_ connection: DBConnection) throws -> String {

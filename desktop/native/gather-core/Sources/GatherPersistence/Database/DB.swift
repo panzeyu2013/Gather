@@ -220,10 +220,25 @@ public final class DBConnection: @unchecked Sendable {
     /// 供数据库层内部（如 sqlite3_backup 迁移备份）访问原始句柄。
     var rawHandle: OpaquePointer? { handle }
 
+    /// 备份连接只做一次顺序扫描。本地大库允许 SQLite 按需映射前 2 GiB，
+    /// 实际上限由 SQLite 和文件长度决定。网络卷及普通读写连接保持原设置。
+    static func isLargeLocalSnapshot(path: String, bytes: Int64) -> Bool {
+        bytes >= 1 << 30 && BestEffort.value("backup volume type", default: false) {
+            try URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal == true
+        }
+    }
+
+    func prepareBackupScan() {
+        applyPragma("PRAGMA main.mmap_size = 2147418112;")
+    }
+
     /// 仅由备份专用连接调用。大库减少溢出页，降低生成和 quick_check 的 I/O。
     /// VACUUM INTO 只为副本选择页大小，主库不变。恢复后沿用副本的物理布局。
     package func vacuumIntoBackup(at path: String, sourceBytes: Int64) throws {
         if sourceBytes >= 1 << 30 {
+            if let storagePath, Self.isLargeLocalSnapshot(path: storagePath, bytes: sourceBytes) {
+                prepareBackupScan()
+            }
             BestEffort.attempt("configure backup page size") {
                 if let current = try prepare("PRAGMA page_size").get()?[0].intValue, current < 16_384 {
                     try exec("PRAGMA page_size = 16384;")

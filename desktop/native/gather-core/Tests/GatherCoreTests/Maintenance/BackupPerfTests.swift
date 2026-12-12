@@ -59,9 +59,8 @@ struct BackupPerfTests {
         let started = DispatchTime.now().uptimeNanoseconds
         let record = try await service.backup(trigger: .manual)
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000_000
-        let copy = try DBConnection(
-            path: dir.appendingPathComponent("Backups").appendingPathComponent(record.fileName).path,
-            readOnly: true)
+        let snapshot = dir.appendingPathComponent("Backups").appendingPathComponent(record.fileName)
+        let copy = try DBConnection(path: snapshot.path, readOnly: true)
         defer { copy.close() }
         let page = try #require(try copy.prepare("PRAGMA page_size").get()?[0].intValue)
         print("PERF backup size=\(bytes) backupBytes=\(record.sizeBytes) sourcePage=\(sourcePage) page=\(page) elapsed=\(String(format: "%.2f", elapsed))s")
@@ -71,6 +70,7 @@ struct BackupPerfTests {
         #expect(payload?[0].intValue == 20_000)
         #expect(payload?[1].intValue == 2_000_000_000)
         #expect(record.verified)
+        #expect(try FileHasher.sha256File(snapshot.path) == record.sha256)
         #expect(elapsed < 30, "2GB 备份超过 30s：\(elapsed)s")
     }
 }
