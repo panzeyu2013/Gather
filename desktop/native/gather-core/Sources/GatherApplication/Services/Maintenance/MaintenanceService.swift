@@ -147,17 +147,6 @@ public actor MaintenanceService {
         BestEffort.attempt("backup wal checkpoint") {
             _ = try connection.exec("PRAGMA wal_checkpoint(TRUNCATE);")
         }
-        // 大库的溢出页会放大 VACUUM 和 quick_check 的 I/O。只设置第二连接的
-        // 下一份输出，已有主库保持原页大小。恢复时副本会沿用这里的物理布局。
-        if dbSize >= 1 << 30 {
-            BestEffort.attempt("configure backup page size") {
-                if let current = try connection.prepare("PRAGMA page_size").get()?[0].intValue,
-                   current < 16_384 {
-                    try connection.exec("PRAGMA page_size = 16384;")
-                }
-            }
-        }
-        let escaped = urls.partial.path.replacingOccurrences(of: "'", with: "''")
         var attempt = 0
         while true {
             // 首次尝试前已清理历史 partial，只有重试才可能留下本次的半成品。
@@ -167,7 +156,7 @@ public actor MaintenanceService {
                 }
             }
             do {
-                try connection.exec("VACUUM INTO '\(escaped)';")
+                try connection.vacuumIntoBackup(at: urls.partial.path, sourceBytes: dbSize)
                 break
             } catch {
                 attempt += 1

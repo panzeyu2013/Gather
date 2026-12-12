@@ -220,6 +220,19 @@ public final class DBConnection: @unchecked Sendable {
     /// 供数据库层内部（如 sqlite3_backup 迁移备份）访问原始句柄。
     var rawHandle: OpaquePointer? { handle }
 
+    /// 仅由备份专用连接调用。大库减少溢出页，降低生成和 quick_check 的 I/O。
+    /// VACUUM INTO 只为副本选择页大小，主库不变。恢复后沿用副本的物理布局。
+    package func vacuumIntoBackup(at path: String, sourceBytes: Int64) throws {
+        if sourceBytes >= 1 << 30 {
+            BestEffort.attempt("configure backup page size") {
+                if let current = try prepare("PRAGMA page_size").get()?[0].intValue, current < 16_384 {
+                    try exec("PRAGMA page_size = 16384;")
+                }
+            }
+        }
+        _ = try prepare("VACUUM INTO ?").run([.text(path)])
+    }
+
     /// 复制内存库供包内测试夹具使用。目标连接尚未发布，只需对共享源连接加锁。
     package func inMemoryCopy() throws -> DBConnection {
         let copy = try DBConnection(path: ":memory:")

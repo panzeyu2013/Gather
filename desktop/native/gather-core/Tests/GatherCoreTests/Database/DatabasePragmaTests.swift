@@ -5,6 +5,7 @@
 // open() 与注入时各重放一次 PRAGMA。这里把「注入即生效」钉成回归。
 import Foundation
 import Testing
+import GatherTestSupport
 @testable import GatherProtocol
 @testable import GatherPersistence
 @testable import GatherApplication
@@ -14,6 +15,24 @@ struct DatabasePragmaTests {
     private func pragmaInt(_ db: DBConnection, _ name: String) throws -> Int {
         let row = try db.prepare("PRAGMA \(name)").get([])
         return Int(row?[0].intValue ?? 0)
+    }
+
+    @Test("备份页大小只影响副本，目标路径允许单引号", arguments: [Int64(1 << 30) - 1, Int64(1 << 30)])
+    func snapshotPageSize(sourceBytes: Int64) throws {
+        let dir = try makeTempDir(prefix: "gather-backup-page")
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let source = try DBConnection(path: dir + "/source.sqlite")
+        defer { source.close() }
+        try source.exec("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (42)")
+        let original = try pragmaInt(source, "page_size")
+        let path = dir + "/user's copy.sqlite"
+        try source.vacuumIntoBackup(at: path, sourceBytes: sourceBytes)
+        let copy = try DBConnection(path: path, readOnly: true)
+        defer { copy.close() }
+        let expected = sourceBytes < 1 << 30 ? original : max(original, 16_384)
+        #expect(try pragmaInt(source, "page_size") == original)
+        #expect(try pragmaInt(copy, "page_size") == expected)
+        #expect(try copy.prepare("SELECT id FROM t").get()?[0].intValue == 42)
     }
 
     @Test("默认：synchronous=normal(1)、cache_size=-65536(64MB)")
