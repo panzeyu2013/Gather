@@ -74,7 +74,7 @@ struct ThemeContrastTests {
                 let ratio = contrast(value, resolved(background, in: appearance))
                 #expect(
                     ratio >= 3.0,
-                    "(name) 对 (label) 在 (appearance.rawValue) 下只有 (ratio)，低于 3:1（1.4.11 控件边界）"
+                    "\(name) 对 \(label) 在 \(appearance.rawValue) 下只有 \(ratio)，低于 3:1（1.4.11 控件边界）"
                 )
             }
         }

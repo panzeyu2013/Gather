@@ -155,7 +155,7 @@ struct SettingsSaveSemanticsTests {
         // R5-P1-1：VM 只存固定 key + 参数，不再拼含运行时路径的中文长句。
         #expect(viewModel.errorMessage?.code == SettingsViewModel.FaceModelPathIssue.modelNotFoundKey)
         #expect(viewModel.errorMessage?.params == [resolvedPath])
-        #expect((viewModel.errorMessage?.code ?? "").contains("人脸嵌入模型不存在"))
+        #expect(viewModel.errorMessage?.code.contains("人脸嵌入模型不存在") == true)
         #expect(settings.setInputs.isEmpty, "不存在的模型路径不得入库")
     }
 
@@ -295,7 +295,7 @@ struct SettingsSaveSemanticsTests {
 
         let reason = SettingsViewModel.faceEmbeddingModelPathError(url.path)
         #expect(reason == .unsupportedFormat(ext: "onnx"))
-        #expect((reason?.key ?? "").contains("不支持的人脸嵌入模型扩展名"))
+        #expect(reason?.key.contains("不支持的人脸嵌入模型扩展名") == true)
     }
 
     @Test("廉价校验：空目录 .mlmodelc 按『模型不存在』拒绝（core 指纹为空语义）")

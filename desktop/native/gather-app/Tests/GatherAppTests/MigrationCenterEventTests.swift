@@ -7,6 +7,7 @@ import GatherProtocol
 
 @Suite("迁移卡片事件（P2）")
 struct MigrationCenterEventTests {
+    @MainActor
     @Test func importEventTargetsImportedSession() {
         let report = LibraryImportReport(
             sessionId: "imported-session", importedPhotos: 1)

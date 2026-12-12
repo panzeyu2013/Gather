@@ -87,6 +87,7 @@ struct PhotoRenameUIPureLogicTests {
     }
 
     @Test("执行门禁：无预览 / 未接线 / 有非法 token / 无可改名项都禁用")
+    @MainActor
     func submitGate() {
         #expect(!PhotoRenameSheet.canSubmit(preview: nil, isSubmitting: false))
         let unavailable = PhotoRenamePreview(
