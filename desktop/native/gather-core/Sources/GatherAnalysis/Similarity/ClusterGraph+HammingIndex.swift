@@ -6,29 +6,23 @@ struct HammingBucketIndex {
     private struct Block {
         let shift: Int
         let masks: [UInt16]
-        let offsets: [Int32]
-        let members: [Int32]
+        // Prepending in input order makes each chain strictly descending.
+        // Only the prefix above the current row can contain untested pairs.
+        let head: [Int32]
+        let next: [Int32]
 
         init(words: [UInt64], shift: Int, masks: [UInt16]) {
             self.shift = shift
             self.masks = masks
-
-            var offsets = [Int32](repeating: 0, count: 65_537)
-            for word in words {
-                offsets[1 + Self.key(word, shift: shift)] += 1
-            }
-            for key in 1..<offsets.count {
-                offsets[key] += offsets[key - 1]
-            }
-            var cursors = offsets
-            var members = [Int32](repeating: 0, count: words.count)
+            var head = [Int32](repeating: -1, count: 65_536)
+            var next = [Int32](repeating: -1, count: words.count)
             for (index, word) in words.enumerated() {
                 let key = Self.key(word, shift: shift)
-                members[Int(cursors[key])] = Int32(index)
-                cursors[key] += 1
+                next[index] = head[key]
+                head[key] = Int32(index)
             }
-            self.offsets = offsets
-            self.members = members
+            self.head = head
+            self.next = next
         }
 
         @inline(__always)
@@ -82,9 +76,13 @@ struct HammingBucketIndex {
                 let key = Block.key(word, shift: block.shift)
                 for mask in block.masks {
                     let address = key ^ Int(mask)
-                    work += Int(block.offsets[address + 1] - block.offsets[address])
+                    var member = block.head[address]
+                    while member >= 0 {
+                        work += 1
+                        if work > limit { return nil }
+                        member = block.next[Int(member)]
+                    }
                 }
-                guard work <= limit else { return nil }
             }
         }
         self.blocks = blocks
@@ -109,13 +107,13 @@ struct HammingBucketIndex {
                 let key = Block.key(word, shift: block.shift)
                 for mask in block.masks {
                     let address = key ^ Int(mask)
-                    let lower = Int(block.offsets[address])
-                    let upper = Int(block.offsets[address + 1])
-                    remaining -= upper - lower
-                    if remaining < 0 { break probes }
-                    for member in lower..<upper {
-                        let second = Int(block.members[member])
-                        guard second > first, visited[second] != stamp else { continue }
+                    var member = block.head[address]
+                    while member > stamp {
+                        remaining -= 1
+                        if remaining < 0 { break probes }
+                        let second = Int(member)
+                        member = block.next[second]
+                        guard visited[second] != stamp else { continue }
                         visited[second] = stamp
                         let distance = (word ^ words[second]).nonzeroBitCount
                         if distance <= threshold { body(first, second, distance) }

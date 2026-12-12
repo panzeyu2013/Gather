@@ -269,13 +269,17 @@ struct PhotoFilterQueryBoundaryTests {
     @Test("全库分页保留跨会话的可见成员，并稳定排列相同评分")
     func paginatedGlobalMembership() throws {
         let db = try makeQueryTestDB()
+        let sharedName = "街景, \"北京\""
         try queryInsertSession(db, id: "s", name: "Current")
-        try queryInsertSession(db, id: "shared", name: "Shared")
+        try queryInsertSession(db, id: "shared,2", name: sharedName)
+        try queryInsertSession(db, id: "again", name: sharedName)
         try queryInsertSession(db, id: "archived", name: "Archived")
         try queryInsertAsset(db, id: "a")
         try queryInsertPhoto(db, id: "z-local", sessionId: "s")
         try queryInsertPhoto(db, id: "a-local", sessionId: "s", assetId: "a")
-        try queryInsertPhoto(db, id: "a-shared", sessionId: "shared", assetId: "a")
+        try queryInsertPhoto(db, id: "a-shared", sessionId: "shared,2", assetId: "a")
+        try queryInsertPhoto(db, id: "a-other-variant", sessionId: "s", assetId: "a")
+        try queryInsertPhoto(db, id: "a-again", sessionId: "again", assetId: "a")
         try queryInsertPhoto(db, id: "a-archived", sessionId: "archived", assetId: "a")
         _ = try db.prepare("UPDATE photos SET archived_at = '2026-01-01' WHERE id = 'a-archived'").run([])
 
@@ -286,12 +290,18 @@ struct PhotoFilterQueryBoundaryTests {
             criteria: emptyGroup(), sortBy: "rating", limit: 1, offset: 1, sessionId: "s")
         #expect(all.map(\.photoId) == ["a-local", "z-local"])
         #expect(first + next == all)
-        #expect(first.first?.sessionIds == ["s", "shared"])
-        #expect(first.first?.sessionNames == ["Current", "Shared"])
+        #expect(first.first?.sessionIds == ["s", "shared,2", "again"])
+        #expect(first.first?.sessionNames == ["Current", sharedName, sharedName])
 
         let withTotal = try query.searchGlobally(try PhotoQuery(
             criteria: emptyGroup(), sessionId: "s", sortBy: "rating", limit: 1))
         #expect(withTotal == PhotoSearchResult(photos: first, total: all.count))
+
+        // 第一次读取时缓存为空，填充后同一查询对象必须使用真实评分。
+        try queryInsertCache(db, photoId: "z-local", sessionId: "s", rating: 5)
+        let rated = try query.searchGlobally(PhotoQuery(
+            criteria: emptyGroup(), sessionId: "s", sortBy: "rating", limit: 1))
+        #expect(rated.photos.map(\.photoId) == ["z-local"] && rated.total == 2)
     }
 
     @Test("搜索和全选保留历史 NULL 文本主键的计数语义")
@@ -305,16 +315,47 @@ struct PhotoFilterQueryBoundaryTests {
                    (NULL, 's', '/unknown.jpg', NULL, 'unknown.jpg', '2026-01-01', '2026-01-01')
             """).run([])
         try queryInsertPhoto(db, id: "with-id", sessionId: "s")
+        try queryInsertPhoto(db, id: "", sessionId: "s", filepath: "/empty.nef")
 
         let query = PhotoFilterQuery(connection: db)
         let criteria = emptyGroup()
         let previous = try query.filterGlobally(criteria: criteria, limit: 10)
         let total = try query.countGlobally(criteria: criteria)
+        #expect(total == 2 && previous.map(\.photoId) == ["with-id"])
         #expect(try query.searchGlobally(PhotoQuery(criteria: criteria, limit: 10)) ==
             PhotoSearchResult(photos: previous, total: total))
         let selection = try query.selectGlobally(criteria: criteria, sessionId: "s", limit: 10)
         #expect(selection.ids == ["with-id"])
         #expect(selection.truncated)
+
+        // 缺 ID 的 RAW 不能占用名额，也不能盖过同组有效 JPEG。纯 NULL 的键不计入资产数。
+        let first = try query.selectGlobally(criteria: criteria, sessionId: "s", limit: 1)
+        #expect(first.ids == selection.ids && first.truncated)
+        try db.exec("UPDATE photos SET asset_id = 'pair' WHERE id = ''")
+        try queryInsertPhoto(db, id: "jpg", sessionId: "s", assetId: "pair")
+        try queryInsertCache(db, photoId: "jpg", sessionId: "s", label: "Red")
+        let labels = try FacetQuery(connection: db).buckets(sessionId: "s", criteria: criteria, dimension: .label)
+        #expect(labels == [FacetBucket(value: "Red", count: 1)])
+        let repo = PhotoRepo(connection: db)
+        let expected = ["with-id", "jpg"]
+        let search = try query.searchGlobally(PhotoQuery(criteria: criteria, sessionId: "s"))
+        let all = try query.selectGlobally(criteria: criteria, sessionId: "s", limit: 2)
+        #expect(search.total == expected.count && search.photos.map(\.photoId) == expected)
+        #expect(all.ids == expected && !all.truncated)
+        #expect(try repo.countAssetsBySession(sessionId: "s") == expected.count)
+        for filter in [criteria, group(rule("filename", .contains, .string(".jpg")))] {
+            let page = try repo.galleryPage(PhotoPageQuery(sessionId: "s", criteria: filter))
+            let selected = try repo.gallerySelection(sessionId: "s", criteria: filter, expandVariants: true, limit: 2)
+            #expect(page.rows.map(\.id) == expected)
+            #expect(page.rows.map(\.id) == selected.ids)
+        }
+        let raw = group(rule("filename", .contains, .string(".nef")))
+        let page = try repo.galleryPage(PhotoPageQuery(sessionId: "s", criteria: raw))
+        #expect(page.rows.isEmpty && page.cursor == nil)
+        #expect(try query.filterPhotos(sessionId: "s", criteria: raw).isEmpty)
+        #expect(try query.countPhotos(sessionId: "s", criteria: raw) == 0)
+        let anchor = try repo.galleryPage(PhotoPageQuery(sessionId: "s", startAtFilepath: "/raw.nef"))
+        #expect(anchor.rows.isEmpty && anchor.cursor == nil)
     }
 
     @Test("图库查询和全选从可见且匹配的变体中选择最早的 RAW")

@@ -205,11 +205,13 @@ struct FilterEngineTests {
     // TS: keywords eq —— 集合相等（无序）。
     @Test func keywordsEqIgnoresOrder() throws {
         let harness = try makeHarness()
-        let ids = try harness.engine.filterPhotos(
-            sessionId: harness.sessionId,
-            criteria: group(rule("keywords", .eq, .array([.string("bw"), .string("travel")])))
-        ).map(\.id)
-        #expect(ids == ["p1"])
+        for terms in [["bw", "travel"], ["travel", "bw"]] {
+            let ids = try harness.engine.filterPhotos(
+                sessionId: harness.sessionId,
+                criteria: group(rule("keywords", .eq, .array(terms.map(JSONValue.string))))
+            ).map(\.id)
+            #expect(ids == ["p1"])
+        }
     }
 
     // TS: keywords exists —— 非空数组。
@@ -289,6 +291,26 @@ struct FilterEngineTests {
         )
         // asset-1 两变体都命中：代表行必须是 RAW（rowid 更大也优先）。
         #expect(both.map(\.photoId) == ["v-raw"])
+    }
+
+    @Test("空资产号与旧前缀不合并独立照片，分析与图库代表行一致")
+    func logicalAssetKeysMatchSearch() throws {
+        let db = try makeTestDB()
+        try queryInsertSession(db, id: "s")
+        for id in ["", "photo:single", "linked"] { try queryInsertAsset(db, id: id) }
+        try queryInsertPhoto(db, id: "blank-1", sessionId: "s", assetId: "")
+        try queryInsertPhoto(db, id: "blank-2", sessionId: "s", assetId: "")
+        try queryInsertPhoto(db, id: "single", sessionId: "s")
+        try queryInsertPhoto(db, id: "prefixed", sessionId: "s", assetId: "photo:single")
+        try queryInsertPhoto(db, id: "linked", sessionId: "s", filepath: "/standalone.nef")
+        try queryInsertPhoto(db, id: "raw", sessionId: "s", filepath: "/linked.nef", assetId: "linked")
+
+        let repo = PhotoRepo(connection: db)
+        let analysis = PhotoAssets.collapse(try repo.getBySessionProjection(sessionId: "s"))
+        let library = try FilterEngine(connection: db).filterGlobally(
+            criteria: FilterGroup(logic: .and, conditions: []))
+        #expect(library.map(\.photoId) == ["blank-1", "blank-2", "single", "prefixed", "raw"])
+        #expect(analysis.map(\.id) == library.map(\.photoId))
     }
 
     // §4.2 终审：RAW 清单只有一份（AssetRepo.rawExtensions），PhotoRepo 与

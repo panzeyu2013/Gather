@@ -13,9 +13,6 @@
 import Foundation
 import os
 import Testing
-import CoreGraphics
-import ImageIO
-import UniformTypeIdentifiers
 import GatherApplication
 import GatherDelivery
 import GatherPersistence
@@ -25,35 +22,9 @@ import GatherTestSupport
 
 // MARK: - 夹具
 
-private func sessionFixtureJPEG(iptc: [String: Any]? = nil) throws -> Data {
-    let width = 48
-    let height = 32
-    let context = try #require(CGContext(
-        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-        space: CGColorSpaceCreateDeviceRGB(),
-        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
-    for y in 0..<height {
-        for x in 0..<width {
-            context.setFillColor(
-                red: CGFloat(x) / CGFloat(width), green: CGFloat(y) / CGFloat(height),
-                blue: 0.4, alpha: 1)
-            context.fill(CGRect(x: x, y: y, width: 1, height: 1))
-        }
-    }
-    let image = try #require(context.makeImage())
-    let data = NSMutableData()
-    let destination = try #require(CGImageDestinationCreateWithData(
-        data, UTType.jpeg.identifier as CFString, 1, nil))
-    var properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.9]
-    if let iptc { properties[kCGImagePropertyIPTCDictionary] = iptc }
-    CGImageDestinationAddImage(destination, image, properties as CFDictionary)
-    #expect(CGImageDestinationFinalize(destination))
-    return data as Data
-}
-
 /// 小 JPEG + 尾部填充 = 指定大小的合成文件（scan 段足够大，用来量读放大）。
 private func paddedJPEG(bytes: Int, iptc: [String: Any]? = nil) throws -> Data {
-    let base = try sessionFixtureJPEG(iptc: iptc)
+    let base = try metadataFixtureJPEG(iptc: iptc)
     #expect(base.count < bytes)
     var padded = base
     padded.append(Data(repeating: 0x5A, count: bytes - base.count))
@@ -69,31 +40,6 @@ private func writeFixture(_ data: Data, name: String, in directory: URL) throws 
     let path = directory.appendingPathComponent(name).path
     try data.write(to: URL(fileURLWithPath: path))
     return path
-}
-
-/// 构造一个 APP13（Photoshop IRB）段。
-private func makeSessionAPP13(_ resources: [(UInt16, Data)]) -> Data {
-    var payload = Data("Photoshop 3.0\0".utf8)
-    for (id, data) in resources {
-        payload.append(contentsOf: [0x38, 0x42, 0x49, 0x4D])  // 8BIM
-        payload.append(UInt8((id >> 8) & 0xFF))
-        payload.append(UInt8(id & 0xFF))
-        payload.append(0)  // Pascal 名长度 0
-        payload.append(0)  // 奇数补齐
-        let size = data.count
-        payload.append(contentsOf: [
-            UInt8((size >> 24) & 0xFF), UInt8((size >> 16) & 0xFF),
-            UInt8((size >> 8) & 0xFF), UInt8(size & 0xFF),
-        ])
-        payload.append(data)
-        if size % 2 == 1 { payload.append(0) }
-    }
-    var segment = Data([0xFF, 0xED])
-    let length = payload.count + 2
-    segment.append(UInt8((length >> 8) & 0xFF))
-    segment.append(UInt8(length & 0xFF))
-    segment.append(payload)
-    return segment
 }
 
 /// 构造一个 XMP APP1 段（测试里手工播种 lr:hierarchicalSubject 之类写侧不产出的字段）。
@@ -112,30 +58,6 @@ private func injectSessionAPP1(_ segment: Data, into data: Data) -> Data {
     var out = Data([0xFF, 0xD8])
     out.append(segment)
     out.append(data.dropFirst(2))
-    return out
-}
-
-/// 把 segment 插到第一个 APP13 之后（没有 APP13 时插到 SOI 之后）。
-private func injectSessionAPP13(_ segment: Data, into data: Data) throws -> Data {
-    let bytes = [UInt8](data)
-    var index = 2
-    while index + 3 < bytes.count {
-        guard bytes[index] == 0xFF else { break }
-        let marker = bytes[index + 1]
-        if marker == 0xDA { break }
-        let length = Int(bytes[index + 2]) << 8 | Int(bytes[index + 3])
-        let end = index + 2 + length
-        if marker == 0xED {
-            var out = Data(bytes[0..<end])
-            out.append(segment)
-            out.append(contentsOf: bytes[end...])
-            return out
-        }
-        index = end
-    }
-    var out = Data(bytes[0..<2])
-    out.append(segment)
-    out.append(contentsOf: bytes[2...])
     return out
 }
 
@@ -192,7 +114,7 @@ struct EmbeddedRewriteSessionTests {
 
         #expect(Double(totalBytes) <= 2.1 * Double(fileSize),
                 "总读取 \(totalBytes) 超过 2.1×(\(fileSize))")
-        #expect(after.scanDigest == before.scanDigest, "扫描段必须逐字节不变")
+        #expect(after.scan == before.scan, "扫描段必须逐字节不变")
         #expect(report.scanDigest == before.scanDigest)
         #expect(report.bytesBefore == Int64(fileSize))
         #expect(report.bytesAfter == Int64(after.scanOffset) + Int64(after.scan.count))
@@ -205,7 +127,7 @@ struct EmbeddedRewriteSessionTests {
     func keepsNonEditedSegmentsByteIdentical() async throws {
         let directory = try makeSessionDirectory("segments")
         defer { removeQuietly(directory) }
-        let original = try sessionFixtureJPEG(iptc: ["Keywords": ["a"], "City": "Shanghai"])
+        let original = try metadataFixtureJPEG(iptc: ["Keywords": ["a"], "City": "Shanghai"])
         let path = try writeFixture(original, name: "IMG_0002.jpg", in: directory)
         let before = try JPEGDocument(data: original)
 
@@ -224,7 +146,7 @@ struct EmbeddedRewriteSessionTests {
     func attributesRoundTrip() async throws {
         let directory = try makeSessionDirectory("roundtrip")
         defer { removeQuietly(directory) }
-        let original = try sessionFixtureJPEG(iptc: ["Keywords": ["old"], "City": "Shanghai"])
+        let original = try metadataFixtureJPEG(iptc: ["Keywords": ["old"], "City": "Shanghai"])
         let path = try writeFixture(original, name: "IMG_0003.jpg", in: directory)
 
         var descriptive = DescriptiveMetadata()
@@ -278,15 +200,17 @@ struct EmbeddedRewriteSessionTests {
     func preservesMultipleAPP13Resources() async throws {
         let directory = try makeSessionDirectory("app13")
         defer { removeQuietly(directory) }
-        let base = try sessionFixtureJPEG(iptc: ["Keywords": ["old"]])
-        let extra = makeSessionAPP13([
+        let base = try metadataFixtureJPEG(iptc: ["Keywords": ["old"]])
+        let extra = makeAPP13([
             (0x0425, Data(repeating: 0xAA, count: 32)),
             (0x0409, Data([0x01, 0x02, 0x03])),
         ])
-        let original = try injectSessionAPP13(extra, into: base)
+        let original = try injectAPP13(extra, into: base)
         let path = try writeFixture(original, name: "IMG_0004.jpg", in: directory)
         let before = try JPEGDocument(data: original)
         #expect(before.photoshopIRBPayloads.count == 2, "夹具必须有两个 APP13")
+        let expected = try before.photoshopIRBPayloads.flatMap(PhotoshopIRBList.parse)
+            .filter { $0.resourceID != PhotoshopIRB.iptcNAA }
 
         let session = try #require(EmbeddedJPEGSession.open(
             photoPath: path, chunkBytes: 1 << 20, hooks: .init()))
@@ -296,30 +220,20 @@ struct EmbeddedRewriteSessionTests {
             keywords: ["old"], descriptive: descriptive))
 
         let after = try JPEGDocument(data: Data(contentsOf: URL(fileURLWithPath: path)))
-        var resources: [PhotoshopIRB] = []
-        for payload in after.photoshopIRBPayloads {
-            resources.append(contentsOf: try PhotoshopIRBList.parse(payload))
-        }
-        #expect(resources.contains { $0.resourceID == PhotoshopIRB.iptcNAA })
-        #expect(resources.contains { $0.resourceID == 0x0425 })
-        #expect(resources.contains { $0.resourceID == 0x0409 })
-        // ImageIO 自己会写一个 0x0425（Caption digest，16 字节），所以按"注入的资源还在"断言。
-        let nonIIM = resources.filter { $0.resourceID != PhotoshopIRB.iptcNAA }
-        #expect(nonIIM.contains { $0.resourceID == 0x0425 && $0.data == Data(repeating: 0xAA, count: 32) })
-        #expect(nonIIM.contains { $0.resourceID == 0x0409 && $0.data == Data([0x01, 0x02, 0x03]) })
-        #expect(nonIIM.count == 3, "ImageIO 的 16 字节 0x0425 + 注入的 0x0425 + 0x0409 之外的资源不得丢失或新增")
-        let iimResource = resources.first { $0.resourceID == PhotoshopIRB.iptcNAA }
-        let iim = iimResource.flatMap { resource in
-            doOrNil { try IPTCIIM.parse(resource.data) }
-        }
-        #expect(iim?.values(for: .caption) == ["新标题"])
+        let resources = try after.photoshopIRBPayloads.flatMap(PhotoshopIRBList.parse)
+        // 对照真实输入。ImageIO 可能额外生成 Caption digest，资源名、顺序和内容都要保留。
+        #expect(resources.filter { $0.resourceID != PhotoshopIRB.iptcNAA } == expected)
+        let iimResources = resources.filter { $0.resourceID == PhotoshopIRB.iptcNAA }
+        try #require(iimResources.count == 1)
+        let iim = try IPTCIIM.parse(iimResources[0].data)
+        #expect(iim.values(for: .caption) == ["新标题"])
     }
 
     @Test("替换前失败：原文件一个字节不变，临时文件被删")
     func failureBeforeInstallLeavesOriginalUntouched() async throws {
         let directory = try makeSessionDirectory("crash-install")
         defer { removeQuietly(directory) }
-        let original = try sessionFixtureJPEG(iptc: ["Keywords": ["old"]])
+        let original = try metadataFixtureJPEG(iptc: ["Keywords": ["old"]])
         let path = try writeFixture(original, name: "IMG_0005.jpg", in: directory)
 
         let hooks = EmbeddedJPEGSessionHooks(beforeInstall: { throw InjectedFailure() })
@@ -337,7 +251,7 @@ struct EmbeddedRewriteSessionTests {
     func failureDuringVerificationLeavesOriginalUntouched() async throws {
         let directory = try makeSessionDirectory("crash-verify")
         defer { removeQuietly(directory) }
-        let original = try sessionFixtureJPEG()
+        let original = try metadataFixtureJPEG()
         let path = try writeFixture(original, name: "IMG_0006.jpg", in: directory)
 
         let hooks = EmbeddedJPEGSessionHooks(beforeVerification: { throw InjectedFailure() })
@@ -354,7 +268,7 @@ struct EmbeddedRewriteSessionTests {
     func headerBackupMatchesOriginalHeader() async throws {
         let directory = try makeSessionDirectory("backup")
         defer { removeQuietly(directory) }
-        let original = try sessionFixtureJPEG(iptc: ["Keywords": ["old"]])
+        let original = try metadataFixtureJPEG(iptc: ["Keywords": ["old"]])
         let path = try writeFixture(original, name: "IMG_0007.jpg", in: directory)
         let before = try JPEGDocument(data: original)
 
@@ -395,7 +309,7 @@ struct EmbeddedRewriteSessionTests {
           </rdf:RDF>
         </x:xmpmeta>
         """
-        let original = try injectSessionAPP1(makeXMPAPP1(packet), into: sessionFixtureJPEG())
+        let original = try injectSessionAPP1(makeXMPAPP1(packet), into: metadataFixtureJPEG())
         let path = try writeFixture(original, name: "IMG_0012.jpg", in: directory)
         let session = try #require(EmbeddedJPEGSession.open(
             photoPath: path, chunkBytes: 1 << 20, hooks: .init()))
@@ -407,7 +321,7 @@ struct EmbeddedRewriteSessionTests {
     func sessionIsSingleUse() async throws {
         let directory = try makeSessionDirectory("single-use")
         defer { removeQuietly(directory) }
-        let original = try sessionFixtureJPEG()
+        let original = try metadataFixtureJPEG()
         let path = try writeFixture(original, name: "IMG_0008.jpg", in: directory)
         let session = try #require(EmbeddedJPEGSession.open(
             photoPath: path, chunkBytes: 1 << 20, hooks: .init()))
@@ -425,7 +339,7 @@ struct EmbeddedRewriteSessionTests {
     func factoryFallsBackWhenNotEligible() async throws {
         let directory = try makeSessionDirectory("factory")
         defer { removeQuietly(directory) }
-        let original = try sessionFixtureJPEG()
+        let original = try metadataFixtureJPEG()
         let path = try writeFixture(original, name: "IMG_0009.jpg", in: directory)
         let rawPath = directory.appendingPathComponent("IMG_0009.dng").path
         try Data([0x00]).write(to: URL(fileURLWithPath: rawPath))
@@ -446,8 +360,12 @@ struct EmbeddedRewriteSessionTests {
         #expect(try await disabled.open(photoPath: other) == nil, "embedded_fast_path=0 不得走快路径")
     }
 
-    @Test("端到端：WritebackService 走会话快路径（写入成功、指纹/备份/属性一致）")
-    func writebackServiceUsesSessionPath() async throws {
+    enum RouteChange: CaseIterable, Sendable {
+        case none, newSidecar, removedSidecar, duringCommit
+    }
+
+    @Test("端到端：内嵌写回只提交到预览选定的目标", arguments: RouteChange.allCases)
+    func writebackServiceUsesSessionPath(change: RouteChange) async throws {
         let db = try makeTestDB()
         let directory = try makeSessionDirectory("service")
         defer {
@@ -456,13 +374,16 @@ struct EmbeddedRewriteSessionTests {
         }
         let sessionId = "s-embedded-session"
         try insertSession(db, sessionId)
-        let fileSize = 5 * 1024 * 1024
+        let fileSize = change == .none ? 5 * 1024 * 1024 : 32 * 1024
         let original = try paddedJPEG(
             bytes: fileSize, iptc: ["Keywords": ["old"], "City": "Shanghai"])
         let path = try writeFixture(original, name: "IMG_0100.jpg", in: directory)
         try insertPhoto(db, id: "p-embedded-1", sessionId: sessionId, filepath: path)
         let sidecar = SidecarXMPProvider.resolveSidecarPath(path)
         #expect(!FileManager.default.fileExists(atPath: sidecar), "夹具不应带 sidecar")
+        let xmp = URL(fileURLWithPath: sidecar)
+        let external = Data("<external/>".utf8)
+        if change == .removedSidecar { try external.write(to: xmp) }
 
         // 生产同构：写目标由 router 解析；工厂只在 embedded 目标上接管。
         let router = MetadataWriteRouter(modeProvider: { "auto" })
@@ -472,7 +393,9 @@ struct EmbeddedRewriteSessionTests {
         let counter = ReadCounter()
         let factory = EmbeddedJPEGSessionFactory(
             isEmbeddedTarget: { router.target(for: $0).kind == .embedded },
-            hooks: EmbeddedJPEGSessionHooks(onReadBytes: { counter.add($0) }))
+            hooks: EmbeddedJPEGSessionHooks(onReadBytes: { counter.add($0) }, beforeInstall: {
+                if change == .duringCommit { try external.write(to: xmp) }
+            }))
         let service = WritebackService(
             deliveryRepo: DeliveryRepo(connection: db),
             xmp: router,
@@ -487,17 +410,35 @@ struct EmbeddedRewriteSessionTests {
         let preview = try await service.preview(
             sessionId: sessionId, module: "similarity",
             keywordAdditions: ["p-embedded-1": ["hero", "婚礼"]])
+        if change == .newSidecar { try external.write(to: xmp) }
+        if change == .removedSidecar { try FileManager.default.removeItem(at: xmp) }
         let result = try await service.execute(
             sessionId: sessionId, module: "similarity", items: preview.items)
+        if change != .none {
+            #expect(result.written == 0)
+            #expect(result.failed == 1)
+            #expect(result.errors.contains { $0.contains("XMP_EXTERNAL_EDIT_CONFLICT") })
+            #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == original)
+            if change == .removedSidecar {
+                #expect(!FileManager.default.fileExists(atPath: sidecar))
+            } else {
+                #expect(try Data(contentsOf: xmp) == external)
+            }
+            return
+        }
         #expect(result.failed == 0, "写回不得失败：\(result.errors)")
         #expect(result.written == 1)
+        #expect(counter.value >= fileSize, "必须实际走会话快路径")
         #expect(Double(counter.value) <= 2.1 * Double(fileSize),
                 "服务层一次写回的总读取 \(counter.value) 超过 2.1×(\(fileSize))")
         #expect(!FileManager.default.fileExists(atPath: sidecar), "内嵌写回不得创建 sidecar")
 
-        let after = try #require(EmbeddedJPEGSession.open(
-            photoPath: path, chunkBytes: 1 << 20, hooks: .init()))
-        #expect(after.attributes.keywords == ["old", "hero", "婚礼"],
+        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+        defer { closeQuietly(handle) }
+        let header = try JPEGSegmentScanner.readHeader(from: handle).scanner
+        try header.finish()
+        let after = try #require(XMPPacketReader.attributes(segments: header.segments))
+        #expect(after.keywords == ["old", "hero", "婚礼"],
                 "关键词按盘上现状合并（不得丢外部词）")
 
         let row = try #require(try DeliveryRepo(connection: db).get(path))
@@ -513,7 +454,7 @@ struct EmbeddedRewriteSessionTests {
     func factoryRespectsTargetKind() async throws {
         let directory = try makeSessionDirectory("factory-kind")
         defer { removeQuietly(directory) }
-        let original = try sessionFixtureJPEG()
+        let original = try metadataFixtureJPEG()
         let path = try writeFixture(original, name: "IMG_0011.jpg", in: directory)
         let factory = EmbeddedJPEGSessionFactory(isEmbeddedTarget: { _ in false })
         #expect(try await factory.open(photoPath: path) == nil)
@@ -527,13 +468,5 @@ private func removeQuietly(_ url: URL) {
         try FileManager.default.removeItem(at: url)
     } catch {
         // 临时目录清理失败不影响断言（App 的临时目录会被系统回收）。
-    }
-}
-
-private func doOrNil<T>(_ body: () throws -> T) -> T? {
-    do {
-        return try body()
-    } catch {
-        return nil
     }
 }

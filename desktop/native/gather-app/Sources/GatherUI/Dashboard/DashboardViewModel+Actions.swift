@@ -64,7 +64,6 @@ extension DashboardViewModel {
             // 导入会触发自动初审，Dashboard 建库这条主路径一直漏掉。钩子只调度、
             // 不等待，失败由 Host 侧收敛（不影响建库结果）。
             AITriageUIBridge.notifySessionCreated(session.id)
-            lastFullRefreshAt = .distantPast
             await refreshAll()
             return session
         } catch {
@@ -137,7 +136,6 @@ extension DashboardViewModel {
             )
             // Wave5 batch2：C1 新建工作区分支同样接自动初审（与本地目录一致）。
             AITriageUIBridge.notifySessionCreated(outcome.session.id)
-            lastFullRefreshAt = .distantPast
             await refreshAll()
             return outcome.session
         } catch {
@@ -182,7 +180,6 @@ extension DashboardViewModel {
         guard !sessionIds.isEmpty else { return true }
         do {
             try await provider.deleteSessions(sessionIds, confirmed: confirmed)
-            lastFullRefreshAt = .distantPast
             await refreshAll()
             // 生产实现（LiveSessionAPI）批量删除是单事务：成功 = 全部落库删除，
             // 故成功时逐 id 交接。

@@ -496,7 +496,7 @@ grep -rn 'class LockedBox\|class AsyncGate' --include=*.swift desktop/native/*/T
 - DebugLaunchOptions（58 行）/ 预览脚手架（12 文件/2,210 行）：DEBUG-only，仍服务 V6 截图验收与 14 个 #Preview；删除会跌破 preview 门禁。#13 起拆成两处：`GatherUI/PreviewSupport`（5 文件/793 行，依赖视图与 VM）+ `GatherPreviewData`（7 文件/1,417 行，只依赖 GatherProtocol）——行数没降，但 1,417 行不再属于生产 UI 模块。
 - 测试接缝：DeliveryStateMachine.isConfirmReady/shouldReopenForInput、ProofFeedbackRow.isApplied、StackFoldIndex.expandedPhotoIds、KeywordPath.ancestors/topSegment、C1RoundTripCoordinator.flushPendingReloads、DeliveryRepo.mark*ForTesting、Database.isInMemory/rawHandle；保留为行为规格或 @testable 隔离，删除收益为负。
 - Curation 的 fromLightroom/focusedFraction/synchronizedZoom：裁剪/AF/对照几何的唯一实现，虽当前仅测试调用，先保留待接线评估（不是一次性调试代码）。
-- 工具：scripts/find-unused-symbols.swift（本轮仍在用）、`scripts/test.sh --clean-temp`（手工残留清理；原 scripts/clean-test-temp.sh 已并入并删除）、scripts/validation/CullingPaging100kPerfTests.swift（V5 100k 证据，保留待 V5 收口）。
+- 工具：scripts/find-unused-symbols.swift（本轮仍在用）、`scripts/test.sh --clean-temp`（手工残留清理）。V5 的 10 万资产验收已并入 Core 的 `CullingPagingPerfTests`，通过 `GATHER_CULLING_PERF=100k` 运行。
 
 **实测（2026-10-31，worktree clean）**
 

@@ -126,6 +126,30 @@ struct JPEGSegmentScanner {
     private var bufferBase: Int64 = 0
     private var sawSOI = false
 
+    /// 到达 SOS 后保留已读的扫描段前缀，恢复时从原句柄继续，不用重读。
+    /// 只读 XMP 的调用端也接受不带 SOS 的头部，备份与恢复另用 finish 要求完整原片。
+    static func readHeader(
+        from handle: FileHandle, limit: Int64 = .max
+    ) throws -> (bytes: Data, scanner: Self) {
+        var scanner = Self()
+        var bytes = Data()
+        while Int64(bytes.count) < limit {
+            let count = Int(min(limit - Int64(bytes.count), 64 * 1024))
+            guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else { break }
+            if try scanner.feed(chunk) {
+                bytes.append(chunk)
+                bytes.removeLast(scanner.scanRemainder.count)
+                break
+            }
+            bytes.append(chunk)
+        }
+        return (bytes, scanner)
+    }
+
+    var isCompleteHeader: Bool {
+        sawSOI && !segments.isEmpty && scanOffset == nil && buffer.isEmpty
+    }
+
     /// 喂入下一块（严格顺序）。返回 true 表示已到达 SOS，此后不得再喂。
     mutating func feed(_ chunk: Data) throws -> Bool {
         if scanOffset != nil { return true }
@@ -172,7 +196,7 @@ struct JPEGSegmentScanner {
                 // SOS：其后全部是熵编码数据。没有 EOI 也算合法（读侧只要求能解码），
                 // 但绝不截断或重排这部分字节。
                 let start = absolute(cursor)
-                let remainder = Data(buffer[cursor...])
+                let remainder = buffer[cursor...]
                 scanOffset = start
                 scanRemainder = remainder
                 buffer = Data()
@@ -299,12 +323,11 @@ enum JPEGHeaderWriter {
                 case .remove:
                     break
                 case .replace(let packet):
-                    // 多个 XMP 段（非标准但真实存在）只保留第一个替换结果，
-                    // 否则会写出重复包体（读侧取第一个，语义未定义）。
-                    if !emittedXMP {
-                        try appendSegment(marker: 0xE1, payload: JPEGSegment.xmpIdentifier + packet)
-                        emittedXMP = true
+                    guard !emittedXMP else {
+                        throw EmbeddedJPEGError.layoutUnsupported("multiple primary XMP packets")
                     }
+                    try appendSegment(marker: 0xE1, payload: JPEGSegment.xmpIdentifier + packet)
+                    emittedXMP = true
                 }
                 continue
             }
@@ -366,7 +389,7 @@ struct JPEGDocument {
     var scanDigest: String {
         // 大块（scan 可达 MB 级）直接用 CryptoKit：与 FileHasher.sha256Hex 同算法同输出，
         // 不为一行哈希引入跨模块 import（也避免裸 SHA256 类型歧义）。
-        CryptoKit.SHA256.hash(data: scan).map { String(format: "%02x", $0) }.joined()
+        jpegDigestHex(CryptoKit.SHA256.hash(data: scan))
     }
 
     /// 重建整份文件（头部 + scan）。未编辑的段逐字节保留。

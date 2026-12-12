@@ -20,8 +20,32 @@ set -euo pipefail
 # test.sh 只加载此入口的批次执行函数。无日志/超时选项时继续直接输出，
 # 指定选项时同一轮所有批次共用日志，首批截断旧内容，后续追加。
 TEST_RUN_LOG=""
+# 只校验本批次的输出。已实时显示整批输出时，无需重印基准和跳过项。
+check_full_batch() {
+    awk -v details="$1" '
+        /^➜ (Test|Suite) .* skipped[.:]/ { skipped = 1; if (details) print }
+        /Test run with [1-9][0-9]* tests? .*passed/ { passed = 1 }
+        details && /^(PERF |REAL_PHOTO )/ { print }
+        END {
+            if (skipped || !passed) {
+                print "::error::全量验证出现跳过项或缺少测试成功汇总"
+                exit 1
+            }
+        }
+    '
+}
+
+# awk 直接从管道读时可能缓冲进度。tee 即时转发，成功后再校验；
+# 子 shell 的清理不覆盖外层并行包的 EXIT 处理。
+run_full_batch_live() (
+    local output
+    output="$(mktemp "${TMPDIR:-/tmp}/.gather-tests.XXXXXX")"
+    trap 'rm -f "$output"' EXIT
+    "$@" 2>&1 | tee "$output" && check_full_batch 0 <"$output"
+)
+
 run_swift_batch() {
-    local package="$1" arg timeout start wall test_s build
+    local package="$1" arg timeout start wall test_s build prior_bytes=0
     shift
     local -a cmd=(swift test --package-path "$package" --explicit-target-dependency-import-check error)
     # Swift Testing 6.2 会忽略带等号的过滤参数。两种写法统一传两个参数。
@@ -47,7 +71,11 @@ run_swift_batch() {
         return
     fi
     if [ -z "$timeout" ]; then
-        "${cmd[@]}"
+        if [ "${GATHER_FULL_TESTS:-0}" = 1 ]; then
+            run_full_batch_live "${cmd[@]}"
+        else
+            "${cmd[@]}"
+        fi
         return
     fi
 
@@ -59,15 +87,18 @@ run_swift_batch() {
         : >"$TEST_RUN_LOG"
     else
         printf '\n===== %s =====\n' "${package##*/}" >>"$TEST_RUN_LOG"
+        # 同一文件追加多批时，前一批的摘要不能掩盖本批零测试或缺失的摘要。
+        prior_bytes="$(wc -c <"$TEST_RUN_LOG")"
     fi
+    local -a batch_log=(tail -c "+$((prior_bytes + 1))" "$TEST_RUN_LOG")
     echo "== ${package##*/} tests（日志：${TEST_RUN_LOG}；看门狗：${timeout}s）"
     start=$SECONDS
     if ! "${cmd[@]}" >>"$TEST_RUN_LOG" 2>&1; then
         echo "::error::${package##*/} tests failed or timed out（日志：${TEST_RUN_LOG}）"
         echo "=== failures ==="
-        grep -nE '✘|recorded an issue|^error:' "$TEST_RUN_LOG" | head -40 || true
+        "${batch_log[@]}" | grep -nE '✘|recorded an issue|^error:' | head -40 || true
         echo "=== tail ==="
-        tail -120 "$TEST_RUN_LOG"
+        "${batch_log[@]}" | tail -120
         exit 1
     fi
     # CI 每包只执行一个批次，wall 减去最后一条测试汇总的耗时可估算构建段。
@@ -88,14 +119,9 @@ run_swift_batch() {
             }
         ' "$TEST_RUN_LOG"
     fi
-    tail -20 "$TEST_RUN_LOG"
+    "${batch_log[@]}" | tail -20
     if [ "${GATHER_FULL_TESTS:-0}" = 1 ]; then
-        grep -E '^(PERF |REAL_PHOTO )' "$TEST_RUN_LOG" || true
-        if grep -E '^➜ (Test|Suite) .* skipped[.:]' "$TEST_RUN_LOG" ||
-           ! grep -Eq 'Test run with [1-9][0-9]* tests? .*passed' "$TEST_RUN_LOG"; then
-            echo "::error::全量验证出现跳过项或缺少测试成功汇总"
-            exit 1
-        fi
+        "${batch_log[@]}" | check_full_batch 1
     fi
 }
 

@@ -8,9 +8,7 @@
 
 import Foundation
 import Testing
-@testable import GatherApplication
-@testable import GatherProtocol
-@testable import GatherAnalysis
+import GatherAnalysis
 
 struct DHashReconciliationTests {
     @Test func fixtureMatchesTSGeneratorOutput() throws {

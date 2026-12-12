@@ -6,7 +6,6 @@
 
 import Foundation
 import Testing
-import GatherApplication
 import GatherProtocol
 @testable import GatherMetadataIO
 

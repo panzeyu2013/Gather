@@ -14,32 +14,11 @@ import GatherProtocol
 struct StreamingClusteringEquivalenceTests {
     // MARK: - 确定性数据
 
-    private struct Random {
-        private var state: UInt64
-
-        init(seed: UInt64) { state = seed }
-
-        mutating func next() -> UInt64 {
-            state &+= 0x9E37_79B9_7F4A_7C15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-            return z ^ (z >> 31)
-        }
-
-        mutating func int(_ bound: Int) -> Int { Int(next() % UInt64(max(1, bound))) }
-    }
-
-    private static func hex(_ value: UInt64) -> String {
-        let raw = String(value, radix: 16)
-        return String(repeating: "0", count: max(0, 16 - raw.count)) + raw
-    }
-
     /// planted 簇：clusters 个中心，每簇 perCluster 个成员（中心上翻 1...6 位）。
     private static func plantedEntries(
         clusters: Int, perCluster: Int, seed: UInt64
     ) -> [HashEntry] {
-        var random = Random(seed: seed)
+        var random = ClusterGraphRandom(seed: seed)
         var centers: [UInt64] = []
         for _ in 0..<clusters { centers.append(random.next()) }
         var entries: [HashEntry] = []
@@ -48,7 +27,7 @@ struct StreamingClusteringEquivalenceTests {
             var value = centers[index % clusters]
             let flips = random.int(6) + 1
             for _ in 0..<flips { value ^= UInt64(1) << UInt64(random.int(64)) }
-            entries.append(HashEntry(photoId: "p\(index)", hash: hex(value)))
+            entries.append(HashEntry(photoId: "p\(index)", hash: graphHex(value)))
         }
         return entries
     }
@@ -87,11 +66,11 @@ struct StreamingClusteringEquivalenceTests {
         for seed in [UInt64(0x1), 0x2, 0x3] {
             let entries = Self.plantedEntries(clusters: 6, perCluster: 30, seed: seed)
             let table = try HashGraphTable(hashes: entries.map { $0.hash })
-            let (degrees, components) = table.streamingSummaries(thresholds: [8]).tiers[0]
+            let tier = table.streamingSummaries(thresholds: [8]).tiers[0]
             let unscoped = StreamingNeighborhoodGraph(
-                table: table, threshold: 8, degrees: degrees)
+                table: table, threshold: 8, degrees: tier.degrees)
             let scoped = StreamingNeighborhoodGraph(
-                table: table, threshold: 8, degrees: degrees, components: components)
+                table: table, threshold: 8, degrees: tier.degrees, components: tier.components)
             #expect(
                 DegreeGatedBFS.components(of: scoped) == DegreeGatedBFS.components(of: unscoped),
                 "分量不一致 seed=\(seed)")
@@ -143,9 +122,15 @@ struct StreamingClusteringEquivalenceTests {
     @Test("streaming 多档共享距离扫描保留输入顺序、重复档和边界阈值")
     func streamingTiersPreserveOrderAndBoundaries() throws {
         let entries = Self.plantedEntries(clusters: 5, perCluster: 24, seed: 0xCAFE)
-        let tiers = [64, 12, 12, 0, 6, -1, 2, 30, 3]
+        let tiers = [64, 12, 12, 0, 6, -1, 2, 30, 3, -4, -3, -2]
+        var progress: [Int] = []
         let shared = try ClusterGraphPipeline.runTiers(
-            entries: entries, thresholds: tiers, minGroupSize: 3, maxBitsetEntries: 0)
+            entries: entries, thresholds: tiers, minGroupSize: 3, maxBitsetEntries: 0
+        ) { done, total in
+            #expect(total == entries.count)
+            progress.append(done)
+        }
+        #expect(progress == [entries.count / 2, entries.count])
         let separate = try tiers.map { tier in
             try ClusterGraphPipeline.run(
                 entries: entries, threshold: tier, minGroupSize: 3).result
@@ -183,9 +168,38 @@ struct StreamingClusteringEquivalenceTests {
         }
     }
 
+    @Test("多个父节点逆序发现同一波成员，提前收齐时仍按下标去重排序")
+    func sharedFrontierFinishesInOrder() throws {
+        let entries = [0, 6, 3, 1, 2, 4].enumerated().map {
+            HashEntry(photoId: String($0.offset), hash: String($0.element))
+        }
+        for limit in [0, 6] {
+            let outcome = try ClusterGraphPipeline.run(
+                entries: entries, threshold: 1, minGroupSize: 3, maxBitsetEntries: limit)
+            #expect(outcome.result.groups == [["0", "3", "4", "5", "1", "2"]])
+            #expect(outcome.state?.groups == [entries.map(\.photoId)])
+        }
+    }
+
+    @Test("稀疏邻接多档与位集的分组和单档落库分量一致")
+    func sparseTiersAndStateMatchBitset() throws {
+        let entries = Self.plantedEntries(clusters: 512, perCluster: 8, seed: 0xA55A)
+        let tiers = [4, 0, 2, -1, 4]
+        let shared = try ClusterGraphPipeline.runTiers(
+            entries: entries, thresholds: tiers, minGroupSize: 3, maxBitsetEntries: 0)
+        let bitset = try ClusterGraphPipeline.runTiers(
+            entries: entries, thresholds: tiers, minGroupSize: 3)
+        #expect(shared == bitset)
+        let streamed = try ClusterGraphPipeline.run(
+            entries: entries, threshold: 4, minGroupSize: 3, maxBitsetEntries: 0)
+        let reference = try ClusterGraphPipeline.run(entries: entries, threshold: 4, minGroupSize: 3)
+        #expect(streamed.state == reference.state)
+        #expect(streamed.result == shared[0])
+    }
+
     @Test("分块候选枚举与逐对汉明距离完全一致")
     func hammingBucketEdgesMatchBruteForce() throws {
-        var random = Random(seed: 0xFA7E)
+        var random = ClusterGraphRandom(seed: 0xFA7E)
         var words = (0..<4_096).map { _ in random.next() }
         let boundaryDistances = [[1, 1, 1, 1], [2, 0, 1, 1], [2, 1, 0, 1], [2, 1, 1, 0]]
         for (index, distances) in boundaryDistances.enumerated() {
@@ -218,7 +232,7 @@ struct StreamingClusteringEquivalenceTests {
 
     @Test("采样遗漏局部密集桶时逐行回退仍只列出每条边一次")
     func hammingBucketCrowdedRowFallback() throws {
-        var random = Random(seed: 0xB0D6E7)
+        var random = ClusterGraphRandom(seed: 0xB0D6E7)
         var words = (0..<4_096).map { _ in random.next() }
         // The index samples every 64th row. Keep those rows unchanged and
         // make a dense cluster between them, larger than the per-row budget.

@@ -166,6 +166,21 @@ private func addCullingDelivery(
 // MARK: - Tests
 
 struct WorkspaceStatusServiceTests {
+    @Test("跨连接注入时，阶段判断使用指定照片仓储的可见性")
+    func stageUsesInjectedPhotoRepository() throws {
+        let harness = try makeHarness()
+        defer { harness.db.close() }
+        let photos = try makeTestDB()
+        defer { photos.close() }
+        try insertSession(photos, harness.sessionId)
+        try addPhoto(photos, harness.sessionId, "other")
+        let service = WorkspaceStatusService(
+            connection: harness.db, sessionRepo: SessionRepo(connection: harness.db),
+            photoRepo: PhotoRepo(connection: photos))
+        #expect(try service.getStatus(sessionId: harness.sessionId)?.stage == .imported)
+        #expect(try harness.service.getStatus(sessionId: harness.sessionId)?.stage == .created)
+    }
+
 
     // MARK: stage derivation（TS: 'WorkspaceStatusService stage derivation'）
 

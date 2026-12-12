@@ -71,7 +71,7 @@ extension RootView {
         // 移出/恢复照片后（sessions.photo_count 已在库里回落）订阅领域事件按需重拉，
         // 否则同一页面里的侧栏数字会一直停在旧值。
         .refreshOnDomainEvents([.culling, .metadata, .library]) {
-            await viewModel.refreshSessions()
+            await viewModel.refreshSessions(includeStatuses: navigation.isDashboard)
         }
         .navigationTitle("Gather")
         .toolbar {

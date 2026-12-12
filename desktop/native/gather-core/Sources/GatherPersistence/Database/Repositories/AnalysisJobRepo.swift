@@ -168,6 +168,51 @@ public final class AnalysisJobRepo {
         return toData(AnalysisJobRow(row: row), includeCheckpoint: includeCheckpoint)
     }
 
+    private static let queueOrder = "priority ASC, updated_at ASC, rowid ASC"
+    // 两个 scope 列均为 NOT NULL。每条语句只取一次活跃会话集合，避免在同会话
+    // 的受阻前缀上反复扫描历史任务。实际领取仍须原子复核。
+    private static let scanAvailable = """
+        (type != 'metadata.scan' OR (scope_type, scope_id) NOT IN (
+            SELECT scope_type, scope_id FROM analysis_jobs
+            WHERE type = 'metadata.scan' AND status IN ('running', 'cancelling')
+        ))
+        """
+
+    /// idx_analysis_jobs_status_priority 顺序即队列顺序。只解码本次拟领取任务的检查点。
+    func queuedHead(types: [AnalysisJobType], excluding ids: Set<String>) throws -> AnalysisJobData? {
+        let placeholders = types.map { _ in "?" }.joined(separator: ",")
+        var values = types.map { DBValue.text($0.rawValue) }
+        var filter = "status = 'queued' AND type IN (\(placeholders)) AND typeof(id) = 'text' AND id <> ''"
+        if types.contains(.metadataScan) { filter += " AND \(Self.scanAvailable)" }
+        if !ids.isEmpty {
+            filter += " AND id NOT IN (SELECT value FROM json_each(?))"
+            values.append(.text(try JSONValue.stringify(.array(ids.map { .string($0) }))))
+        }
+        // TEXT 主键也可能含 NUL 或非法 UTF-8。必须先验证字节能无损往返，避免用
+        // 截断或替换后的 ID 领取另一行。只有遇到坏键才沿队列索引继续向后找。
+        let after = """
+            AND (priority, updated_at, rowid) > (
+                SELECT priority, updated_at, rowid FROM analysis_jobs WHERE rowid = ?
+            )
+            """
+        var cursor: Int64?
+        while true {
+            let sql = """
+                SELECT \(TableColumns.sql(TableColumns.analysisJobs)), rowid, CAST(id AS BLOB)
+                FROM analysis_jobs WHERE \(filter) \(cursor == nil ? "" : after)
+                ORDER BY \(Self.queueOrder) LIMIT 1
+                """
+            let args = cursor.map { values + [.int($0)] } ?? values
+            guard let row = try connection.prepare(sql).get(args) else { return nil }
+            if let id = row[0].textValue, case .blob(let bytes) = row.last,
+               bytes.elementsEqual(id.utf8), !ids.contains(id) {
+                return toData(AnalysisJobRow(row: row))
+            }
+            guard let next = row.dropLast().last?.intValue, next != cursor else { return nil }
+            cursor = next
+        }
+    }
+
     /// 队列读取（唯一排序口径：priority ASC, updated_at ASC, rowid ASC）。
     /// - Parameter includeCheckpoint: 列表展示路径可传 false（B-4/D-1/E-P0-2 性能审计）：
     ///   旧实现每行都 JSONValue.parse 整个 checkpoint_json（导出任务可达 ~1MB），
@@ -178,7 +223,7 @@ public final class AnalysisJobRepo {
         if let status {
             rows = try connection.prepare("""
                 SELECT \(columns) FROM analysis_jobs WHERE status = ?
-                ORDER BY priority ASC, updated_at ASC, rowid ASC
+                ORDER BY \(Self.queueOrder)
                 """).query([.text(status.rawValue)])
         } else {
             // 无状态筛选用于展示（最近更新在前）；队列必须走 status == .queued。
@@ -454,13 +499,7 @@ public final class AnalysisJobRepo {
             SET status = 'running', lease_owner = ?, heartbeat_at = ?, started_at = COALESCE(NULLIF(started_at, ''), ?),
                 attempt_count = attempt_count + 1, updated_at = ?
             WHERE id = ? AND status = 'queued'
-              AND (type != 'metadata.scan' OR NOT EXISTS (
-                SELECT 1 FROM analysis_jobs AS active
-                WHERE active.type = 'metadata.scan'
-                  AND active.scope_type = analysis_jobs.scope_type
-                  AND active.scope_id = analysis_jobs.scope_id
-                  AND active.status IN ('running', 'cancelling')
-              ))
+              AND \(Self.scanAvailable)
           """).run([.text(leaseOwner), .text(now), .text(now), .text(now), .text(id)]) == 1
     }
 
@@ -491,7 +530,7 @@ public final class AnalysisJobRepo {
           """).run(values) == 1
     }
 
-    /// 终态收尾：仅 running/cancelling 且租约匹配；目标状态必须是终态。
+    /// 终态收尾：仅 running/cancelling 且租约匹配。已受理的取消优先于执行器结果。
     public func finish(
         id: String,
         leaseOwner: String,
@@ -501,10 +540,12 @@ public final class AnalysisJobRepo {
         guard terminalAnalysisJobStatuses.contains(status) else {
             throw AnalysisJobRepoError.nonTerminalStatus(status)
         }
+        let source = status == .succeeded || status == .failed
+            ? "status = 'running'" : "status IN ('running', 'cancelling')"
         let now = nowISOString()
         return try connection.prepare("""
             UPDATE analysis_jobs SET status = ?, error_code = ?, error_message = ?, finished_at = ?, updated_at = ?
-            WHERE id = ? AND status IN ('running', 'cancelling') AND lease_owner = ?
+            WHERE id = ? AND \(source) AND lease_owner = ?
           """).run([
             .text(status.rawValue), .text(error?.code ?? ""), .text(error?.message ?? ""),
             .text(now), .text(now), .text(id), .text(leaseOwner),

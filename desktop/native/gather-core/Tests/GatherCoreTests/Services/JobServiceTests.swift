@@ -3,6 +3,8 @@
 // 取消（running/queued/宽限兜底）、心跳（租约丢失 vs SQL 抛错）、自动恢复策略、
 // 清理口径、waitForResult 各路径、停机兜底。
 
+import CSQLite
+import Synchronization
 import Testing
 import Foundation
 import GatherTestSupport
@@ -106,17 +108,16 @@ private final class OrderBox: @unchecked Sendable {
         order.append(scopeId)
     }
 
-    var count: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return order.count
-    }
-
     var value: [String] {
         lock.lock()
         defer { lock.unlock() }
         return order
     }
+}
+
+/// 只计 SQLite 实际交给调用方的结果行。连接为测试独占的内存库。
+private final class JobQueryRows: Sendable {
+    let count = Mutex(0)
 }
 
 /// 计数器（executor 并发峰值）。
@@ -238,16 +239,96 @@ struct JobServiceTests {
         env.service.start()
         defer { Task { await env.service.stop() } }
 
-        // 先占住唯一预算，再排队：低优先级(5) → 高优先级(-1) → 普通(0)。
+        // 先占住唯一预算，排入同一时间的普通任务，再插入紧急任务。
         _ = try env.service.create(env.makeParams(type: .faceAnalyze, scopeId: "low", priority: 5))
-        await waitUntil { order.count == 1 }
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
+        let normal = try (0..<24).map {
+            try env.service.create(env.makeParams(type: .faceAnalyze, scopeId: "normal-\($0)"))
+        }
+        try env.connection.exec("UPDATE analysis_jobs SET updated_at = '2025-01-01' WHERE status = 'queued'")
         _ = try env.service.create(env.makeParams(type: .faceAnalyze, scopeId: "urgent", priority: -1))
-        _ = try env.service.create(env.makeParams(type: .faceAnalyze, scopeId: "normal", priority: 0))
 
         gate.release()
-        await waitUntil(timeoutMs: 2_000) { order.count == 3 }
-        let observed = order.value
-        #expect(observed == ["low", "urgent", "normal"], "priority 越小越先，同优先级 FIFO，实际 \(observed)")
+        let last = try #require(normal.last)
+        let _: Void? = try await env.service.waitForResult(jobId: last.id, timeoutMs: 2_000)
+        #expect(order.value == ["low", "urgent"] + normal.map(\.scopeId))
+    }
+
+    @Test("旧库损坏的主键不能阻塞队列或误领同名任务的租约")
+    func skipsMalformedQueueKeys() async throws {
+        let env = try Env(budget: 1)
+        defer { Task { await env.service.stop() } }
+        try env.connection.exec("""
+            WITH seeds(id, token) AS (VALUES
+                (NULL, 'null'), ('', 'empty'), (X'78', 'blob'),
+                (CAST(X'780079' AS TEXT), 'nul'), (CAST(X'FF' AS TEXT), 'invalid'),
+                ('x', 'first'), (char(65533), 'second'))
+            INSERT INTO analysis_jobs (id, type, scope_type, scope_id, dedupe_key, status, created_at, updated_at)
+            SELECT id, 'checksum.backfill', 'session', token, token, 'queued', '', '' FROM seeds
+            """)
+        let jobs: any JobRepository = env.repo
+        // 先检查队首，避免回归时进入同步 pump 的无限重试。
+        try #require(try jobs.nextQueuedJob(types: [.checksumBackfill], excluding: [])?.scopeId == "first")
+        try #require(try jobs.nextQueuedJob(types: [.checksumBackfill], excluding: ["x"])?.scopeId == "second")
+        try #require(try jobs.nextQueuedJob(types: [.checksumBackfill], excluding: ["x", "\u{FFFD}"]) == nil)
+        env.service.registerExecutor(type: .checksumBackfill) { job, _ in job.scopeId }
+        env.service.start()
+        let first: String? = try await env.service.waitForResult(jobId: "x", timeoutMs: 2_000)
+        let second: String? = try await env.service.waitForResult(jobId: "\u{FFFD}", timeoutMs: 2_000)
+        #expect(first == "first" && second == "second")
+        #expect(try rowCount(env.connection, "SELECT COUNT(*) FROM analysis_jobs WHERE attempt_count = 0") == 5)
+    }
+
+    @Test("跳过无执行器、超预算、同会话互斥及竞争失败的队首，预算释放后重新准入")
+    func admitsPastBlockedQueueHeads() async throws {
+        let env = try Env(budget: 2)
+        let gate = AsyncGate()
+        defer {
+            gate.release()
+            Task { await env.service.stop() }
+        }
+        env.service.registerExecutor(type: .checksumBackfill) { job, _ in
+            if job.scopeId == "hold" { await gate.wait() }
+            return job.scopeId
+        }
+        env.service.registerExecutor(type: .metadataScan) { job, _ in job.scopeId }
+        env.service.registerExecutor(type: .faceAnalyze) { job, _ in job.scopeId }
+        _ = try env.service.create(env.makeParams(type: .checksumBackfill, scopeId: "hold", priority: -5))
+        for i in 0..<24 {
+            _ = try env.service.create(env.makeParams(type: .metadataScan, priority: -4, dedupeKey: "blocked-\(i)"))
+            _ = try env.service.create(env.makeParams(type: .thumbnailBuild, scopeId: "unregistered-\(i)", priority: -4))
+        }
+        let scan = try env.service.create(env.makeParams(type: .metadataScan))
+        try #require(try env.repo.claim(id: scan.id, leaseOwner: "other"))
+        let heavy = try env.service.create(env.makeParams(type: .faceAnalyze, scopeId: "heavy", priority: -3))
+        let rival = try env.service.create(env.makeParams(type: .checksumBackfill, scopeId: "rival", priority: -2))
+        let retry = try env.service.create(env.makeParams(type: .checksumBackfill, scopeId: "retry", priority: -1))
+        let light = try env.service.create(env.makeParams(type: .checksumBackfill, scopeId: "light"))
+        // 分别模拟对端先拿到租约与本轮瞬时写失败，后者保留在队首，不能阻塞后续领取。
+        try env.connection.exec("""
+            CREATE TEMP TRIGGER competing_claim BEFORE UPDATE OF status ON analysis_jobs
+            WHEN OLD.scope_id = 'rival' AND NEW.status = 'running' AND NEW.lease_owner != 'other'
+            BEGIN
+                UPDATE analysis_jobs SET status = 'running', lease_owner = 'other' WHERE id = OLD.id;
+                SELECT RAISE(IGNORE);
+            END;
+            CREATE TEMP TRIGGER failed_claim BEFORE UPDATE OF status ON analysis_jobs
+            WHEN OLD.scope_id = 'retry' AND NEW.status = 'running'
+            BEGIN SELECT RAISE(FAIL, 'claim fault'); END;
+            """)
+        env.service.start()
+        let first: String? = try await env.service.waitForResult(jobId: light.id, timeoutMs: 2_000)
+        #expect(first == "light")
+        #expect(try env.repo.get(rival.id)?.leaseOwner == "other")
+        #expect(try env.repo.get(heavy.id)?.status == .queued)
+        #expect(try env.repo.get(retry.id)?.status == .queued)
+        try env.connection.exec("DROP TRIGGER failed_claim")
+        gate.release()
+        let next: String? = try await env.service.waitForResult(jobId: heavy.id, timeoutMs: 2_000)
+        #expect(next == "heavy")
+        let retried: String? = try await env.service.waitForResult(jobId: retry.id, timeoutMs: 2_000)
+        #expect(retried == "retry")
+        #expect(try env.repo.list(status: .queued, includeCheckpoint: false).count == 48)
     }
 
     @Test func failureReleasesBudgetAndRunsNextJob() async throws {
@@ -274,22 +355,40 @@ struct JobServiceTests {
 
     @Test func survivesManyConcurrentJobs() async throws {
         let env = try Env(heartbeatMs: 500, budget: 2)
-        env.service.registerExecutor(type: .checksumBackfill, weight: 1) { _, _ in
-            try? await Task.sleep(for: .milliseconds(5))
-            return nil
+        let gate = AsyncGate()
+        env.service.registerExecutor(type: .checksumBackfill, weight: 1) { job, _ in
+            await gate.wait()
+            return job.id
+        }
+        let ids = try (0..<64).map { index in
+            try env.service.create(env.makeParams(type: .checksumBackfill, scopeId: "s\(index)")).id
+        }
+        let rows = JobQueryRows()
+        let db = try #require(env.connection.rawHandle)
+        let rc = sqlite3_trace_v2(db, UInt32(SQLITE_TRACE_ROW), { _, context, _, _ in
+            guard let context else { return 0 }
+            Unmanaged<JobQueryRows>.fromOpaque(context).takeUnretainedValue().count.withLock { $0 += 1 }
+            return 0
+        }, Unmanaged.passUnretained(rows).toOpaque())
+        try #require(rc == SQLITE_OK)
+        defer {
+            withExtendedLifetime(rows) { _ = sqlite3_trace_v2(db, 0, nil, nil) }
+            gate.release()
+            Task { await env.service.stop() }
         }
         env.service.start()
-        defer { Task { await env.service.stop() } }
-
-        var ids: [String] = []
-        for index in 0..<20 {
-            ids.append(try env.service.create(env.makeParams(type: .checksumBackfill, scopeId: "s\(index)")).id)
-        }
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 2 })
+        gate.release()
         for id in ids {
-            let _: Void? = try? await env.service.waitForResult(jobId: id, timeoutMs: 8_000)
+            let result: String? = try await env.service.waitForResult(jobId: id, timeoutMs: 2_000)
+            #expect(result == id)
         }
-        let done = try ids.filter { try env.repo.get($0)?.status == .succeeded }.count
-        #expect(done == 20, "20 个任务应全部成功，实际 \(done)")
+        let done = try env.repo.list(status: .succeeded, includeCheckpoint: false)
+        #expect(done.count == ids.count)
+        #expect(done.allSatisfy { $0.attemptCount == 1 })
+        // 包括领取、等待、取消检查、终态广播和末次核对。每轮全取队列会超过千行。
+        let returned = rows.count.withLock { $0 }
+        #expect((ids.count...ids.count * 8).contains(returned))
     }
 
     // MARK: - 取消
@@ -321,8 +420,9 @@ struct JobServiceTests {
         #expect(try env.repo.get(job.id)?.status == .cancelled)
     }
 
-    @Test func cancelGraceForcesCancellingToCancelled() async throws {
-        let env = try Env(heartbeatMs: 100, graceMs: 150)
+    @Test("重复取消不延长宽限期，强制收尾后仍可重试")
+    func cancelGraceForcesCancellingToCancelled() async throws {
+        let env = try Env(heartbeatMs: 100, budget: 1, graceMs: 200)
         let gate = AsyncGate()
         defer { gate.release() }
         // 无视取消的执行器：走宽限兜底路径，cancelling 必须能离开。
@@ -338,14 +438,16 @@ struct JobServiceTests {
         #expect(try env.service.cancel(job.id))
         #expect(try env.repo.get(job.id)?.status == .cancelling)
 
-        await waitUntil { (try? env.repo.get(job.id)?.status == .cancelled) ?? false }
-        #expect(try env.repo.get(job.id)?.status == .cancelled, "宽限期到点必须强制收尾为 cancelled")
+        let timer = try #require(env.service.lock.withLock { env.service.cancelGraceTasks[job.id] })
+        #expect(try env.service.cancel(job.id), "cancelling 行的重复取消必须幂等受理")
+        #expect(env.service.lock.withLock { env.service.cancelGraceTasks[job.id] } == timer)
         do {
-            let _: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 1_000)
+            let _: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
             Issue.record("应抛 JobCancelledError")
         } catch is JobCancelledError {
             // 预期
         }
+        #expect(try env.repo.get(job.id)?.status == .cancelled, "宽限期到点必须强制收尾为 cancelled")
 
         // SQL 已取消，第一轮执行器仍在等待。重试须等旧执行器退出并清掉旧结果。
         let hasTask = env.service.lock.withLock { env.service.activeRuns[job.id]?.task != nil }
@@ -474,39 +576,80 @@ struct JobServiceTests {
     }
 
     @Test func heartbeatSqlErrorDoesNotAbortOrCancelJob() async throws {
-        let env = try Env(heartbeatMs: 50, budget: 1)
+        let env = try Env(heartbeatMs: 5, budget: 1)
         let gate = AsyncGate()
-        defer { gate.release() }
-        let observedAbort = BoolBox()
         env.service.registerExecutor(type: .duplicateScan, weight: 1) { _, context in
             await gate.wait()
-            // 覆盖多个心跳周期（≥3 次抛错触发读回确认路径）。反向断言：
-            // 400ms 窗口内一旦被置位立即失败，否则等满窗口。
-            let aborted = await waitUntilCondition(timeout: 0.4, interval: 0.005) { context.signal.aborted }
-            observedAbort.set(aborted)
-            return nil
+            try context.throwIfCancelled()
+            return "completed"
         }
         env.service.start()
-        defer { Task { await env.service.stop() } }
+        defer {
+            gate.release()
+            Task { await env.service.stop() }
+        }
 
         let job = try env.service.create(env.makeParams(type: .duplicateScan))
         try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
-
-        // 模拟瞬时 DB 故障：heartbeat UPDATE 持续抛错（表被外部改名）。
-        _ = try env.connection.prepare("ALTER TABLE analysis_jobs RENAME TO analysis_jobs_hidden").run()
+        // RAISE(FAIL) 保留此前的插入。等到第三次失败后的下一次心跳，覆盖租约读回路径。
+        try env.connection.exec("""
+            CREATE TEMP TABLE attempts (n INTEGER);
+            CREATE TEMP TRIGGER heartbeat_fault BEFORE UPDATE OF heartbeat_at ON analysis_jobs
+            BEGIN
+                INSERT INTO attempts VALUES (1);
+                SELECT RAISE(FAIL, 'heartbeat fault');
+            END;
+            """)
+        try #require(try await waitUntilCondition(interval: 0.002) {
+            try rowCount(env.connection, "SELECT COUNT(*) FROM attempts") >= 4
+        })
+        try env.connection.exec("DROP TRIGGER heartbeat_fault")
         gate.release()
-        await waitUntil { observedAbort.snapshot != nil }
-        let aborted = observedAbort.snapshot
-        #expect(aborted == false, "SQL 抛错不得被当作取消/租约丢失")
+        let value: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+        #expect(value == "completed")
+        #expect(try env.repo.get(job.id)?.status == .succeeded)
+    }
 
+    @Test("终态写入及重试失败时解除等待，保留真实数据库错误，不发布虚假成功帧")
+    func terminalWriteFailureReachesWaiter() async throws {
+        let env = try Env()
+        try env.connection.exec("""
+            CREATE TEMP TABLE attempts (n INTEGER);
+            CREATE TEMP TRIGGER terminal_fault BEFORE UPDATE OF status ON analysis_jobs
+            WHEN NEW.status = 'succeeded' BEGIN
+                INSERT INTO attempts VALUES (1);
+                SELECT RAISE(FAIL, 'terminal fault');
+            END;
+            """)
+        env.service.registerExecutor(type: .outputRun) { _, _ in "exported" }
+        env.service.start()
+        defer { Task { await env.service.stop() } }
+        let job = try env.service.create(env.makeParams(type: .outputRun))
         do {
-            let _: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 1_000)
-            Issue.record("应抛 leaseLost（写库失败），而不是 JobCancelledError")
-        } catch is JobCancelledError {
-            Issue.record("SQL 抛错被误判为用户取消")
-        } catch {
-            // 预期：leaseLost / jobFailed
+            let _: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+            Issue.record("终态未持久化时不能返回成功")
+        } catch let JobServiceError.jobFailed(id, message) {
+            #expect(id == job.id)
+            #expect(message.contains("terminal fault"))
         }
+        #expect(try rowCount(env.connection, "SELECT COUNT(*) FROM attempts") == 2)
+        #expect(try env.repo.get(job.id)?.status == .running)
+        #expect(!env.box.frames.contains { $0.status.isTerminal })
+
+        // 排除旧执行器后模拟租约过期。看门狗自动恢复同一行，新等待者不能读到上轮写库失败。
+        try #require(await waitUntilCondition(interval: 0.001) {
+            env.service.lock.withLock { env.service.activeRuns.isEmpty }
+        })
+        try env.connection.exec("""
+            DROP TRIGGER terminal_fault;
+            UPDATE analysis_jobs SET heartbeat_at = '2020-01-01T00:00:00.000Z';
+            """)
+        env.service.recoverAndResume()
+        let value: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+        #expect(value == "exported")
+        let recovered = try #require(try env.repo.get(job.id))
+        #expect(recovered.status == .succeeded)
+        #expect(recovered.attemptCount == 2)
     }
 
     // MARK: - 恢复
@@ -571,22 +714,157 @@ struct JobServiceTests {
 
     // MARK: - 停机
 
-    @Test func stopInterruptsUnfinishedRunningJob() async throws {
-        let env = try Env(heartbeatMs: 100, stopMs: 300)
+    @Test("停机中重启不会永久取消旧任务或中断刚领取的新任务")
+    func restartsDuringStop() async throws {
+        let env = try Env(budget: 1, stopMs: 100)
+        let first = AsyncGate(), next = AsyncGate()
+        defer {
+            first.release()
+            next.release()
+            Task { await env.service.stop() }
+        }
+        env.service.registerExecutor(type: .metadataScan) { [weak service = env.service] job, context in
+            if job.scopeId == "old" && job.attemptCount == 0 {
+                // 精确落在 stop 已经发出中止信号、原执行器尚未退出的窗口。
+                context.signal.addHandler { [weak service] in
+                    service?.start()
+                    first.release()
+                }
+                await first.wait()
+            } else if job.scopeId == "new" {
+                await next.wait()
+            }
+            return job.scopeId
+        }
+        env.service.start()
+        let old = try env.service.create(env.makeParams(type: .metadataScan, scopeId: "old"))
+        try #require(await waitUntilCondition(interval: 0.001) { first.waitingCount == 1 })
+        let new = try env.service.create(env.makeParams(type: .metadataScan, scopeId: "new", priority: -1))
+        await env.service.stop()
+        try #require(await waitUntilCondition(interval: 0.001) { next.waitingCount == 1 })
+        #expect(try env.repo.get(old.id)?.status == .queued)
+        #expect(try env.repo.get(new.id)?.status == .running)
+        next.release()
+        for job in [new, old] {
+            let value: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+            #expect(value == job.scopeId)
+        }
+        #expect(try env.repo.get(old.id)?.attemptCount == 2)
+        #expect(try env.repo.get(new.id)?.attemptCount == 1)
+    }
+
+    @Test("同轮停机为运行中和已取消任务分别保留可恢复与不可恢复终态")
+    func stoppingPreservesCancellationIntent() async throws {
+        let env = try Env(budget: 2, graceMs: 20_000, stopMs: 10)
         let gate = AsyncGate()
         defer { gate.release() }
         env.service.registerExecutor(type: .similarityAnalyze, weight: 1) { _, _ in
             await gate.wait()
-            return nil
+            return "late success"
         }
         env.service.start()
-        let job = try env.service.create(env.makeParams(type: .similarityAnalyze))
-        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
+        let running = try env.service.create(env.makeParams(type: .similarityAnalyze))
+        let cancelling = try env.service.create(env.makeParams(type: .similarityAnalyze, scopeId: "s2"))
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 2 })
+        #expect(try env.service.cancel(cancelling.id))
+        #expect(try env.repo.get(cancelling.id)?.status == .cancelling)
 
+        // 执行器仍被 gate 挂起，取消宽限期远未到。离开活跃态只能依赖停机兜底。
         await env.service.stop()
+        #expect(try env.repo.get(running.id)?.status == .interrupted)
+        #expect(try env.repo.get(cancelling.id)?.status == .cancelled)
+        gate.release()
+        try #require(await waitUntilCondition(interval: 0.001) {
+            env.service.lock.withLock { env.service.activeRuns.isEmpty }
+        })
+        // 迟到的执行结果不能覆盖真实终态或重复发布。
+        let terminal = env.box.frames.filter { $0.status.isTerminal }
+        #expect(terminal.filter { $0.jobId == running.id }.map(\.status) == [.interrupted])
+        #expect(terminal.filter { $0.jobId == cancelling.id }.map(\.status) == [.cancelled])
+    }
 
-        #expect(try env.repo.get(job.id)?.status == .interrupted,
-                "停机超时兜底必须把 running 迁到 interrupted，不能留下 running")
+    enum Requeue: Sendable { case restart, restartAfterWriteFailure, retry, retryAndCancel, retryBeforePublication }
+
+    @Test("同一行重新排队后，旧执行器退出不能唤醒新等待者",
+          arguments: [Requeue.restart, .restartAfterWriteFailure, .retry, .retryAndCancel, .retryBeforePublication])
+    func lateExitAfterRequeue(_ path: Requeue) async throws {
+        let env = try Env(budget: 1, graceMs: 5, stopMs: 5)
+        let gate = AsyncGate()
+        env.service.registerExecutor(type: .metadataScan) { _, _ in
+            await gate.wait()
+            return "indexed"
+        }
+        env.service.start()
+        defer {
+            gate.release()
+            Task { await env.service.stop() }
+        }
+        let job = try env.service.create(env.makeParams(type: .metadataScan))
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
+        if path == .restartAfterWriteFailure {
+            try env.connection.exec("""
+                CREATE TEMP TRIGGER stop_fault BEFORE UPDATE OF status ON analysis_jobs
+                WHEN NEW.status = 'interrupted' BEGIN SELECT RAISE(ABORT, 'stop fault'); END
+                """)
+            await env.service.stop()
+            try #require(try env.repo.get(job.id)?.status == .running)
+            try env.connection.exec("DROP TRIGGER stop_fault")
+            env.service.start()
+        } else if path == .restart {
+            await env.service.stop()
+            try #require(try env.repo.get(job.id)?.status == .interrupted)
+            env.service.start()
+        } else if path == .retryBeforePublication {
+            // 模拟终态 UPDATE 已可见，执行器仍在记录日志，旧的等待者尚未收到失败。
+            let oldClient = Task { () throws -> String? in
+                try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+            }
+            defer { oldClient.cancel() }
+            try #require(await waitUntilCondition(interval: 0.001) {
+                env.service.lock.withLock { env.service.resultWaiters[job.id]?.count == 1 }
+            })
+            try #require(try env.repo.finish(id: job.id, leaseOwner: env.service.leaseOwner,
+                                             status: .failed, error: ("worker_error", "first failure")))
+            try #require(try env.service.retry(job.id))
+            env.service.completeResult(id: job.id, error: JobServiceError.jobFailed(job.id, "first failure"))
+            do {
+                _ = try await oldClient.value
+                Issue.record("重试不能吞掉第一轮失败")
+            } catch let JobServiceError.jobFailed(_, message) {
+                #expect(message == "first failure")
+            }
+            try #require(env.service.lock.withLock { env.service.completedResults[job.id] == nil })
+        } else {
+            try #require(try env.service.cancel(job.id))
+            do {
+                let _: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+                Issue.record("第一轮必须被取消")
+            } catch is JobCancelledError {}
+            try #require(try env.service.retry(job.id))
+        }
+        // 旧执行器仍占用唯一槽位。先让同 ID 的第二轮登记等待，再让旧执行器退出。
+        if path != .restartAfterWriteFailure {
+            try #require(try env.repo.get(job.id)?.status == .queued)
+        }
+        let client = Task { () throws -> String? in
+            try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+        }
+        defer { client.cancel() }
+        try #require(await waitUntilCondition(interval: 0.001) {
+            env.service.lock.withLock { env.service.resultWaiters[job.id]?.count == 1 }
+        })
+        if path == .retryAndCancel {
+            try #require(try env.service.cancel(job.id))
+            do {
+                _ = try await client.value
+                Issue.record("排队中的第二轮必须被取消")
+            } catch is JobCancelledError {}
+            #expect(try env.repo.get(job.id)?.attemptCount == 1)
+        } else {
+            gate.release()
+            #expect(try await client.value == "indexed")
+            #expect(try env.repo.get(job.id)?.attemptCount == 2)
+        }
     }
 
     // MARK: - 清理与等待
@@ -696,7 +974,7 @@ struct JobServiceTests {
         }
     }
 
-    @Test("任务成功或失败都结束结果等待者的超时任务", arguments: [true, false])
+    @Test("取消单个等待端不影响其他等待端，成功或失败都回收超时任务", arguments: [true, false])
     func settlementCancelsResultTimeouts(succeeds: Bool) async throws {
         let env = try Env()
         let gate = AsyncGate()
@@ -711,21 +989,29 @@ struct JobServiceTests {
             Task { await env.service.stop() }
         }
         let job = try env.service.create(env.makeParams(type: .duplicateScan))
-        let clients = (0..<2).map { _ in
+        let clients = (0..<3).map { _ in
             Task { () throws -> String? in
-                try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+                // 此处验证结算会取消计时器，让超时上限覆盖并行负载下的注册时间。
+                try await env.service.waitForResult(jobId: job.id, timeoutMs: 10_000)
             }
         }
-        let registered = await waitUntilCondition(timeout: 1, interval: 0.002) {
+        let registered = await waitUntilCondition(interval: 0.002) {
             env.service.lock.withLock { env.service.resultWaiters[job.id]?.count == clients.count }
         }
         try #require(registered)
         let timers = env.service.lock.withLock {
-            (env.service.resultWaiters[job.id] ?? []).compactMap(\.timeoutTask)
+            (env.service.resultWaiters[job.id] ?? [:]).values.map(\.timeoutTask)
         }
         #expect(timers.count == clients.count)
+        // 取消一个等待端不应取消实际工作，其他等待端仍能收到原始结果。
+        clients[0].cancel()
+        do {
+            _ = try await clients[0].value
+            Issue.record("已取消的等待端不能成功")
+        } catch is CancellationError {}
+        #expect(env.service.lock.withLock { env.service.resultWaiters[job.id]?.count == 2 })
         gate.release()
-        for client in clients {
+        for client in clients.dropFirst() {
             let result = await client.result
             if succeeds {
                 #expect(try result.get() == "done")
@@ -738,6 +1024,25 @@ struct JobServiceTests {
         let allCancelled = timers.allSatisfy { $0.isCancelled }
         #expect(allCancelled)
         #expect(env.service.lock.withLock { env.service.resultWaiters[job.id] == nil })
+    }
+
+    @Test("已经取消的等待端不应登记定时器或取消排队任务")
+    func alreadyCancelledClientDoesNotJoinJob() async throws {
+        let env = try Env()
+        let job = try env.service.create(env.makeParams(type: .outputRun))
+        let gate = AsyncGate()
+        let client = Task { () throws -> String? in
+            await gate.wait()
+            return try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+        }
+        client.cancel()
+        gate.release()
+        do {
+            _ = try await client.value
+            Issue.record("已取消等待端必须抛 CancellationError")
+        } catch is CancellationError {}
+        #expect(env.service.lock.withLock { env.service.resultWaiters.isEmpty })
+        #expect(try env.repo.get(job.id)?.status == .queued)
     }
 
     @Test func waitForResultReturnsImmediatelyForCompletedButUntakenResult() async throws {
@@ -777,16 +1082,47 @@ struct JobServiceTests {
         #expect(frames.count <= 8, "250ms 节流窗口内应合并上报，实际 \(frames.count)")
     }
 
-    @Test func stoppedServiceDoesNotDrain() async throws {
+    @Test("停机入队不执行，启动后索引失败可从检查点重试并更新工作区")
+    func stoppedServiceDoesNotDrain() async throws {
         let env = try Env()
-        let executed = BoolBox()
-        env.service.registerExecutor(type: .checksumBackfill, weight: 1) { _, _ in
-            executed.set(true)
-            return nil
+        let db = env.connection
+        try insertSession(db, "s1")
+        let workspace = WorkspaceStatusService(
+            sessionRepo: SessionRepo(connection: db), photoRepo: PhotoRepo(connection: db),
+            jobRepo: env.repo, deliverySummary: DeliverySummaryQuery(connection: db))
+        env.service.registerExecutor(type: .metadataScan) { job, context in
+            if job.checkpoint["cursor"] == nil {
+                context.updateCheckpoint(["cursor": .string("resume")])
+                throw JobServiceError.jobFailed(job.id, "scan failed")
+            }
+            return job.checkpoint["cursor"]?.stringValue
         }
-        let job = try env.service.create(env.makeParams(type: .checksumBackfill))
-        #expect(!(await waitUntilCondition(timeout: 0.2) { executed.snapshot == true }))
+        let params = env.makeParams(type: .metadataScan)
+        let job = try env.service.create(params)
+        #expect(try env.service.create(params).id == job.id)
+        #expect(env.service.lock.withLock { !env.service.pumping && env.service.activeRuns.isEmpty })
         #expect(try env.repo.get(job.id)?.status == .queued)
+        #expect(try workspace.getStatus(sessionId: "s1")?.indexing.status == .active)
+
+        env.service.start()
+        defer { Task { await env.service.stop() } }
+        do {
+            let _: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+            Issue.record("首次索引应失败")
+        } catch let JobServiceError.jobFailed(id, _) {
+            #expect(id == job.id)
+        }
+        let failed = try #require(try workspace.getStatus(sessionId: "s1"))
+        #expect(failed.failedJobs.map(\.id) == [job.id])
+        #expect(failed.indexing.status == .failed)
+        try #require(try await env.service.retryAfterSettling(job.id))
+        let value: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+        #expect(value == "resume")
+        #expect(try env.repo.get(job.id)?.attemptCount == 2)
+        #expect(try env.service.clearCompleted() == 0)
+        let indexed = try #require(try workspace.getStatus(sessionId: "s1"))
+        #expect(indexed.stage == .indexed)
+        #expect(indexed.failedJobs.isEmpty)
     }
 
     // MARK: - 批量取消 / 幂等取消 / 跨进程取消 / 停机兜底
@@ -807,39 +1143,14 @@ struct JobServiceTests {
         #expect(try env.repo.get(otherTypeSameScope.id)?.status == .queued, "不同类型同 scope 不得被取消")
     }
 
-    /// cancelling 行的重复取消必须幂等返回 true，且宽限兜底仍会把它收尾为 cancelled。
-    /// 变异「alreadyCancelling 分支返回 false」可杀。
-    @Test func cancellingJobIsIdempotentlyCancellable() async throws {
-        let env = try Env(heartbeatMs: 100, budget: 1, graceMs: 200)
-        let gate = AsyncGate()
-        defer { gate.release() }
-        env.service.registerExecutor(type: .faceAnalyze, weight: 1) { _, _ in
-            await gate.wait()
-            return nil
-        }
-        env.service.start()
-        defer { Task { await env.service.stop() } }
-
-        let job = try env.service.create(env.makeParams(type: .faceAnalyze))
-        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
-        #expect(try env.service.cancel(job.id))
-        #expect(try env.repo.get(job.id)?.status == .cancelling)
-        let timer = try #require(env.service.lock.withLock { env.service.cancelGraceTasks[job.id] })
-        #expect(try env.service.cancel(job.id), "cancelling 行的重复取消必须幂等受理")
-        #expect(env.service.lock.withLock { env.service.cancelGraceTasks[job.id] } == timer)
-
-        await waitUntil { (try? env.repo.get(job.id)?.status == .cancelled) ?? false }
-        #expect(try env.repo.get(job.id)?.status == .cancelled, "重复取消后宽限期仍必须强制收尾")
-    }
-
-    /// 跨进程取消（只改行、不置本地信号）：执行器成功返回也不得写 succeeded。
-    /// 变异「settle 成功路径去掉 throwIfCancelled(forceDbCheck:)」可杀。
-    @Test func databaseOnlyCancelRequestNeverSettlesAsSucceeded() async throws {
+    @Test("执行器返回或终态重试前的跨进程取消都必须生效", arguments: [false, true], [false, true])
+    func databaseOnlyCancellationWins(duringRetry: Bool, executorFails: Bool) async throws {
         let env = try Env(heartbeatMs: 100, budget: 1)
         let gate = AsyncGate()
         defer { gate.release() }
-        env.service.registerExecutor(type: .duplicateScan, weight: 1) { _, _ in
+        env.service.registerExecutor(type: .duplicateScan, weight: 1) { job, _ in
             await gate.wait()
+            if executorFails { throw JobServiceError.jobFailed(job.id, "late failure") }
             return "late-ok"
         }
         env.service.start()
@@ -848,43 +1159,29 @@ struct JobServiceTests {
         let job = try env.service.create(env.makeParams(type: .duplicateScan))
         try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
         // 对端/第二实例只把行改成 cancelling，本进程的 AbortSignal 不会置位。
-        _ = try env.connection.prepare(
-            "UPDATE analysis_jobs SET status = 'cancelling' WHERE id = ?"
-        ).run([.text(job.id)])
+        if duringRetry {
+            // RAISE(FAIL) 保留触发器内的更新，模拟最后一次取消检查通过后，
+            // 首次终态写入失败，重试前取消请求已落盘。
+            try env.connection.exec("""
+                CREATE TEMP TRIGGER cancel_before_retry BEFORE UPDATE OF status ON analysis_jobs
+                WHEN OLD.status = 'running' AND NEW.status IN ('succeeded', 'failed')
+                BEGIN
+                  UPDATE analysis_jobs SET status = 'cancelling' WHERE id = OLD.id;
+                  SELECT RAISE(FAIL, 'terminal fault');
+                END
+                """)
+        } else {
+            #expect(try env.repo.requestCancel(job.id) == .cancellationRequested)
+        }
 
         gate.release()
-        await waitUntil { (try? env.repo.get(job.id)?.status == .cancelled) ?? false }
-        #expect(try env.repo.get(job.id)?.status == .cancelled,
-                "行已 cancelling 时成功返回不得写 succeeded")
         do {
-            let _: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 1_000)
+            let _: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
             Issue.record("跨进程取消应抛 JobCancelledError")
         } catch is JobCancelledError {
             // 预期
         }
-    }
-
-    /// 停机兜底按行真实状态迁移：cancelling → cancelled（用户取消意图优先），
-    /// 不得落成 interrupted。变异「forceFinalizeAbandoned 的 cancelling 分支不存在」可杀。
-    @Test func stopFinalizesCancellingRowAsCancelled() async throws {
-        let env = try Env(heartbeatMs: 100, budget: 1, graceMs: 20_000, stopMs: 200)
-        let gate = AsyncGate()
-        defer { gate.release() }
-        env.service.registerExecutor(type: .similarityAnalyze, weight: 1) { _, _ in
-            await gate.wait()
-            return nil
-        }
-        env.service.start()
-        let job = try env.service.create(env.makeParams(type: .similarityAnalyze))
-        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
-        #expect(try env.service.cancel(job.id))
-        #expect(try env.repo.get(job.id)?.status == .cancelling)
-
-        // 宽限期 20s 远未到点：此时离开 cancelling 只能靠停机兜底。
-        await env.service.stop()
-
-        #expect(try env.repo.get(job.id)?.status == .cancelled,
-                "停机兜底必须把 cancelling 收尾为 cancelled，而不是 interrupted")
+        #expect(try env.repo.get(job.id)?.status == .cancelled)
     }
 
     /// 进度节流是合并语义，不只是「上限不为零」：一个节流窗口内的 100 次上报

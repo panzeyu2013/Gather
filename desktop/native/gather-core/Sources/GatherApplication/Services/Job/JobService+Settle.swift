@@ -1,5 +1,4 @@
 // desktop/native/gather-core/Sources/GatherApplication/Services/Job/JobService+Settle.swift
-// P1-4 收口：JobService 按角色拆分（纯移动——方法体/错误/事务边界/顺序逐字未改）。
 // 角色：结果等待与终态收尾（settle、first-wins 结果登记、终态/进度帧）。
 import Foundation
 import GatherPersistence
@@ -9,90 +8,61 @@ extension JobService {
 
     // MARK: - 结果等待
 
-    /// 等待任务结果。succeeded 且内存结果已过期时返回 nil（持久行是权威记录）。
+    /// 调用方取消只解除自身等待。取消共享的后台任务必须显式调用 cancel。
     public func waitForResult<T>(jobId: String, timeoutMs: Int64? = nil) async throws -> T? {
-        if let completed = takeCompletedResult(jobId: jobId) {
-            if let error = completed.error { throw error }
-            return completed.value as? T
+        try Task.checkCancellation()
+        if let cached = lock.withLock({ completedResults[jobId] }) {
+            return try cached.result.get().value as? T
         }
-
-        guard let persisted = try repo.get(jobId) else {
+        guard let job = try repo.get(jobId, includeCheckpoint: false) else {
             throw JobServiceError.jobNotFound(jobId)
         }
-        if persisted.status == .succeeded {
-            // 竞态：takeCompletedResult 之后、repo.get 之前任务恰好完成——结果已进内存但
-            // 这里只看到 succeeded 持久行。再取一次内存结果，避免把「已完成」误判成
-            // 「结果已被别人取走」返回 nil（LiveDuplicateAPI 会把 nil 映射成
-            // "empty duplicate.scan result" 失败）。
-            if let completed = takeCompletedResult(jobId: jobId) {
-                if let error = completed.error { throw error }
-                return completed.value as? T
-            }
-            return nil
-        }
-        if [.failed, .interrupted, .cancelled].contains(persisted.status) {
-            if persisted.status == .cancelled {
-                throw JobCancelledError()
-            }
-            throw JobServiceError.jobFailed(
-                jobId,
-                persisted.errorMessage.isEmpty ? "Analysis job \(persisted.status.rawValue)" : persisted.errorMessage)
-        }
-
-        let timeout = timeoutMs ?? JobService.waitForResultTimeoutMs
-        let result: JobResultValue = try await withCheckedThrowingContinuation { continuation in
-            let waiter = Waiter(continuation)
-            // 「检查已完成结果」与「注册 waiter」同一临界区，避免完成竞态挂死。
-            if let completed = registerWaiterOrTakeCompletedResult(jobId: jobId, waiter: waiter, timeout: timeout) {
-                if let error = completed.error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume(returning: JobResultValue(value: completed.value))
+        let token = UUID()
+        let result: JobResultValue = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if let immediate = registerWaiter(
+                    job: job, token: token, continuation: continuation,
+                    timeout: timeoutMs ?? Self.waitForResultTimeoutMs
+                ) {
+                    continuation.resume(with: immediate)
                 }
             }
+        } onCancel: {
+            self.endWait(jobId: jobId, token: token, error: CancellationError())
         }
         return result.value as? T
     }
 
-    private func takeCompletedResult(jobId: String) -> CompletedResult? {
+    private func registerWaiter(
+        job: AnalysisJobData, token: UUID, continuation: CheckedContinuation<JobResultValue, Error>, timeout: Int64
+    ) -> Result<JobResultValue, Error>? {
         lock.lock()
         defer { lock.unlock() }
-        return completedResults[jobId]
-    }
-
-    private func registerWaiterOrTakeCompletedResult(
-        jobId: String, waiter: Waiter, timeout: Int64
-    ) -> CompletedResult? {
-        lock.lock()
-        defer { lock.unlock() }
-        if let completed = completedResults[jobId] { return completed }
-        waiter.timeoutTask = Task { [weak self, weak waiter] in
-            do {
-                try await Task.sleep(for: .milliseconds(timeout))
-            } catch {
-                return
-            }
-            guard let self, let waiter, self.removeWaiter(jobId: jobId, waiter: waiter) else { return }
-            waiter.continuation.resume(throwing: JobServiceError.waitForResultTimeout(jobId))
+        // 取消可能早于登记。检查、读取已发布结果和登记须与 onCancel、终态发布互斥。
+        if Task.isCancelled { return .failure(CancellationError()) }
+        let id = job.id
+        if let cached = completedResults[id] { return cached.result }
+        // 本地执行器写入 SQL 终态后还要发布内存结果。在这段窗口内继续等待，
+        // 避免调用方把刚成功的导出误报为结果缺失。
+        let run = activeRuns[id]
+        let publishing = job.leaseOwner == leaseOwner && run?.task != nil && run?.resultPublished == false
+        if job.status.isTerminal && !publishing { return Self.persistedResult(job) }
+        let timer = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(timeout)) } catch { return }
+            self?.endWait(jobId: id, token: token, error: JobServiceError.waitForResultTimeout(id))
         }
-        resultWaiters[jobId, default: []].append(waiter)
+        resultWaiters[id, default: [:]][token] = Waiter(continuation: continuation, timeoutTask: timer)
         return nil
     }
 
-    private func removeWaiter(jobId: String, waiter: Waiter) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        var waiters = resultWaiters[jobId] ?? []
-        if let index = waiters.firstIndex(where: { $0 === waiter }) {
-            waiters.remove(at: index)
-            if waiters.isEmpty {
-                resultWaiters.removeValue(forKey: jobId)
-            } else {
-                resultWaiters[jobId] = waiters
-            }
-            return true
+    private func endWait(jobId: String, token: UUID, error: Error) {
+        let waiter = lock.withLock {
+            let removed = resultWaiters[jobId]?.removeValue(forKey: token)
+            if resultWaiters[jobId]?.isEmpty == true { resultWaiters.removeValue(forKey: jobId) }
+            return removed
         }
-        return false
+        waiter?.timeoutTask.cancel()
+        waiter?.continuation.resume(throwing: error)
     }
 
     /// 终态收尾：先写库（原子条件 UPDATE），成功才登记结果并广播真实终态帧。
@@ -112,7 +82,9 @@ extension JobService {
         }
         var cancelled = controller.aborted
         if let error, error is JobCancelledError { cancelled = true }
-        let stoppedNow = isStopped
+        let run = lock.withLock { activeRuns[job.id] }
+        // 宽限期到点已被强制收尾的执行器只归还预算，不再写库或上报租约丢失。
+        guard run?.resultPublished != true else { return }
 
         if let error, !cancelled {
             let message = String(describing: error)
@@ -135,7 +107,7 @@ extension JobService {
                 completeResult(id: job.id, error: error)
                 emitTerminal(id: job.id)
             case .missed:
-                finishMiss(id: job.id)
+                await finishAfterMiss(job)
             case .failed(let writeError):
                 reportTerminalWriteFailure(jobId: job.id, error: writeError)
             }
@@ -144,9 +116,15 @@ extension JobService {
 
         if cancelled {
             // 应用停机导致的取消不是用户取消 → interrupted，供下次启动恢复。
-            if stoppedNow {
+            if run?.stopRequested == true {
                 switch await writeTerminal({ try repo.interrupt(id: job.id, leaseOwner: leaseOwner) }) {
                 case .written:
+                    // 超时兜底写失败时，旧执行器可能直到重启后才退出。此时按原恢复策略
+                    // 重新排队，不能用上一轮的停机结果结束新一轮的等待。
+                    if lock.withLock({ !stopped }) {
+                        resumeInterruptedForRegisteredTypes()
+                        if (try? repo.get(job.id, includeCheckpoint: false)?.status) == .queued { return }
+                    }
                     Self.logJob(
                         job.id,
                         "event=terminal phase=terminal status=interrupted "
@@ -155,31 +133,14 @@ extension JobService {
                         level: .info)
                     completeResult(id: job.id, error: JobServiceError.jobFailed(job.id, "Application stopped during execution"))
                     emitTerminal(id: job.id)
-                    return
-                case .missed, .failed:
-                    // interrupted 是停机优化路径：未命中/写失败时继续尝试 cancelled 终态。
-                    break
+                case .missed:
+                    await finishAfterMiss(job)
+                case .failed(let writeError):
+                    reportTerminalWriteFailure(jobId: job.id, error: writeError)
                 }
+                return
             }
-            switch await writeTerminal({
-                try repo.finish(id: job.id, leaseOwner: leaseOwner, status: .cancelled)
-            }) {
-            case .written:
-                // P2：取消终态必须带 reason（与 queued-cancel/cancel-grace/
-                // application-stopped 的既有口径一致）。
-                Self.logJob(
-                    job.id,
-                    "event=terminal phase=terminal status=cancelled "
-                        + "type=\(job.type.rawValue) \(runDurationField(id: job.id)) "
-                        + "reason=cancel-grace",
-                    level: .info)
-                completeResult(id: job.id, error: JobCancelledError())
-                emitTerminal(id: job.id)
-            case .missed:
-                finishMiss(id: job.id)
-            case .failed(let writeError):
-                reportTerminalWriteFailure(jobId: job.id, error: writeError)
-            }
+            await finishCancellation(job)
             return
         }
 
@@ -193,6 +154,38 @@ extension JobService {
                     + "type=\(job.type.rawValue) \(runDurationField(id: job.id))",
                 level: .info)
             completeResult(id: job.id, value: value)
+            emitTerminal(id: job.id)
+        case .missed:
+            await finishAfterMiss(job)
+        case .failed(let writeError):
+            reportTerminalWriteFailure(jobId: job.id, error: writeError)
+        }
+    }
+
+    // 最后一次检查至提交（包括重试）期间，对端可能已取得取消权。
+    private func finishAfterMiss(_ job: AnalysisJobData) async {
+        if let current = try? repo.get(job.id, includeCheckpoint: false),
+           current.leaseOwner == leaseOwner, current.status == .cancelling {
+            await finishCancellation(job)
+        } else {
+            finishMiss(id: job.id)
+        }
+    }
+
+    private func finishCancellation(_ job: AnalysisJobData) async {
+        switch await writeTerminal({
+            try repo.finish(id: job.id, leaseOwner: leaseOwner, status: .cancelled)
+        }) {
+        case .written:
+            // P2：取消终态必须带 reason（与 queued-cancel/cancel-grace/
+            // application-stopped 的既有口径一致）。
+            Self.logJob(
+                job.id,
+                "event=terminal phase=terminal status=cancelled "
+                    + "type=\(job.type.rawValue) \(runDurationField(id: job.id)) "
+                    + "reason=cancel-grace",
+                level: .info)
+            completeResult(id: job.id, error: JobCancelledError())
             emitTerminal(id: job.id)
         case .missed:
             finishMiss(id: job.id)
@@ -256,41 +249,58 @@ extension JobService {
         completeResult(id: id, error: JobServiceError.leaseLost(id))
     }
 
-    /// settle 用（无参函数，避免与同名属性歧义）。
-    private var isStopped: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return stopped
-    }
-
     // MARK: - 结果与事件
 
+    private static func persistedResult(_ job: AnalysisJobData) -> Result<JobResultValue, Error> {
+        if job.status == .succeeded { return .success(JobResultValue(value: nil)) }
+        if job.status == .cancelled { return .failure(JobCancelledError()) }
+        let message = job.errorMessage.isEmpty ? "Analysis job \(job.status.rawValue)" : job.errorMessage
+        return .failure(JobServiceError.jobFailed(job.id, message))
+    }
+
+    /// 同步重试可以在 SQL 终态已可见、执行器还未通知等待者时到达。
+    /// 此时先按持久化的失败结束上一轮，再让 retry 清空该行的错误信息。
+    func publishPendingFailureBeforeRetry(_ id: String) throws -> Bool {
+        guard let run = lock.withLock({ activeRuns[id] }), !run.resultPublished else { return true }
+        guard let row = try repo.get(id, includeCheckpoint: false),
+              row.status.isTerminal, row.status != .succeeded else { return false }
+        registerResult(id: id, result: Self.persistedResult(row), expectedController: run.controller)
+        return true
+    }
+
     func completeResult(id: String, value: Any?) {
-        registerResult(id: id, value: value, error: nil)
+        registerResult(id: id, result: .success(JobResultValue(value: value)))
     }
 
     func completeResult(id: String, error: Error) {
-        registerResult(id: id, value: nil, error: error)
+        registerResult(id: id, result: .failure(error))
     }
 
-    /// first-wins：已登记的终态结果不被迟到者覆盖（取消宽限 vs 执行器自然退出）。
-    private func registerResult(id: String, value: Any?, error: Error?) {
+    /// 排队中的重试可单独取消，此时占用槽位的仍可能是上一轮执行器。
+    func completeQueuedCancellation(id: String) {
+        registerResult(id: id, result: .failure(JobCancelledError()), queued: true)
+    }
+
+    /// 同一执行槽位只允许发布一次。强制收尾可能发生在 settle 等待写入重试时，
+    /// 即便原缓存已被 retry 或自动恢复清除，也不能让旧结果唤醒新一轮等待者。
+    private func registerResult(
+        id: String, result: Result<JobResultValue, Error>, queued: Bool = false,
+        expectedController: JobAbortSignal? = nil
+    ) {
         let expiry = Self.nowMs() + JobService.completedResultTtlMs
         lock.lock()
-        if completedResults[id] != nil {
+        if completedResults[id] != nil || (!queued && activeRuns[id]?.resultPublished == true)
+            || (expectedController != nil && activeRuns[id]?.controller !== expectedController) {
             lock.unlock()
             return
         }
-        completedResults[id] = CompletedResult(value: value, error: error, expiresAt: expiry)
-        let waiters = resultWaiters.removeValue(forKey: id) ?? []
+        if !queued { activeRuns[id]?.resultPublished = true }
+        completedResults[id] = CompletedResult(result: result, expiresAt: expiry)
+        let waiters = resultWaiters.removeValue(forKey: id)
         lock.unlock()
-        for waiter in waiters {
-            waiter.timeoutTask?.cancel()
-            if let error {
-                waiter.continuation.resume(throwing: error)
-            } else {
-                waiter.continuation.resume(returning: JobResultValue(value: value))
-            }
+        waiters?.values.forEach { waiter in
+            waiter.timeoutTask.cancel()
+            waiter.continuation.resume(with: result)
         }
         Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(JobService.completedResultTtlMs))
@@ -316,7 +326,7 @@ extension JobService {
 
     /// 终态帧：payload 与进度必须来自持久行的真实执行结果（不再用期望状态拼 1/1）。
     func emitTerminal(id: String) {
-        guard let latest = try? repo.get(id) else { return }
+        guard let latest = try? repo.get(id), latest.status.isTerminal else { return }
         let message: String?
         if !latest.errorMessage.isEmpty {
             message = latest.errorMessage

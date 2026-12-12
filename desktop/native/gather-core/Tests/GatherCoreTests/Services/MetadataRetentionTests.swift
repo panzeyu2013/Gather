@@ -198,13 +198,16 @@ private let retentionPolicy = MetadataRetentionPolicy(
     try Data("orphan".utf8).write(to: URL(fileURLWithPath: orphan))
     try fileManager.setAttributes([.modificationDate: aged], ofItemAtPath: orphan)
 
-    // 2) 普通文件：不删（白名单之外）。
-    let plain = fixture.dir + "/notes.txt"
-    try Data("note".utf8).write(to: URL(fileURLWithPath: plain))
-    try fileManager.setAttributes([.modificationDate: aged], ofItemAtPath: plain)
+    // 2) 普通文件和名称相似的原片即使过期也保留。
+    let protected = ["notes.txt", "p9.xmp.gather-backup-final", "trip.jpg.gather-header-team.nef"]
+        .map { fixture.dir + "/" + $0 }
+    for path in protected {
+        try Data("note".utf8).write(to: URL(fileURLWithPath: path))
+        try fileManager.setAttributes([.modificationDate: aged], ofItemAtPath: path)
+    }
 
     // 3) 新备份（受控命名但只有 1 分钟）：不删。
-    let fresh = fixture.dir + "/p8.xmp.gather-header-" + UUID().uuidString.lowercased()
+    let fresh = fixture.dir + "/p8.jpg.gather-header-" + UUID().uuidString.lowercased()
     try Data("fresh".utf8).write(to: URL(fileURLWithPath: fresh))
 
     // 4) 被引用的备份：不删。
@@ -226,7 +229,7 @@ private let retentionPolicy = MetadataRetentionPolicy(
         adoptLegacyRows: false))
     #expect(result.orphanBackupsDeleted == 1)
     #expect(!fileManager.fileExists(atPath: orphan))
-    #expect(fileManager.fileExists(atPath: plain))
+    for path in protected { #expect(fileManager.fileExists(atPath: path)) }
     #expect(fileManager.fileExists(atPath: fresh))
     #expect(fileManager.fileExists(atPath: referenced.backupPath))
     #expect(fileManager.fileExists(atPath: unknown.backupPath))

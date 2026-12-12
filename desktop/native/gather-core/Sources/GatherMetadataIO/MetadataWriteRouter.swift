@@ -11,17 +11,29 @@
 import Foundation
 import os
 import GatherAnalysis
+import GatherPersistence
 import GatherProtocol
 
-enum MetadataWriteRouterError: Error, Equatable, CustomStringConvertible {
+enum MetadataWriteRouterError: MetadataCodedError, Equatable, CustomStringConvertible {
     case embeddedWriteFailed(String)
+    case externalConflict(String)
 
-    var code: String { "EMBEDDED_WRITE_FAILED" }
+    var code: String {
+        switch self {
+        case .embeddedWriteFailed: "EMBEDDED_WRITE_FAILED"
+        case .externalConflict: "XMP_EXTERNAL_EDIT_CONFLICT"
+        }
+    }
+
+    var xmpPath: String {
+        if case .externalConflict(let path) = self { return path }
+        return ""
+    }
 
     var description: String {
         switch self {
-        case .embeddedWriteFailed(let reason):
-            "EMBEDDED_WRITE_FAILED: " + reason
+        case .embeddedWriteFailed(let reason): code + ": " + reason
+        case .externalConflict(let path): code + ": " + path
         }
     }
 }
@@ -33,7 +45,12 @@ final class MetadataWriteRouter: XMPProvider {
     private let modeProvider: @Sendable () -> String
     /// 内嵌写盘的 dc:subject 风格（leaf/path）；sidecar 由 SidecarXMPProvider 自己持有。
     private let dcSubjectStyle: KeywordDCSubjectStyle
-    private let pendingBackups = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+    private struct PendingBackup: Sendable {
+        let file: MetadataFileSnapshot?
+        let target: MetadataTarget
+        let revision: MetadataFileRevision?
+    }
+    private let pendingBackups = OSAllocatedUnfairLock<[String: PendingBackup]>(initialState: [:])
 
     init(sidecar: SidecarXMPProvider = SidecarXMPProvider(),
          dcSubjectStyle: KeywordDCSubjectStyle = .leaf,
@@ -46,55 +63,29 @@ final class MetadataWriteRouter: XMPProvider {
     // MARK: - 目标解析
 
     func target(for photoPath: String) -> MetadataTarget {
-        let resolvedSidecar = SidecarXMPProvider.resolveSidecarPath(photoPath)
-        let hasSidecar = FileManager.default.fileExists(atPath: resolvedSidecar)
-        var kind = MetadataTargetPolicy.resolve(
-            photoPath: photoPath,
-            mode: modeProvider(),
-            sidecarExists: hasSidecar,
-            isJPEG: MetadataTargetPolicy.isJPEG(photoPath))
-        // RAW+JPEG 同资产：RAW 只能走 sidecar；JPEG 兄弟必须跟随 sidecar，
-        // 否则同一资产会同时存在内嵌与 sidecar 两个真相源。
-        // 只在 auto 模式下做这个覆盖：用户显式选 embedded 时尊重选择。
-        if kind == .embedded, modeProvider() == "auto", Self.rawSiblingExists(for: photoPath) {
-            kind = .sidecar
-        }
+        let mode = modeProvider().lowercased()
+        let jpeg = MetadataTargetPolicy.isJPEG(photoPath)
+        let files = SidecarXMPProvider.resolveFiles(photoPath, checkRaw: jpeg && mode == "auto")
+        let kind = MetadataTargetPolicy.resolve(
+            photoPath: photoPath, mode: mode,
+            sidecarExists: files.preferSidecar,
+            isJPEG: jpeg)
         return MetadataTarget(
-            photoPath: photoPath,
-            kind: kind,
-            writePath: kind == .sidecar ? resolvedSidecar : photoPath)
-    }
-
-    /// 同 basename 的 RAW 兄弟（大小写不敏感）。只查盘上是否存在，不做资产库推断。
-    static func rawSiblingExists(for photoPath: String) -> Bool {
-        let url = URL(fileURLWithPath: photoPath)
-        let stem = url.deletingPathExtension().lastPathComponent
-        let directory = url.deletingLastPathComponent()
-        let rawExtensions = ["dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw", "iiq", "3fr", "erf", "mef"]
-        return rawExtensions.contains { ext in
-            FileManager.default.fileExists(
-                atPath: directory.appendingPathComponent(stem + "." + ext).path)
-                || FileManager.default.fileExists(
-                    atPath: directory.appendingPathComponent(stem + "." + ext.uppercased()).path)
-        }
+            photoPath: photoPath, kind: kind,
+            writePath: kind == .sidecar ? files.path : photoPath)
     }
 
     // MARK: - XMPProvider
 
     func readKeywords(photoPath: String) async throws -> [String] {
-        switch target(for: photoPath).kind {
-        case .sidecar:
-            return try await sidecar.readKeywords(photoPath: photoPath)
-        case .embedded:
-            let attributes = try await readEmbedded(photoPath: photoPath)
-            return attributes.keywords ?? []
-        }
+        try await readAttributes(photoPath: photoPath).keywords ?? []
     }
 
     func readAttributes(photoPath: String) async throws -> MetadataWriteAttributes {
-        switch target(for: photoPath).kind {
+        let target = target(for: photoPath)
+        switch target.kind {
         case .sidecar:
-            return try await sidecar.readAttributes(photoPath: photoPath)
+            return try sidecar.readAttributes(xmpPath: target.writePath)
         case .embedded:
             return try await readEmbedded(photoPath: photoPath)
         }
@@ -102,36 +93,31 @@ final class MetadataWriteRouter: XMPProvider {
 
     func writeAttributes(photoPath: String, attributes: MetadataWriteAttributes) async throws {
         let target = target(for: photoPath)
+        let pendingBackup = takePendingBackup(for: photoPath)
+        if let pendingBackup, pendingBackup.target != target {
+            throw MetadataWriteRouterError.externalConflict(pendingBackup.target.writePath)
+        }
         switch target.kind {
         case .sidecar:
-            try await sidecar.writeAttributes(photoPath: photoPath, attributes: attributes)
+            let revision = MetadataFileRevision(path: target.writePath)
+            if let pendingBackup, pendingBackup.revision != revision {
+                throw MetadataWriteRouterError.externalConflict(target.writePath)
+            }
+            if let file = pendingBackup?.file, MetadataFileRevision(path: file.path) != file.revision {
+                throw MetadataWriteRouterError.externalConflict(target.writePath)
+            }
+            try sidecar.writeAttributes(xmpPath: target.writePath, attributes: attributes,
+                                        revision: revision, backup: pendingBackup?.file)
         case .embedded:
-            let pendingBackup = takePendingBackup(for: photoPath)
-            // 自建备份（调用方没先 backup()）不会进任何 deliveries 行：
-            // 失败/成功都立刻删除，避免原片旁堆积 .gather-header-* 孤儿。
-            let ownsBackup = pendingBackup == nil
-            let backupPath = pendingBackup
-                ?? photoPath + ".gather-header-" + UUID().uuidString.lowercased()
             do {
                 _ = try await JPEGMetadataWriter.write(
-                    photoPath: photoPath, attributes: attributes,
-                    headerBackupPath: backupPath, dcSubjectStyle: dcSubjectStyle)
+                    photoPath: photoPath, attributes: attributes, backup: pendingBackup?.file,
+                    expectedRevision: pendingBackup?.revision, keepBackup: pendingBackup != nil,
+                    dcSubjectStyle: dcSubjectStyle, isEmbeddedTarget: { self.target(for: $0).kind == .embedded })
+            } catch EmbeddedSessionError.externalConflict {
+                throw MetadataWriteRouterError.externalConflict(target.writePath)
             } catch {
-                if ownsBackup {
-                    do {
-                        try FileManager.default.removeItem(atPath: backupPath)
-                    } catch {
-                        GatherLogger.log("embedded self-backup cleanup failed", level: .debug)
-                    }
-                }
                 throw MetadataWriteRouterError.embeddedWriteFailed(String(describing: error))
-            }
-            if ownsBackup {
-                do {
-                    try FileManager.default.removeItem(atPath: backupPath)
-                } catch {
-                    GatherLogger.log("embedded self-backup cleanup failed", level: .debug)
-                }
             }
         }
     }
@@ -140,20 +126,34 @@ final class MetadataWriteRouter: XMPProvider {
         let target = target(for: photoPath)
         switch target.kind {
         case .sidecar:
-            return try await sidecar.backup(photoPath: photoPath)
+            let revision = MetadataFileRevision(path: target.writePath)
+            let backup = try sidecar.backup(xmpPath: target.writePath)
+            let file = backup.isEmpty ? nil : try MetadataFileSnapshot(backup)
+            pendingBackups.withLock {
+                $0[photoPath] = PendingBackup(file: file, target: target, revision: revision)
+            }
+            return backup
         case .embedded:
             guard FileManager.default.fileExists(atPath: photoPath) else { return "" }
             let backupPath = photoPath + ".gather-header-" + UUID().uuidString.lowercased()
             do {
-                let data = try Data(contentsOf: URL(fileURLWithPath: photoPath))
-                let document = try JPEGDocument(data: data)
-                let header = data.prefix(data.count - document.scan.count)
-                try Data(header).write(to: URL(fileURLWithPath: backupPath))
+                let source = try FileHandle(forReadingFrom: URL(fileURLWithPath: photoPath))
+                defer { closeQuietly(source) }
+                guard let revision = MetadataFileRevision(handle: source) else {
+                    throw JPEGMetadataWriterError.backupFailed("cannot stat JPEG")
+                }
+                let header = try JPEGSegmentScanner.readHeader(from: source)
+                try header.scanner.finish()
+                try revision.requireUnchanged(at: photoPath)
+                try header.bytes.write(to: URL(fileURLWithPath: backupPath), options: .atomic)
+                let file = try MetadataFileSnapshot(backupPath)
+                pendingBackups.withLock {
+                    $0[photoPath] = PendingBackup(file: file, target: target, revision: revision)
+                }
             } catch {
                 throw MetadataWriteRouterError.embeddedWriteFailed(
                     "header backup failed: " + String(describing: error))
             }
-            storePendingBackup(backupPath, for: photoPath)
             return backupPath
         }
     }
@@ -163,25 +163,11 @@ final class MetadataWriteRouter: XMPProvider {
         // 这个已经用过的路径（成功后也不删）→ 原片旁堆积 .gather-header-* 孤儿。
         _ = takePendingBackup(for: photoPath)
         guard !backupPath.isEmpty else { return }
-        // 备份名的 kind 标记优先于“当下的写目标”：备份创建后 sidecar 可能才出现，
-        // 按当下 target 分派会把 .gather-header- 备份当成 sidecar 内容拷进 .xmp。
-        let isHeaderBackup = backupPath.contains(".gather-header-")
-        let isSidecarBackup = backupPath.contains(".gather-backup-")
-        if isHeaderBackup && !isSidecarBackup {
-            do {
-                try JPEGMetadataWriter.restore(photoPath: photoPath, headerBackupPath: backupPath)
-            } catch {
-                throw MetadataWriteRouterError.embeddedWriteFailed(
-                    "restore failed: " + String(describing: error))
-            }
-            return
-        }
-        if isSidecarBackup {
-            try await sidecar.restore(photoPath: photoPath, backupPath: backupPath)
-            return
-        }
-        // 无标记（旧行）才退回按当前目标类型。
-        if target(for: photoPath).kind == .sidecar {
+        // 备份后侧车可能才出现。只按备份末尾的类型标记分派，旧行无标记才查当前策略。
+        let name = (backupPath as NSString).lastPathComponent
+        let embedded = XMPBackupNaming.source(of: name).map { MetadataTargetPolicy.isJPEG($0.base) }
+            ?? (target(for: photoPath).kind == .embedded)
+        guard embedded else {
             try await sidecar.restore(photoPath: photoPath, backupPath: backupPath)
             return
         }
@@ -253,48 +239,21 @@ final class MetadataWriteRouter: XMPProvider {
     /// 为什么不用 `EmbeddedJPEGSession.open`：那会顺带做整文件哈希与快照，读路径不需要。
     /// 可见性：internal（`MetadataWriteRouterReadTests` 直接测它；本模块外的调用方没有）。
     static func readEmbeddedXMPAttributes(photoPath: String) -> MetadataWriteAttributes? {
-        // 不用 try?：cleanup-ratchet 的 try_optional 是硬门禁，读路径失败只在本地返回 nil。
-        let handle: FileHandle
         do {
-            handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: photoPath))
+            let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: photoPath))
+            defer { closeQuietly(handle) }
+            let segments = try JPEGSegmentScanner.readHeader(
+                from: handle, limit: EmbeddedJPEGSession.headerLimit).scanner.segments
+            guard segments.contains(where: \.isXMP) else { return nil }
+            return XMPPacketReader.attributes(segments: segments)
         } catch {
             return nil
         }
-        defer {
-            do { try handle.close() } catch {}
-        }
-        var scanner = JPEGSegmentScanner()
-        var headerBytes: Int64 = 0
-        while headerBytes < EmbeddedJPEGSession.headerLimit, scanner.scanOffset == nil {
-            let chunk: Data
-            do {
-                chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
-            } catch {
-                return nil
-            }
-            if chunk.isEmpty { break }
-            headerBytes += Int64(chunk.count)
-            do {
-                _ = try scanner.feed(chunk)
-            } catch {
-                return nil
-            }
-        }
-        // 没有 XMP 包 / 不是 JPEG 头部 → nil（调用方保留 ImageIO 基线）。
-        // 注意不能只看 attributes(segments:) 是否为 nil：没有 XMP 时它仍会给出
-        // 一个空属性（reader 的设计是"能读就给值"）。这里显式要求存在 XMP 段，
-        // 否则不如把基线交给 ImageIO（IPTC/EXIF 它读得更全）。
-        guard scanner.segments.contains(where: \.isXMP) else { return nil }
-        return XMPPacketReader.attributes(segments: scanner.segments)
     }
 
     // MARK: - pending 备份表
 
-    private func storePendingBackup(_ backupPath: String, for photoPath: String) {
-        pendingBackups.withLock { $0[photoPath] = backupPath }
-    }
-
-    private func takePendingBackup(for photoPath: String) -> String? {
+    private func takePendingBackup(for photoPath: String) -> PendingBackup? {
         pendingBackups.withLock { $0.removeValue(forKey: photoPath) }
     }
 }

@@ -18,6 +18,14 @@
 import Foundation
 import GatherProtocol
 
+extension XMLParser {
+    /// 部分 Foundation 实现遇到截断的 XML 仍返回 true，并通过 parserError 报错。
+    func parseCompletely() -> Bool {
+        shouldResolveExternalEntities = false
+        return parse() && parserError == nil
+    }
+}
+
 enum XMPPacketReader {
 
     /// 一次解析的完整结果（属性 + 中间分段 + W3 要用的层级关键词）。
@@ -298,8 +306,7 @@ enum XMPPacketReader {
         let builder = XMPPacketTreeBuilder()
         parser.delegate = builder
         parser.shouldProcessNamespaces = false
-        parser.shouldResolveExternalEntities = false
-        guard parser.parse() else { return nil }
+        guard parser.parseCompletely() else { return nil }
         return builder.roots.first
     }
 

@@ -186,6 +186,19 @@ public final class DBConnection: @unchecked Sendable {
         return try body()
     }
 
+    /// 最后一个连接默认在 checkpoint 后删除 WAL 和共享内存文件。
+    /// 仅对即将归档的旧库保留这两个文件，仍由 SQLite 正常执行 checkpoint。
+    func preserveWALForReset() throws {
+        try withConnectionLock {
+            guard let handle else { throw DatabaseError.closed("归档前数据库连接已关闭") }
+            var persist: Int32 = 1
+            let rc = sqlite3_file_control(handle, "main", SQLITE_FCNTL_PERSIST_WAL, &persist)
+            guard rc == SQLITE_OK else {
+                throw DatabaseError(sqliteCode: rc, message: "归档旧库前无法保留 WAL 和 SHM")
+            }
+        }
+    }
+
     public func close() {
         // R6：先关只读池（每条连接自带锁，不会与写连接锁形成环）。
         let pool = readPoolState.withLock { state -> ReadConnectionPool? in

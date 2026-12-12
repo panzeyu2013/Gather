@@ -12,13 +12,12 @@
 //   1. 重建头部（与旧路径共用 JPEGMetadataWriter.segmentEdits）
 //   2. 同目录临时文件写头部 → 分块拷贝扫描段（同时算两个 hasher）→ fsync
 //   3. 替换前校验：扫描摘要一致 + 临时文件 size 正确 + 头部回读跑 XMPPacketReader
-//      与 SidecarXMPProvider.verify 逐字段一致 + 原文件 size/mtime 未变
+//      与 SidecarXMPProvider.verify 逐字段一致 + 原文件身份与版本未变
 //   4. replaceItemAt（保留权限/ACL/xattr）
 //   5. fingerprintAfter = "<新 size>:<新 mtimeMs>:<输出 SHA>"（不重读）
 // 任何一步失败：只删临时文件，原片一个字节都没动。
 import CryptoKit
 import Foundation
-import os
 import GatherPersistence
 import GatherProtocol
 
@@ -112,67 +111,42 @@ public struct EmbeddedJPEGSessionFactory: MetadataRewriteSessionFactory {
         guard isEnabled() else { return nil }
         guard MetadataTargetPolicy.isJPEG(photoPath) else { return nil }
         guard isEmbeddedTarget(photoPath) else { return nil }
-        guard FileManager.default.fileExists(atPath: photoPath) else { return nil }
-        // 已存在 .xmp：读取要叠加 sidecar 覆盖，快路径不合并 → 回旧路径。
-        let sidecar = SidecarXMPProvider.resolveSidecarPath(photoPath)
-        if FileManager.default.fileExists(atPath: sidecar) { return nil }
+        // 工厂也可以由非 router 的调用方构造，同名侧车（含断链）始终排除。
+        guard !SidecarXMPProvider.resolveFiles(photoPath, checkRaw: false).preferSidecar else { return nil }
         return EmbeddedJPEGSession.open(
             photoPath: photoPath, chunkBytes: chunkBytes,
-            dcSubjectStyle: dcSubjectStyle, hooks: hooks)
+            dcSubjectStyle: dcSubjectStyle, hooks: hooks, isEmbeddedTarget: isEmbeddedTarget)
     }
 }
 
 /// 一个已经打开的内嵌目标（快照完成、尚未写盘）。
-final class EmbeddedJPEGSession: MetadataRewriteSession, Sendable {
+actor EmbeddedJPEGSession: MetadataRewriteSession {
     /// 头部（SOI…SOS）字节上限：超过就不做快路径（旧路径没有这个限制，回退即可）。
     static let headerLimit: Int64 = 4 << 20
 
-    let photoPath: String
-    let fingerprintBefore: String
-    let attributes: MetadataWriteAttributes
-    let headerByteCount: Int
+    nonisolated let photoPath: String
+    nonisolated let fingerprintBefore: String
+    nonisolated let attributes: MetadataWriteAttributes
+    nonisolated let headerByteCount: Int
     /// dc:subject 写盘风格（leaf/path），与 sidecar 共用同一设置。
-    let dcSubjectStyle: KeywordDCSubjectStyle
+    nonisolated let dcSubjectStyle: KeywordDCSubjectStyle
     /// lr:hierarchicalSubject（W3 关键词域读取层级；协议面不暴露）。
-    let hierarchicalKeywords: [String]
+    nonisolated let hierarchicalKeywords: [String]
 
-    /// 快照内容（构造后不可变，故 @unchecked Sendable 的并发依据是"除 state 外全 let"）。
+    /// 不可变的打开时快照。
     private let segments: [JPEGSegment]
     /// 原始头部字节（备份用；≤4MiB）。
     private let header: Data
     private let scanOffset: Int64
     /// 写前扫描段 SHA-256（写后必须相等）。
     private let scanDigest: String
-    private let fileSize: Int64
-    private let mtimeRounded: Int64
+    private let revision: MetadataFileRevision
+    private let isEmbeddedTarget: @Sendable (String) -> Bool
     private let chunkBytes: Int
     private let hooks: EmbeddedJPEGSessionHooks
-    private let state = OSAllocatedUnfairLock<State>(initialState: .open)
-    /// 本次会话是否真的新建了 header 备份（复用旧备份时 abort 不能删它）。
-    private let createdBackup = OSAllocatedUnfairLock<Bool>(initialState: false)
-    /// commit 是否**真的成功**（P1-6）。closed 状态本身不足以区分"已提交"与
-    /// "提交失败"：成功之后备份是用户唯一撤销点，失败之后它只是本次会话的垃圾。
-    private let committed = OSAllocatedUnfairLock<Bool>(initialState: false)
-
-    /// 会话状态。closed 也要记住备份路径：commit 之后仍要把 headerBackupPath
-    /// 带进 report（否则交付行拿不到"首次写前的头备份"）。
-    private enum State: Sendable {
-        case open
-        case backup(String)
-        case closed(String)
-
-        var backupPath: String {
-            switch self {
-            case .open: ""
-            case .backup(let path), .closed(let path): path
-            }
-        }
-
-        var isClosed: Bool {
-            if case .closed = self { return true }
-            return false
-        }
-    }
+    // 同一会话的三个操作均无挂起点。不同照片独立执行，不持有跨文件的锁。
+    private var closed = false
+    private var pendingBackup: MetadataFileSnapshot?
 
     private init(
         photoPath: String,
@@ -182,11 +156,11 @@ final class EmbeddedJPEGSession: MetadataRewriteSession, Sendable {
         segments: [JPEGSegment],
         scanOffset: Int64,
         scanDigest: String,
-        fileSize: Int64,
-        mtimeRounded: Int64,
+        revision: MetadataFileRevision,
         chunkBytes: Int,
         dcSubjectStyle: KeywordDCSubjectStyle,
         hooks: EmbeddedJPEGSessionHooks,
+        isEmbeddedTarget: @escaping @Sendable (String) -> Bool,
         hierarchicalKeywords: [String]
     ) {
         self.photoPath = photoPath
@@ -196,11 +170,11 @@ final class EmbeddedJPEGSession: MetadataRewriteSession, Sendable {
         self.segments = segments
         self.scanOffset = scanOffset
         self.scanDigest = scanDigest
-        self.fileSize = fileSize
-        self.mtimeRounded = mtimeRounded
+        self.revision = revision
         self.chunkBytes = max(4096, chunkBytes)
         self.dcSubjectStyle = dcSubjectStyle
         self.hooks = hooks
+        self.isEmbeddedTarget = isEmbeddedTarget
         self.hierarchicalKeywords = hierarchicalKeywords
         self.headerByteCount = Int(scanOffset)
     }
@@ -213,7 +187,8 @@ final class EmbeddedJPEGSession: MetadataRewriteSession, Sendable {
         photoPath: String,
         chunkBytes: Int,
         dcSubjectStyle: KeywordDCSubjectStyle = .leaf,
-        hooks: EmbeddedJPEGSessionHooks
+        hooks: EmbeddedJPEGSessionHooks,
+        isEmbeddedTarget: @escaping @Sendable (String) -> Bool = { _ in true }
     ) -> EmbeddedJPEGSession? {
         let handle: FileHandle
         do {
@@ -225,7 +200,7 @@ final class EmbeddedJPEGSession: MetadataRewriteSession, Sendable {
             return nil
         }
         defer { closeQuietly(handle) }
-        guard let statBefore = fileStat(of: handle), statBefore.size > 0 else { return nil }
+        guard let statBefore = MetadataFileRevision(handle: handle), statBefore.size > 0 else { return nil }
 
         let chunk = max(4096, chunkBytes)
         var scanner = JPEGSegmentScanner()
@@ -293,17 +268,17 @@ final class EmbeddedJPEGSession: MetadataRewriteSession, Sendable {
         let mtimeRounded = Int64(statBefore.mtimeMs.rounded())
         return EmbeddedJPEGSession(
             photoPath: photoPath,
-            fingerprintBefore: "\(statBefore.size):\(mtimeRounded):\(hex(fullHasher.finalize()))",
+            fingerprintBefore: "\(statBefore.size):\(mtimeRounded):\(jpegDigestHex(fullHasher.finalize()))",
             attributes: reading.attributes,
             header: header,
             segments: headerSegments,
             scanOffset: Int64(header.count),
-            scanDigest: hex(scanHasher.finalize()),
-            fileSize: statBefore.size,
-            mtimeRounded: mtimeRounded,
+            scanDigest: jpegDigestHex(scanHasher.finalize()),
+            revision: statBefore,
             chunkBytes: chunk,
             dcSubjectStyle: dcSubjectStyle,
             hooks: hooks,
+            isEmbeddedTarget: isEmbeddedTarget,
             hierarchicalKeywords: reading.hierarchicalKeywords)
     }
 
@@ -311,257 +286,156 @@ final class EmbeddedJPEGSession: MetadataRewriteSession, Sendable {
 
     /// 头部备份（幂等）。与旧路径同一个命名前缀（交付层/恢复按前缀认种类）。
     func writeHeaderBackup() async throws -> String {
-        let current = state.withLock { $0 }
-        if case .backup(let path) = current { return path }
-        if current.isClosed { throw EmbeddedSessionError.alreadyClosed }
+        guard !closed else { throw EmbeddedSessionError.alreadyClosed }
+        if let pendingBackup {
+            try pendingBackup.requireUnchanged()
+            return pendingBackup.path
+        }
         let path = photoPath + ".gather-header-" + UUID().uuidString.lowercased()
         do {
             // 原子写：中途失败只留临时文件，不会留下"SOI 开头但被截断"的坏备份
             // 被 restore 当成本次写入的还原点。
             try header.write(to: URL(fileURLWithPath: path), options: .atomic)
+            pendingBackup = try MetadataFileSnapshot(path)
         } catch {
             throw EmbeddedSessionError.backupFailed(String(describing: error))
         }
-        createdBackup.withLock { $0 = true }
-        state.withLock { if case .open = $0 { $0 = .backup(path) } }
         return path
     }
 
     func commit(_ attributes: MetadataWriteAttributes) async throws -> MetadataRewriteReport {
-        // 关闭会话：成功/失败都不再接受第二次 commit（文件已被替换或已放弃）。
-        // 注意这里先置 closed 再写盘：所以 closed 不等于"提交成功"，成功与否看
-        // committed 标记（abort 的删除判据，P1-6）。
-        let backupPath = try state.withLock { state -> String in
-            if state.isClosed { throw EmbeddedSessionError.alreadyClosed }
-            let path = state.backupPath
-            state = .closed(path)
-            return path
-        }
-        let report = try performCommit(attributes, headerBackupPath: backupPath)
-        committed.withLock { $0 = true }
+        guard !closed else { throw EmbeddedSessionError.alreadyClosed }
+        closed = true
+        let report = try performCommit(attributes)
+        // 成功后备份归交付记录所有。失败时保留至显式 abort，供交付层重试。
+        pendingBackup = nil
         return report
     }
 
-    /// 放弃：不写盘就没有需要撤销的副作用；本次新建的 header 备份要删掉。
-    ///
-    /// 原实现只判 `state.isClosed`，而 commit 在写盘**之前**就把状态置成 .closed，
-    /// 于是 commit 失败后的 abort 直接返回：本次新建的 .gather-header- 备份成了
-    /// 孤儿（P1-6）。现在区分两种 closed：
-    /// - closed 且 committed = 写盘已成功 → 备份是唯一撤销点，绝不删；
-    /// - closed 但没提交（commit 抛错 / 从未 commit）→ 照删不误。
     func abort() async {
-        let didCommit = committed.withLock { $0 }
-        let backupPath = state.withLock { state -> String in
-            if state.isClosed, didCommit { return "" }
-            let path = state.backupPath
-            state = .closed(path)
-            return path
-        }
-        guard !backupPath.isEmpty, createdBackup.withLock({ $0 }) else { return }
-        do {
-            try FileManager.default.removeItem(atPath: backupPath)
-        } catch {
-            GatherLogger.log(
-                "embedded header backup cleanup failed: \(error)", level: .debug)
-            return
-        }
-        // 文件已删：状态里不能继续留着这个不存在的路径（commit 之后只剩诊断用途）。
-        state.withLock { state in
-            if case .closed = state { state = .closed("") }
-        }
+        closed = true
+        pendingBackup?.discard()
+        pendingBackup = nil
     }
 
-    // MARK: - 提交（一次写 + 一次顺序遍历）
-
-    private func performCommit(
-        _ attributes: MetadataWriteAttributes, headerBackupPath: String
-    ) throws -> MetadataRewriteReport {
+    private func performCommit(_ attributes: MetadataWriteAttributes) throws -> MetadataRewriteReport {
         // 与旧路径同一个守卫：空属性不写盘（避免写出只有骨架的 XMP）。
         guard !attributes.isEmpty else {
             throw EmbeddedSessionError.verificationFailed("empty attributes")
         }
-        let temporary = JPEGMetadataWriter.temporaryPath(for: photoPath)
-        var installed = false
-        defer {
-            if !installed { JPEGMetadataWriter.removeTemporary(temporary) }
-        }
-
         // 1) 新头部（与旧路径共用段编辑逻辑）
         let rebuilt = try JPEGMetadataWriter.rewriteHeader(
             segments: segments, attributes: attributes, target: photoPath,
             dcSubjectStyle: dcSubjectStyle)
 
         // 2) 临时文件：头部 + 流式拷贝扫描段（同时算输出 SHA 与扫描 SHA）
-        let copy = try writeTemporary(
-            header: rebuilt.header, scanOffset: scanOffset, to: temporary)
+        var outputHasher = CryptoKit.SHA256()
+        var scanHasher = CryptoKit.SHA256()
+        outputHasher.update(data: rebuilt.header)
+        let staged: MetadataFileSnapshot
+        do {
+            let source = try FileHandle(forReadingFrom: URL(fileURLWithPath: photoPath))
+            defer { closeQuietly(source) }
+            guard MetadataFileRevision(handle: source) == revision else {
+                throw EmbeddedSessionError.externalConflict("source changed before copy")
+            }
+            try source.seek(toOffset: UInt64(scanOffset))
+            let onReadBytes = hooks.onReadBytes
+            staged = try JPEGMetadataWriter.stage(
+                for: photoPath, header: rebuilt.header, source: source, chunkBytes: chunkBytes
+            ) { chunk in
+                outputHasher.update(data: chunk)
+                scanHasher.update(data: chunk)
+                onReadBytes?(chunk.count)
+            }
+        } catch JPEGMetadataWriterError.atomicWriteFailed(let reason) {
+            throw EmbeddedSessionError.atomicWriteFailed(reason)
+        } catch let error as EmbeddedSessionError {
+            throw error
+        } catch {
+            throw EmbeddedSessionError.atomicWriteFailed(String(describing: error))
+        }
+        var installed = false
+        defer { if !installed { staged.discard() } }
 
-        // 3) 替换前校验（失败只删临时文件）
+        // 3) 只回读临时头部，扫描段的散列在写入时计算。
         try hooks.beforeVerification?()
-        let writtenScanDigest = hex(copy.scanHasher.finalize())
-        guard writtenScanDigest == scanDigest else {
+        let bytesAfter = Int64(rebuilt.header.count) + revision.size - scanOffset
+        guard staged.revision.size == bytesAfter, jpegDigestHex(scanHasher.finalize()) == scanDigest else {
             throw EmbeddedSessionError.externalConflict("scan bytes changed during copy")
         }
-        try verifyTemporary(
-            temporary, headerBytes: rebuilt.header.count, scanBytes: copy.scanBytes,
-            attributes: attributes)
-        guard let statNow = currentFileStat(), statNow.size == fileSize,
-              Int64(statNow.mtimeMs.rounded()) == mtimeRounded else {
-            throw EmbeddedSessionError.externalConflict("source changed before replace")
-        }
+        try verifyTemporary(staged.path, header: rebuilt.header, attributes: attributes)
         try hooks.beforeInstall?()
+        guard isEmbeddedTarget(photoPath) else {
+            throw EmbeddedSessionError.externalConflict("write target changed during commit")
+        }
+        try pendingBackup?.requireUnchanged()
 
-        // 4) 原子替换（保留权限/ACL/xattr）。校验全部前移，这里不存在回滚路径。
+        // 4) 复核临时文件和原片后原子替换。
         do {
-            try JPEGMetadataWriter.install(temporary: temporary, at: photoPath)
+            try staged.install(at: photoPath, replacing: revision)
+        } catch let conflict as EmbeddedSessionError {
+            throw conflict
         } catch {
             throw EmbeddedSessionError.atomicWriteFailed(String(describing: error))
         }
         installed = true
 
         // 5) 写后指纹：size/mtime 取替换后的 stat，SHA 用第 2 步已算出的输出摘要（不重读）
-        let bytesAfter = Int64(rebuilt.header.count) + copy.scanBytes
-        let statAfter = currentFileStat()
+        let statAfter = tsStat(photoPath)
         let fingerprintAfter: String
         if let statAfter {
             fingerprintAfter = "\(statAfter.size):\(Int64(statAfter.mtimeMs.rounded())):"
-                + hex(copy.outputHasher.finalize())
+                + jpegDigestHex(outputHasher.finalize())
         } else {
             // 替换已成功但 stat 失败：指纹留给调用方回退计算（不谎报大小）。
             fingerprintAfter = ""
         }
         return MetadataRewriteReport(
-            bytesBefore: fileSize,
+            bytesBefore: revision.size,
             bytesAfter: statAfter?.size ?? bytesAfter,
             fingerprintAfter: fingerprintAfter,
             scanDigest: scanDigest,
             touchedIIM: rebuilt.touchedIIM,
-            headerBackupPath: headerBackupPath)
+            headerBackupPath: pendingBackup?.path ?? "")
     }
 
-    private struct CopyResult {
-        var outputHasher: CryptoKit.SHA256
-        var scanHasher: CryptoKit.SHA256
-        var scanBytes: Int64
-    }
-
-    /// 写临时文件：头部一次写入，扫描段按块拷贝（源按块读，同时喂两个 hasher）。
-    private func writeTemporary(
-        header: Data, scanOffset: Int64, to path: String
-    ) throws -> CopyResult {
-        guard FileManager.default.createFile(atPath: path, contents: nil) else {
-            throw EmbeddedSessionError.atomicWriteFailed("cannot create temporary file")
-        }
-        let destination: FileHandle
-        let source: FileHandle
-        do {
-            destination = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
-            source = try FileHandle(forReadingFrom: URL(fileURLWithPath: photoPath))
-        } catch {
-            throw EmbeddedSessionError.atomicWriteFailed(String(describing: error))
-        }
-        defer {
-            closeQuietly(destination)
-            closeQuietly(source)
-        }
-        var outputHasher = CryptoKit.SHA256()
-        var scanHasher = CryptoKit.SHA256()
-        outputHasher.update(data: header)
-        var scanBytes: Int64 = 0
-        do {
-            try destination.write(contentsOf: header)
-            try source.seek(toOffset: UInt64(scanOffset))
-            while true {
-                let buffer = try source.read(upToCount: chunkBytes) ?? Data()
-                if buffer.isEmpty { break }
-                try destination.write(contentsOf: buffer)
-                outputHasher.update(data: buffer)
-                scanHasher.update(data: buffer)
-                scanBytes += Int64(buffer.count)
-                hooks.onReadBytes?(buffer.count)
-            }
-            try destination.synchronize()
-        } catch {
-            throw EmbeddedSessionError.atomicWriteFailed(String(describing: error))
-        }
-        return CopyResult(outputHasher: outputHasher, scanHasher: scanHasher, scanBytes: scanBytes)
-    }
-
-    /// 替换前对**临时文件**做三重校验：size、头部回读解析、逐字段比对。
-    /// 校验对象必须是落盘字节（不是内存里的那一份），否则"写坏的临时文件"会漏检。
-    private func verifyTemporary(
-        _ path: String, headerBytes: Int, scanBytes: Int64, attributes: MetadataWriteAttributes
-    ) throws {
-        guard let stat = tsStat(path), stat.size == Int64(headerBytes) + scanBytes else {
-            throw EmbeddedSessionError.verificationFailed("temporary size mismatch")
-        }
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
-        } catch {
-            throw EmbeddedSessionError.verificationFailed(String(describing: error))
-        }
-        defer { closeQuietly(handle) }
-        let writtenHeader: Data
-        do {
-            writtenHeader = try handle.read(upToCount: headerBytes) ?? Data()
-        } catch {
-            throw EmbeddedSessionError.verificationFailed(String(describing: error))
-        }
-        guard writtenHeader.count == headerBytes else {
-            throw EmbeddedSessionError.verificationFailed("temporary header truncated")
-        }
+    private func verifyTemporary(_ path: String, header: Data, attributes: MetadataWriteAttributes) throws {
         var scanner = JPEGSegmentScanner()
         do {
-            _ = try scanner.feed(writtenHeader)
+            let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+            defer { closeQuietly(handle) }
+            guard let written = try handle.read(upToCount: header.count), written == header,
+                  try !scanner.feed(written), scanner.isCompleteHeader else {
+                throw EmbeddedSessionError.verificationFailed("temporary header mismatch")
+            }
+        } catch let error as EmbeddedSessionError {
+            throw error
         } catch {
-            throw EmbeddedSessionError.verificationFailed("header reparse failed: \(error)")
-        }
-        guard scanner.scanOffset == nil else {
-            throw EmbeddedSessionError.verificationFailed("header contains SOS marker")
+            throw EmbeddedSessionError.verificationFailed(String(describing: error))
         }
         guard let actual = XMPPacketReader.attributes(segments: scanner.segments) else {
             throw EmbeddedSessionError.verificationFailed("written XMP packet unreadable")
         }
         // 与旧路径同一份逐字段校验（rating/label/keywords/descriptive/triageSignal）。
         try SidecarXMPProvider.verify(
-            xmpPath: photoPath, expected: attributes, actual: actual)
-    }
-
-    // MARK: - 文件系统助手
-
-    /// fstat 打开的这个句柄（不是 path stat）：确认"正在读的文件"身份。
-    private static func fileStat(of handle: FileHandle) -> (size: Int64, mtimeMs: Double)? {
-        var info = stat()
-        guard fstat(handle.fileDescriptor, &info) == 0 else { return nil }
-        #if canImport(Glibc)
-        let mtimeMs = Double(info.st_mtim.tv_sec) * 1000 + Double(info.st_mtim.tv_nsec) / 1_000_000
-        #else
-        let mtimeMs = Double(info.st_mtimespec.tv_sec) * 1000
-            + Double(info.st_mtimespec.tv_nsec) / 1_000_000
-        #endif
-        return (Int64(info.st_size), mtimeMs)
-    }
-
-    /// 路径当前指向的文件的 size/mtime（替换前的"源文件未变"判定）。
-    private func currentFileStat() -> (size: Int64, mtimeMs: Double)? {
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: photoPath))
-        } catch {
-            return nil
-        }
-        defer { closeQuietly(handle) }
-        return Self.fileStat(of: handle)
+            xmpPath: photoPath, expected: attributes, actual: actual, dcSubjectStyle: dcSubjectStyle)
     }
 }
 
-// MARK: - 文件内助手
+private let hexDigits = Array("0123456789abcdef".utf8)
 
-private func hex(_ digest: CryptoKit.SHA256.Digest) -> String {
-    digest.map { String(format: "%02x", $0) }.joined()
+func jpegDigestHex(_ digest: CryptoKit.SHA256.Digest) -> String {
+    var bytes = [UInt8]()
+    bytes.reserveCapacity(64)
+    for byte in digest {
+        bytes.append(hexDigits[Int(byte >> 4)])
+        bytes.append(hexDigits[Int(byte & 15)])
+    }
+    return String(decoding: bytes, as: UTF8.self)
 }
 
-private func closeQuietly(_ handle: FileHandle) {
+func closeQuietly(_ handle: FileHandle) {
     do {
         try handle.close()
     } catch {

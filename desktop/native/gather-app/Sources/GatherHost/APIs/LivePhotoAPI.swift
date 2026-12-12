@@ -428,10 +428,7 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
         _ rows: [PhotoPageRow], expandVariants: Bool,
         memberRoles: [String: String], faceCounts: [String: Int]
     ) -> [PhotoData] {
-        func groupKey(_ row: PhotoPageRow) -> String {
-            if let assetId = row.assetId, !assetId.isEmpty { return assetId }
-            return "photo:\(row.id)"
-        }
+        let groupKey: (PhotoPageRow) -> String = { row in row.assetId.flatMap { $0.isEmpty ? nil : $0 } ?? row.id }
 
         func toVariants(_ rows: [PhotoPageRow]) -> [PhotoVariant] {
             rows.map { row in
@@ -476,11 +473,13 @@ public final class LivePhotoAPI: PhotoAPI, @unchecked Sendable {
                 toPhotoData(row, variants: variants[groupKey(row)] ?? toVariants([row]))
             }
         }
+        // 同角色按导入顺序选代表，与图库全选保持一致，倒序浏览只改变显示顺序。
+        func rank(_ row: PhotoPageRow) -> (Int, Int64) {
+            let role = memberRoles[row.id]
+            return (role == "raw" ? 0 : role == "camera_jpeg" ? 1 : 2, row.rowid)
+        }
         return order.compactMap { key in
-            guard let variants = groups[key] else { return nil }
-            let preferred = variants.first { memberRoles[$0.id] == "raw" }
-                ?? variants.first { memberRoles[$0.id] == "camera_jpeg" }
-                ?? variants[0]
+            guard let variants = groups[key], let preferred = variants.min(by: { rank($0) < rank($1) }) else { return nil }
             return toPhotoData(preferred, variants: toVariants(variants))
         }
     }

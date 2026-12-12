@@ -530,6 +530,38 @@ struct DeliveryRepoTests {
         #expect(try repo.listItems(sessionId: "s2").map(\.xmpPath) == ["/v/IMG_2.xmp"])
     }
 
+    @Test("大批量工作区交付摘要按会话计交付，按照片计入各自的写回项")
+    func deliverySummariesPreserveSessionScope() throws {
+        let (db, repo) = try makeRepo()
+        defer { db.close() }
+        let reader: any DeliverySummaryReading = DeliverySummaryQuery(connection: db)
+        #expect(try reader.sessionListSummaries(sessionIds: []).isEmpty)
+        _ = try repo.createOrGet(xmpPath: xmp, photoPath: photo, revision: 1)
+        for id in ["s1", "s2"] {
+            try DeliveryTestSupport.insertPhoto(db, id: "p-\(id)", sessionId: id)
+            _ = try repo.linkSession(xmpPath: xmp, sessionId: id)
+        }
+        try repo.upsertItem(xmpPath: xmp, photoId: "p-s1", module: .culling, status: .written)
+        try repo.upsertItem(xmpPath: xmp, photoId: "p-s1", module: .similarity, status: .written)
+        try repo.upsertItem(xmpPath: xmp, photoId: "p-s2", module: .metadata, status: .failed)
+        try driveToWritten(repo, xmpPath: xmp, revision: 1)
+
+        let ids = ["s1"] + (1...1099).map { "empty-\($0)" } + ["s2", "s1"]
+        let grouped = try reader.sessionListSummaries(sessionIds: ids)
+        #expect(grouped.count == 1101)
+        #expect(grouped["empty-1"]?.isEmpty == true)
+        #expect(grouped["s1"] == DeliverySessionSummary(deliveryCounts: [.written: 1], itemCounts: [.written: 2]))
+        #expect(grouped["s2"] == DeliverySessionSummary(deliveryCounts: [.written: 1], itemCounts: [.failed: 1]))
+
+        // 共享文件在另一会话写失败，两个命中模块都看到失败，但 s1 只计该路径一次。
+        // s2 自己只有 metadata 项，不能借用 s1 的模块归属。
+        let modules: [DeliveryModule] = [.culling, .faceKeyword, .similarity]
+        #expect(try reader.metadataSummary(sessionId: "s1", module: .culling).failed == 1)
+        #expect(try reader.xmpCounts(sessionId: "s1", modules: modules) == WorkspaceXmpCounts(pending: 1, conflict: 0))
+        #expect(try reader.xmpCounts(sessionId: "s2", modules: modules) == WorkspaceXmpCounts(pending: 0, conflict: 0))
+        #expect(try reader.summary(sessionId: "s2", module: .culling).isEmpty)
+    }
+
     @Test func deleteItemsOnlyRemovesRequestedStatuses() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }

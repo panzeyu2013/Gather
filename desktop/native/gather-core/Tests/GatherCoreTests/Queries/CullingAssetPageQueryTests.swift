@@ -29,6 +29,7 @@ struct CullingAssetPageQueryBoundaryTests {
             try queryInsertPhoto(db, id: "other\(i)", sessionId: "other")
         }
         try queryInsertPhoto(db, id: "tail", sessionId: "s")
+        try db.exec("UPDATE photos SET rowid = 1000000 WHERE id = 'tail'")
 
         let query = CullingAssetPageQuery(connection: db)
         func page(after cursor: CullingPageCursor? = nil, limit: Int) throws
@@ -45,6 +46,7 @@ struct CullingAssetPageQueryBoundaryTests {
         #expect(next.cursor?.rowId == 5)
         let sparse = try page(after: next.cursor, limit: 1)
         #expect(sparse.rows.map(\.id) == ["tail"])
+        #expect(sparse.cursor?.rowId == 1_000_000)
         #expect(try page(after: sparse.cursor, limit: 1).rows.isEmpty)
 
         let gallery = try PhotoRepo(connection: db).getAssetPage(sessionId: "s", afterFirstRowid: nil, limit: 2)
@@ -58,6 +60,21 @@ struct CullingAssetPageQueryBoundaryTests {
         let descendingNext = try filter.assetPage(
             sessionId: "s", criteria: empty, afterFirstRowid: descending.cursor, limit: 1, descending: true)
         #expect(descendingNext.rows.map(\.id) == ["legacy-2"])
+
+        // 从非首张变体定位时，两处都要包含锚点，之后的游标才排除锚点。
+        let anchored = try query.pageSorted(
+            sessionId: "s", scope: .all, filter: .init(), similarity: nil,
+            sort: .importOrder, cursor: nil, limit: 1, startAtPhotoId: "raw")
+        let repo = PhotoRepo(connection: db)
+        let reverse = try repo.galleryPage(PhotoPageQuery(
+            sessionId: "s", limit: 1, sortOrder: "desc", startAtPhotoId: "raw"))
+        #expect(anchored.rows.map(\.id) == ["jpeg", "raw"])
+        #expect(reverse.rows.map(\.id) == ["raw", "jpeg"])
+        #expect(reverse.cursor == anchored.cursor?.rowId)
+        #expect(try page(after: anchored.cursor, limit: 1).rows.map(\.id) == ["legacy-1"])
+        let end = try repo.galleryPage(PhotoPageQuery(
+            sessionId: "s", limit: 1, afterFirstRowid: reverse.cursor, sortOrder: "desc"))
+        #expect(end.rows.isEmpty && end.cursor == nil)
     }
 
     @Test("filtered 页取整组变体，游标严格大于首选行 rowid")
@@ -351,6 +368,16 @@ struct CullingAssetPageQueryBoundaryTests {
         #expect(page.cursor == 801)
         #expect(Set(page.rows.map(\.id)).count == 801)
         #expect(try query.countFiltered(sessionId: "s", filter: filter) == 801)
+
+        // 图库按物理导入顺序展示变体。第一组的晚到照片排在第 801 组之后，
+        // 降序时仍应出现在最前面，游标保持为末组第一张的 rowid。
+        try queryInsertPhoto(db, id: "late", sessionId: "s", assetId: "ca1")
+        let gallery = try PhotoRepo(connection: db).getAssetPage(sessionId: "s", limit: 801)
+        let reverse = try PhotoFilterQuery(connection: db).assetPage(
+            sessionId: "s", criteria: nil, afterFirstRowid: nil, limit: 801, descending: true)
+        #expect(gallery.rows.suffix(2).map(\.id) == ["cp801", "late"])
+        #expect(reverse.rows.prefix(2).map(\.id) == ["late", "cp801"])
+        #expect(gallery.cursor == 801 && reverse.cursor == 1)
     }
 }
 

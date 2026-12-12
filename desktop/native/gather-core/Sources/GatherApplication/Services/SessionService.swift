@@ -110,7 +110,9 @@ public final class SessionService {
     }
 
     public func listSessions() throws -> [SessionData] {
-        try sessionRepo.list().map { try toSessionData($0) }
+        let rows = try sessionRepo.list()
+        let summaries = try deliverySummary.sessionListSummaries(sessionIds: rows.map(\.id))
+        return try rows.map { try toSessionData($0, summary: summaries[$0.id]) }
     }
 
     public func getSession(_ sessionId: String) throws -> SessionData? {
@@ -509,12 +511,12 @@ public final class SessionService {
     /// （D-021）：写回态由 deliveries + delivery_items 聚合派生（无交付 → idle），
     /// 失败数取 failed item 计数；import_source 无替代列，返回空串（调用方/UI
     /// 不依赖该字段，保留它只为协议形状不变）。
-    private func toSessionData(_ row: SessionRow) throws -> SessionData {
+    private func toSessionData(_ row: SessionRow, summary: DeliverySessionSummary? = nil) throws -> SessionData {
         guard let status = SessionStatus(rawValue: row.status),
               let analysis = AnalysisStatus(rawValue: row.analysisStatus) else {
             throw SessionServiceError.sessionNotFound
         }
-        let delivery = try deliverySummary.summary(sessionId: row.id)
+        let delivery = try summary ?? deliverySummary.summary(sessionId: row.id)
         return SessionData(
             id: row.id,
             name: row.name,

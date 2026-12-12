@@ -137,28 +137,43 @@ struct APIPhotoTests {
         #expect(empty.cursor == nil)
     }
 
-    @Test("photo.page preserves separate assets for legacy empty asset IDs")
+    @Test("图库按数据库的逻辑资产键折叠，空键、旧前缀和同键变体与全选一致")
     func pageKeepsLegacyUngroupedPhotosSeparate() async throws {
         let fixture = try PhotoAPIFixture()
         let session = try fixture.makeSession()
-        try fixture.addPhotos(session, ["/legacy/a.jpg", "/legacy/b.jpg"])
-        try fixture.db.exec("PRAGMA foreign_keys = OFF")
-        try fixture.db.exec("UPDATE photos SET asset_id = ''")
-        try fixture.db.exec("PRAGMA foreign_keys = ON")
+        try fixture.db.exec("""
+            INSERT INTO assets (id, created_at, updated_at)
+            VALUES ('', 't', 't'), ('photo:single', 't', 't'), ('shared', 't', 't');
+            """)
+        _ = try fixture.db.prepare("""
+            INSERT INTO photos (id, session_id, filepath, filename, asset_id, created_at, updated_at)
+            VALUES ('single', ?1, '/a.jpg', 'a.jpg', NULL, 't', 't'),
+                   ('second', ?1, '/b.jpg', 'b.jpg', '', 't', 't'),
+                   ('prefixed', ?1, '/c.jpg', 'c.jpg', 'photo:single', 't', 't'),
+                   ('shared', ?1, '/d.jpg', 'd.jpg', '', 't', 't'),
+                   ('member', ?1, '/e.jpg', 'e.jpg', 'shared', 't', 't')
+            """).run([.text(session)])
 
         let filter = FilterGroup(logic: .and, conditions: [
             .rule(FilterRule(field: "filename", operator: .contains, value: .string(".jpg"))),
         ])
+        let collapsed = ["single", "second", "prefixed", "shared"]
         for criteria in [nil, filter] {
             for expand in [false, true] {
                 let page = try await fixture.photoAPI.page(
                     try PhotoPageQuery(sessionId: session, expandVariants: expand, criteria: criteria))
-                #expect(page.rows.map(\.filename) == ["a.jpg", "b.jpg"])
-                #expect(page.rows.allSatisfy { row in
+                let selected = try await fixture.photoAPI.select(PhotoSelectionQuery(
+                    sessionId: session, criteria: criteria, expandVariants: expand))
+                #expect(page.rows.map(\.id) == (expand ? collapsed + ["member"] : collapsed))
+                #expect(page.rows.map(\.id) == selected.ids)
+                #expect(page.rows.prefix(2).allSatisfy { row in
                     row.assetId == nil && row.variantCount == 1 && row.variants?.first?.photoId == row.id
                 })
+                #expect(page.rows.last?.variants?.map(\.photoId) == ["shared", "member"])
             }
         }
+        let reverse = try await fixture.photoAPI.page(PhotoPageQuery(sessionId: session, sortOrder: "desc"))
+        #expect(reverse.rows.map(\.id) == Array(collapsed.reversed()))
     }
 
     @Test("图库可直接定位旧分页范围之外的折叠变体，继续分页并保留当前查询")

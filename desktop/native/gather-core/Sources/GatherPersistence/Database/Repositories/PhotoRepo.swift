@@ -155,9 +155,14 @@ public final class PhotoRepo: Sendable {
         "\(rawPreferenceSQL(alias: alias)) DESC, \(alias).rowid"
     }
 
-    /// 同一规则的 GROUP BY 形式，在匹配的变体中选代表行。
-    static func preferredGroupRowIDSQL(alias: String) -> String {
-        "COALESCE(MIN(CASE WHEN \(rawPreferenceSQL(alias: alias)) = 1 THEN \(alias).rowid END), MIN(\(alias).rowid))"
+    /// 搜索、筛选面板与挑片共用。旧库的空主键不参与代表行选择。
+    static func preferredGroupRowIDSQL(alias: String, allIDsValid: Bool = false) -> String {
+        let valid = "\(alias).id <> ''"
+        let first = "MIN(\(alias).rowid)"
+        let preferred = "\(alias).asset_id <> '' AND \(rawVariantSQL(alias: alias))"
+        let raw = "\(first) FILTER (WHERE \(preferred)\(allIDsValid ? "" : " AND \(valid)"))"
+        let fallback = allIDsValid ? first : "\(first) FILTER (WHERE \(valid))"
+        return "COALESCE(\(raw), \(fallback))"
     }
 
     static func rawPreferenceSQL(alias: String) -> String {
@@ -169,9 +174,9 @@ public final class PhotoRepo: Sendable {
     static func representativeSourceSQL(photoIdCount: Int? = nil) -> String {
         var sql = """
             SELECT COALESCE(NULLIF(p2.asset_id, ''), p2.id) AS gid,
-                   \(preferredGroupRowIDSQL(alias: "p2")) AS representative
+                   \(preferredGroupRowIDSQL(alias: "p2", allIDsValid: true)) AS representative
             FROM photos p2
-            WHERE p2.session_id = ? AND p2.id IS NOT NULL AND \(PhotoVisibility.visiblePredicate(alias: "p2"))
+            WHERE p2.session_id = ? AND p2.id <> '' AND \(PhotoVisibility.visiblePredicate(alias: "p2"))
             """
         if let photoIdCount {
             let placeholders = Array(repeating: "?", count: photoIdCount).joined(separator: ",")
@@ -190,6 +195,8 @@ public final class PhotoRepo: Sendable {
     }
 
     private let connection: DBConnection
+
+    func usesConnection(_ other: DBConnection) -> Bool { connection === other }
 
     public init(connection: DBConnection) {
         self.connection = connection
@@ -307,17 +314,8 @@ public final class PhotoRepo: Sendable {
     ) throws -> (rows: [PhotoPageRow], cursor: Int64?) {
         let gids = try VisibleAssetPageKeys.page(
             connection: connection, sessionId: sessionId, after: afterFirstRowid ?? 0, limit: limit)
-        guard let last = gids.last else { return ([], nil) }
-        var rows: [PhotoPageRow] = []
-        for chunkStart in stride(from: 0, to: gids.count, by: 800) {
-            let chunk = gids[chunkStart..<min(chunkStart + 800, gids.count)].map { $0.gid }
-            let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
-            let chunkRows = try connection.prepare(
-                "SELECT \(Self.photoPageColumns) FROM photos p WHERE p.session_id = ? AND COALESCE(NULLIF(p.asset_id, ''), p.id) IN (\(placeholders)) AND \(PhotoVisibility.visiblePredicate(alias: "p")) ORDER BY p.rowid"
-            ).query([.text(sessionId)] + chunk.map { .text($0) })
-            rows.append(contentsOf: try chunkRows.map { try PhotoPageRow(row: $0) })
-        }
-        return (rows, last.firstRowid)
+        return try VisibleAssetPageKeys.expand(
+            gids, connection: connection, sessionId: sessionId)
     }
 
     public func countVisibleBySession(sessionId: String) throws -> Int {
@@ -329,7 +327,7 @@ public final class PhotoRepo: Sendable {
 
     public func countAssetsBySession(sessionId: String) throws -> Int {
         let row = try connection.prepare(
-            "SELECT COUNT(*) AS count FROM (SELECT COALESCE(NULLIF(asset_id, ''), id) AS gid FROM photos WHERE session_id = ? AND \(PhotoVisibility.visiblePredicate(alias: "")) GROUP BY gid)"
+            "SELECT COUNT(*) AS count FROM (SELECT COALESCE(NULLIF(asset_id, ''), id) AS gid FROM photos WHERE session_id = ? AND id <> '' AND \(PhotoVisibility.visiblePredicate(alias: "")) GROUP BY gid)"
         ).get([.text(sessionId)])
         return Int(row?[0].intValue ?? 0)
     }

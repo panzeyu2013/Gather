@@ -41,6 +41,7 @@ public final class CullingViewModel: SessionPageModel {
     public internal(set) var page: CullingPage? {
         didSet {
             pageAssignmentCount &+= 1
+            gridGeometryCache = nil
             selectionSummaryCache = nil
             // 评审 R2-A14：关键词目标索引按 (selectionKey, pageVersion) 失效；存在
             // "直接赋值 page 但不 bump pageVersion" 的测试/未来路径，这里一并清空。
@@ -48,6 +49,16 @@ public final class CullingViewModel: SessionPageModel {
             if page == nil { pageAssetIndexCache = nil }
         }
     }
+    @ObservationIgnored private var gridGeometryCache: CullingGridGeometry?
+    var gridGeometry: CullingGridGeometry {
+        // 命中时也要读取 page，保证 SwiftUI 观察到换页、排序和本地投影。
+        let assets = page?.assets ?? []
+        if let gridGeometryCache { return gridGeometryCache }
+        let geometry = CullingGridGeometry(assets: assets)
+        gridGeometryCache = geometry
+        return geometry
+    }
+
     /// 人物/组视图启用时保留的原始窗口，生命周期与当前工作台一致。
     @ObservationIgnored var projectionBase: CullingPage?
     /// 服务端查询失败时恢复与当前页一致的范围，避免按新范围全选旧页面。
@@ -225,7 +236,9 @@ public final class CullingViewModel: SessionPageModel {
         refreshTask?.cancel()
         guard page != nil, !states.isEmpty else { return }
         let positions = pageAssetIndex.assetIndexByPhotoID
+        let geometry = gridGeometryCache
         page?.applyStates(states, positions: positions)
+        gridGeometryCache = geometry
         pageAssetIndexCache?.pageAssignmentCount = pageAssignmentCount
         projectionBase?.applyStates(states)
         pageVersion &+= 1

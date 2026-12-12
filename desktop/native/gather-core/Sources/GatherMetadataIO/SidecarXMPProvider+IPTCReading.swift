@@ -1,8 +1,7 @@
 // desktop/native/gather-core/Sources/GatherMetadataIO/SidecarXMPProvider+IPTCReading.swift
 // P1 / IPTC：按 XMPFieldDescriptor 表收集描述性元数据（与写入同一张表，避免读写漂移）。
 //
-// 独立于既有 SidecarXMLDelegate（那个只管 rating/label/keywords/urgency/EXIF 六项）。
-// 单文件二次解析的代价可忽略（sidecar 通常 < 20KB），换来的是不用改动已验证的旧解析路径。
+// 读取由同一组 XML 事件驱动关键词、评分和描述字段收集器。
 import Foundation
 import Synchronization
 import GatherProtocol
@@ -45,84 +44,88 @@ enum SidecarRegexCache {
 
 extension SidecarXMPProvider {
     /// 已知命名空间 → 规范前缀（与 XMPFieldDescriptor 表、写入侧共用）。
-    static let canonicalPrefixes: [(uri: String, prefix: String)] = {
+    private static let canonicalPrefixes: [(uri: String, prefix: String)] = {
         var pairs = XMPFieldDescriptor.all.map { (uri: $0.namespace, prefix: $0.prefix) }
         pairs.append((XMPNamespaces.rdf, "rdf"))
+        pairs.append((XMPNamespaces.xmp, "xmp"))
+        pairs.append((lrNamespace, "lr"))
+        pairs.append((exifNamespace, "exif"))
         pairs.append((XMPNamespaces.gatherTriage, "gather"))
-        return pairs
+        // 同一命名空间可有几十个字段，每个前缀只需替换一次。
+        var namespaces = Set<String>()
+        return pairs.filter { namespaces.insert($0.uri).inserted }
     }()
 
-    /// 把「绑定到已知命名空间、但用了非规范前缀」的标签/属性改写成规范前缀。
-    ///
-    /// 为什么需要：IPTC 收集器按 descriptor 表的规范前缀查表；外部工具若把同一命名
-    /// 空间绑到 `ipTC:`/`ps:` 之类的前缀，整字段会读不到。只改 XML 标签内部
-    /// （`<...>`），不碰文本/CDATA；无法解码或规范前缀被绑到别的 URI 时原样返回。
+    static let prefixForNamespace = Dictionary(uniqueKeysWithValues: canonicalPrefixes.map { ($0.uri, $0.prefix) })
+    private static let namespaceForPrefix = Dictionary(uniqueKeysWithValues: canonicalPrefixes.map { ($0.prefix, $0.uri) })
+
+    /// 文本补丁只处理具有唯一含义的前缀。读侧可逐层恢复绑定，写侧合并多个
+    /// Description 后无法保留冲突的命名空间，必须在改动原件前拒绝。
     struct PrefixNormalization {
         var text: String
-        /// 归一化后新出现的规范前缀（原文档没有声明，需要调用方补 xmlns）。
         var introduced: [(prefix: String, uri: String)]
     }
 
-    static func normalizeKnownPrefixes(_ data: Data) -> Data {
-        guard let text = String(data: data, encoding: .utf8) else { return data }
-        return Data(normalizeKnownPrefixes(text).text.utf8)
-    }
+    static func normalizeKnownPrefixes(_ text: String, xmpPath: String) throws -> PrefixNormalization {
+        let original = text as NSString
+        let full = NSRange(location: 0, length: original.length)
+        // 常规文档只检查声明。发现可能的别名或冲突时才对原文定位，
+        // 注释或 CDATA 里的同形字符串由下方的标签扫描排除。
+        let needsScan = SidecarRegexCache.withRegex(#"\sxmlns:([\w.-]+)\s*=\s*["']([^"']*)["']"#) { regex in
+            regex.matches(in: text, range: full).contains { token in
+                let prefix = original.substring(with: token.range(at: 1))
+                let uri = original.substring(with: token.range(at: 2))
+                if let known = namespaceForPrefix[prefix] { return known != uri }
+                return prefixForNamespace[uri] != nil
+            }
+        }
+        if needsScan == false { return PrefixNormalization(text: text, introduced: []) }
+        // 外层只选标签，过滤注释、CDATA 和处理指令。引号内的 > 不结束标签。
+        let tags = SidecarRegexCache.withRegex(
+            #"(?s)<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|(<[/\p{L}_](?:[^"'<>]++|"[^"]*"|'[^']*')*>)"#,
+            { $0.matches(in: text, range: full).map { $0.range(at: 1) }.filter { $0.location != NSNotFound } })
+        // 跳过引号内的属性值，记录声明及真正的元素名和属性名。
+        guard let tags, let tokens = SidecarRegexCache.withRegex(
+            #"\sxmlns:([\w.-]+)\s*=\s*["']([^"']*)["']|"[^"]*"|'[^']*'|(?:</?|\s)([\w.-]+):"#,
+            { regex in tags.flatMap { regex.matches(in: text, range: $0) } })
+        else { throw SidecarXMPError.documentUnsupported(xmpPath: xmpPath, reason: "namespace scan failed") }
 
-    static func normalizeKnownPrefixes(_ text: String) -> PrefixNormalization {
-        let nsText = text as NSString
-        let fullRange = NSRange(location: 0, length: nsText.length)
-        guard let declarations: [(prefix: String, uri: String)] = SidecarRegexCache.withRegex(
-            #"xmlns:([A-Za-z_][-\w.]*)\s*=\s*["']([^"']*)["']"#,
-            { regex in
-                regex.matches(in: text, range: fullRange).map {
-                    (nsText.substring(with: $0.range(at: 1)), nsText.substring(with: $0.range(at: 2)))
-                }
-            })
-        else { return PrefixNormalization(text: text, introduced: []) }
         var declared: [String: String] = [:]
-        for (prefix, uri) in declarations {
+        var replacements: [String: String] = [:]
+        for token in tokens where token.range(at: 1).location != NSNotFound {
+            let prefix = original.substring(with: token.range(at: 1))
+            let uri = original.substring(with: token.range(at: 2))
+            if let known = namespaceForPrefix[prefix], known != uri {
+                throw SidecarXMPError.documentUnsupported(xmpPath: xmpPath, reason: "conflicting prefix \(prefix)")
+            }
+            if let previous = declared[prefix], previous != uri,
+               prefixForNamespace[previous] != nil || prefixForNamespace[uri] != nil {
+                throw SidecarXMPError.documentUnsupported(xmpPath: xmpPath, reason: "rebound prefix \(prefix)")
+            }
             declared[prefix] = uri
-        }
-        var replacements: [(from: String, to: String)] = []
-        var introduced: [(prefix: String, uri: String)] = []
-        var introducedSet = Set<String>()
-        for (uri, canonical) in canonicalPrefixes {
-            // 规范前缀已被绑到别的 URI：改写会制造歧义，跳过该命名空间。
-            if let bound = declared[canonical], bound != uri { continue }
-            for (prefix, boundURI) in declared where boundURI == uri && prefix != canonical {
-                replacements.append((prefix + ":", canonical + ":"))
-                if declared[canonical] == nil, introducedSet.insert(canonical).inserted {
-                    introduced.append((canonical, uri))
-                }
+            if let canonical = prefixForNamespace[uri], canonical != prefix {
+                replacements[prefix] = canonical
             }
         }
-        guard !replacements.isEmpty,
-              let tagRanges: [NSRange] = SidecarRegexCache.withRegex(
-                  #"<[^>]*>"#,
-                  { regex in regex.matches(in: text, range: fullRange).map(\.range) })
-        else { return PrefixNormalization(text: text, introduced: []) }
-        var result = text
-        // escapedPattern 与 tag 无关：每个替换前缀只算一次（性能审计 R2）。
-        let escapedReplacements = replacements.map {
-            (escaped: NSRegularExpression.escapedPattern(for: $0.from), to: $0.to)
+        guard !replacements.isEmpty else { return PrefixNormalization(text: text, introduced: []) }
+        let result = NSMutableString(string: text)
+        var used = Set<String>()
+        for token in tokens.reversed() {
+            let range = token.range(at: 3)
+            guard range.location != NSNotFound,
+                  let canonical = replacements[original.substring(with: range)] else { continue }
+            result.replaceCharacters(in: range, with: canonical)
+            used.insert(canonical)
         }
-        // 逆序替换：前面的 range 不受后面编辑影响。
-        for tagRange in tagRanges.reversed() {
-            guard let range = Range(tagRange, in: result) else { continue }
-            var segment = String(result[range])
-            for (escaped, to) in escapedReplacements {
-                // 前缀前的字符：空白/属性分隔、开标签的 <、闭标签的 /。
-                segment = segment.replacingOccurrences(
-                    of: "([\\s</])" + escaped, with: "$1" + to, options: .regularExpression)
-            }
-            result.replaceSubrange(range, with: segment)
+        let introduced = canonicalPrefixes.compactMap { uri, prefix in
+            used.contains(prefix) && declared[prefix] == nil ? (prefix, uri) : nil
         }
-        return PrefixNormalization(text: result, introduced: introduced)
+        return PrefixNormalization(text: result as String, introduced: introduced)
     }
 }
 
 /// 描述性元数据的 SAX 收集器。
-final class IPTCXMLDelegate: NSObject, XMLParserDelegate {
+final class IPTCFieldCollector {
     private struct Capture {
         let name: String
         let lang: String?
@@ -153,14 +156,7 @@ final class IPTCXMLDelegate: NSObject, XMLParserDelegate {
     /// P1 / E：私有命名空间 gather:Triage 的信号（keep / reject）。
     private(set) var triageSignal: String?
 
-    func parser(
-        _ parser: XMLParser,
-        didStartElement elementName: String,
-        namespaceURI: String?,
-        qualifiedName qName: String?,
-        attributes attributeDict: [String: String] = [:]
-    ) {
-        let name = qName ?? elementName
+    func start(_ name: String, attributes attributeDict: [String: String]) {
         if name == "rdf:Description" {
             // 属性形式：text 字段直接挂属性；contact 成员（CiAdrCity 等）也常以
             // 属性形式出现，必须收集，否则紧凑 XMP 的 contact 会读成 nil 并在
@@ -228,18 +224,11 @@ final class IPTCXMLDelegate: NSObject, XMLParserDelegate {
         }
     }
 
-    func parser(_ parser: XMLParser, foundCharacters string: String) {
+    func characters(_ string: String) {
         if capture != nil { capture?.text += string }
     }
 
-    func parser(
-        _ parser: XMLParser,
-        didEndElement elementName: String,
-        namespaceURI: String?,
-        qualifiedName qName: String?
-    ) {
-        let name = qName ?? elementName
-
+    func end(_ name: String) {
         if name == "rdf:Alt", let field = textAltField {
             if altHasDefault {
                 if let value = altDefault, !value.isEmpty {

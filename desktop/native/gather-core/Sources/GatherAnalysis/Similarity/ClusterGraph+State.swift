@@ -61,9 +61,12 @@ public struct ClusterWorkspace: Sendable, Equatable {
     /// 组序不变（BFS 的种子序）。不修改 workspace 自身。
     public func canonicalGroups() -> [[Int]] {
         groups.map { group in
-            guard let seed = group.first else { return group }
-            let rest = group.dropFirst().sorted()
-            return [seed] + rest
+            for index in group.indices.dropFirst(2) where group[index - 1] > group[index] {
+                var canonical = group
+                canonical[1...].sort()
+                return canonical
+            }
+            return group
         }
     }
 

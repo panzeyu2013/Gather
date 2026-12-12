@@ -14,6 +14,27 @@ struct DeliveryBackupPathTests {
         URL(fileURLWithPath: try GatherTestSupport.makeTempDir(prefix: "gather-backup-path"))
     }
 
+    @Test("备份识别保留 Unicode 原始后缀，只清理带 UUID 的受控孤儿")
+    func anchoredNames() throws {
+        let dir = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let uuid = UUID().uuidString
+        let xmp = "café.xmp"
+        let nfd = xmp.decomposedStringWithCanonicalMapping
+        for (disk, db) in [(xmp, nfd), (nfd, xmp)] {
+            let name = XMPBackupNaming.make(xmpPath: disk, suffix: uuid)
+            #expect(XMPBackupNaming.suffix(ofBackupFile: name, forXMPPath: db) == uuid)
+            #expect(DeliveryBackupPath.anchoredXMPPath(
+                forBackupName: name, inDirectory: dir.path) == TSPath.normalize(dir.appendingPathComponent(db).path))
+        }
+        for name in ["note.gather-backup-", "a.xmp.gather-backup-final", "a.jpg.gather-header-" + uuid + ".jpg"] {
+            #expect(DeliveryBackupPath.anchoredXMPPath(forBackupName: name, inDirectory: dir.path) == nil)
+        }
+        #expect(DeliveryBackupPath.embeddedTempBaseName(".a.jpg.gather-embedded-" + uuid) == "a.jpg")
+        #expect(DeliveryBackupPath.embeddedTempBaseName(".gather-embedded-" + uuid) == nil)
+        #expect(DeliveryBackupPath.embeddedTempBaseName(".a.jpg.gather-embedded-copy.NEF") == nil)
+    }
+
     @Test func acceptsSiblingRegularBackupWithExpectedPrefix() throws {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

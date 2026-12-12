@@ -167,7 +167,7 @@ public final class JobRunContext: @unchecked Sendable {
         if due { lastCancelDbCheckAt = now }
         lock.unlock()
         if !due { return }
-        if let latest = try? repo.get(jobId),
+        if let latest = try? repo.get(jobId, includeCheckpoint: false),
            latest.status == .cancelling || latest.status == .cancelled {
             throw JobCancelledError()
         }
@@ -218,11 +218,15 @@ public final class JobRunContext: @unchecked Sendable {
     }
 }
 
-/// 已完成结果记录（5 分钟过期，对应 TS completedResults）。
-struct CompletedResult {
-    let value: Any?
-    let error: Error?
+/// 按对象身份区分同一任务的不同轮次。恢复只能清除本轮开始前的旧结果。
+final class CompletedResult: Sendable {
+    let result: Result<JobResultValue, Error>
     let expiresAt: Int64
+
+    init(result: Result<JobResultValue, Error>, expiresAt: Int64) {
+        self.result = result
+        self.expiresAt = expiresAt
+    }
 }
 
 /// 完成结果的值盒子。`Any?` 本身不是 Sendable，无法直接作为 continuation 的
@@ -234,21 +238,16 @@ struct JobResultValue: @unchecked Sendable {
     let value: Any?
 }
 
-/// 结果等待者（class 包装，按身份比较，替代无 Equatable 的 continuation）。
-final class Waiter: @unchecked Sendable {
+/// 每个等待端独立持有续体和超时任务，在 JobService.lock 下按 ID 取出后才可恢复。
+struct Waiter: Sendable {
     let continuation: CheckedContinuation<JobResultValue, Error>
-    // Set during registration under JobService.lock, then read after removing the waiter.
-    var timeoutTask: Task<Void, Never>?
-
-    init(_ continuation: CheckedContinuation<JobResultValue, Error>) {
-        self.continuation = continuation
-    }
+    let timeoutTask: Task<Void, Never>
 }
 
 /// 单一后台任务执行器。
 /// 线程安全说明（Swift 6 `Sendable`）：全部可变状态（`executors`/`activeRuns`/
 /// `runStartedAtMs`/`resultWaiters`/`completedResults`/
-/// `cancelGraceTasks`/`watchdog`/`stopped`/`pumping`/`pumpRequested`/
+/// `cancelGraceTasks`/`watchdog`/`stopped`/`stopsInFlight`/`restartRequested`/`pumping`/`pumpRequested`/
 /// `progressSink`）只在 `lock`（NSLock）临界区内读写；其余存储属性构造后不可变。
 /// 锁纪律无法被编译器静态验证，故标注 `@unchecked`（与同仓
 /// MetadataSyncCoordinator/BatchCursor 一致）。
@@ -303,6 +302,10 @@ public final class JobService: @unchecked Sendable {
         let controller: JobAbortSignal
         let weight: Int
         var task: Task<Void, Never>?
+        // 停机或取消宽限到期后，执行器可能比结果缓存活得更久。
+        var resultPublished = false
+        var heartbeatInFlight = false
+        var stopRequested = false
     }
 
     let lock = NSLock()
@@ -321,11 +324,13 @@ public final class JobService: @unchecked Sendable {
     /// 本次 run 的起点（epoch ms，claim 成功时登记；run 收尾时清除）。
     /// 终态日志用它计算 duration_ms；queued 取消没有 run，记 0。
     var runStartedAtMs: [String: Int64] = [:]
-    var resultWaiters: [String: [Waiter]] = [:]
+    var resultWaiters: [String: [UUID: Waiter]] = [:]
     var completedResults: [String: CompletedResult] = [:]
     var cancelGraceTasks: [String: Task<Void, Never>] = [:]
     var watchdog: Task<Void, Never>?
     var stopped = true
+    private var stopsInFlight = 0
+    private var restartRequested = false
     var pumping = false
     var pumpRequested = false
     var progressSink: JobProgressSink?
@@ -358,13 +363,20 @@ public final class JobService: @unchecked Sendable {
     // MARK: - 生命周期
 
     public func start() {
-        lock.lock()
-        guard stopped else {
-            lock.unlock()
-            return
+        if lock.withLock({ startLocked() }) { recoverAndResume() }
+    }
+
+    /// 取消回调也可能重入 start。直到最后一个 stop 完成兜底前都不开放新领取，
+    /// 让旧执行器保留停机原因，且旧 stop 只能处理自己停下的任务。
+    private func startLocked() -> Bool {
+        guard stopped else { return false }
+        guard stopsInFlight == 0 else {
+            restartRequested = true
+            return false
         }
+        restartRequested = false
         stopped = false
-        let task = Task { [weak self] in
+        watchdog = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(JobService.watchdogIntervalMs))
                 if Task.isCancelled { break }
@@ -372,15 +384,20 @@ public final class JobService: @unchecked Sendable {
                 self.recoverAndResume()
             }
         }
-        watchdog = task
-        lock.unlock()
-        recoverAndResume()
+        return true
     }
 
     /// 停机：停止调度与看门狗、abort 全部执行器，限时等待自然退出，
     /// 超时后把仍由本租约持有的行强制迁移（cancelling→cancelled，running→interrupted）。
     public func stop() async {
         let handoff = beginStopLocked()
+        defer {
+            let restart = lock.withLock {
+                stopsInFlight -= 1
+                return restartRequested && startLocked()
+            }
+            if restart { recoverAndResume() }
+        }
         handoff.graceTasks.forEach { $0.cancel() }
         handoff.controllers.forEach { $0.abort() }
 
@@ -407,11 +424,14 @@ public final class JobService: @unchecked Sendable {
     private func beginStopLocked() -> StopHandoff {
         lock.lock()
         defer { lock.unlock() }
+        stopsInFlight += 1
+        restartRequested = false
         stopped = true
         watchdog?.cancel()
         watchdog = nil
         let graceTasks = Array(cancelGraceTasks.values)
         cancelGraceTasks.removeAll()
+        for id in activeRuns.keys { activeRuns[id]?.stopRequested = true }
         let controllers = activeRuns.values.map(\.controller)
         return StopHandoff(graceTasks: graceTasks, controllers: controllers)
     }
@@ -486,13 +506,13 @@ public final class JobService: @unchecked Sendable {
     public func cancel(_ id: String) throws -> Bool {
         switch try repo.requestCancel(id) {
         case .cancelledQueued:
+            completeQueuedCancellation(id: id)
             // WP7b：queued 取消不经过执行器，仍是终态（trace 可看到未启动就结束）。
             Self.logJob(
                 id,
                 "event=terminal phase=terminal status=cancelled "
                     + "\(runDurationField(id: id)) reason=queued-cancel",
                 level: .info)
-            completeResult(id: id, error: JobCancelledError())
             emitTerminal(id: id)
             clearGraceTask(id: id)
             pump()
@@ -523,14 +543,14 @@ public final class JobService: @unchecked Sendable {
     /// 重试：仅 failed/interrupted/cancelled → queued（checkpoint 保留=续跑）。
     @discardableResult
     public func retry(_ id: String) throws -> Bool {
-        let retried = try repo.retry(id)
-        if retried {
-            lock.lock()
-            completedResults.removeValue(forKey: id)
-            lock.unlock()
-            pump()
+        guard try publishPendingFailureBeforeRetry(id) else { return false }
+        let previous = lock.withLock { completedResults[id] }
+        guard try repo.retry(id) else { return false }
+        lock.withLock {
+            if let previous, previous === completedResults[id] { completedResults.removeValue(forKey: id) }
         }
-        return retried
+        pump()
+        return true
     }
 
     /// A move submission can find the terminal SQL row just before the old

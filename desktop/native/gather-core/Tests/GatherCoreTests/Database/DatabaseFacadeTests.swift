@@ -276,11 +276,20 @@ struct DatabaseFacadeTests {
         let path = databasePath(in: directory)
 
         do {
-            // 造一个重置前发布过的 v5 库：任意表 + user_version=5。
-            let legacy = try DBConnection(path: path)
-            try legacy.exec("CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY, note TEXT);")
-            try legacy.exec("PRAGMA user_version = 5;")
-            legacy.close()
+            // 复制无并发写入的 v5 库，模拟进程退出后，最后一条已提交记录仍只在 WAL 中。
+            let source = path + ".source"
+            let legacy = try DBConnection(path: source)
+            defer { legacy.close() }
+            try legacy.exec("""
+                PRAGMA wal_autocheckpoint = 0;
+                CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY, note TEXT);
+                PRAGMA user_version = 5;
+                PRAGMA wal_checkpoint(TRUNCATE);
+                INSERT INTO legacy_marker (note) VALUES ('committed-in-wal');
+                """)
+            for suffix in ["", "-wal", "-shm"] {
+                try FileManager.default.copyItem(atPath: source + suffix, toPath: path + suffix)
+            }
         }
 
         // 生产策略：只归档「比当前构建旧」的库；v5 属于历史版本，必须被归档而不是抛错。
@@ -297,6 +306,11 @@ struct DatabaseFacadeTests {
         #expect(reason == .oldVersion(5), "v5 必须按旧库处理，实际 \(reason)")
         #expect(previousVersion == 5)
         #expect(FileManager.default.fileExists(atPath: backup), "旧库副本必须真实存在：\(backup)")
+        #expect(FileManager.default.fileExists(atPath: backup + "-wal"))
+        #expect(FileManager.default.fileExists(atPath: backup + "-shm"))
+        let archived = try DBConnection(path: backup, readOnly: true)
+        defer { archived.close() }
+        #expect(try scalarInt(archived, "SELECT COUNT(*) FROM legacy_marker WHERE note = 'committed-in-wal'") == 1)
 
         // 新库回到 v1 且旧表不复辟。
         #expect(try database.read { try scalarInt($0, "PRAGMA user_version") } == SchemaCurrent.userVersion)

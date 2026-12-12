@@ -107,41 +107,21 @@ public enum DeliveryBackupPath {
         XMPBackupNaming.isControlledName(path)
     }
 
-    /// 从受控备份名反推 `<xmp>` 并校验二者关系（锚定式孤儿判定，P1-4）。
-    ///
-    /// 原实现（MetadataRetentionService 的孤儿回收）只问"文件名里是否含标记"
-    /// （isControlledName）：扫描根是用户照片目录的第一层，于是任何 >24h、DB 无引用、
-    /// 名字里碰巧含 `.gather-backup-` 的常规文件都会被删。这里改成正向对齐的锚定式：
-    /// 把名字按标记切成 (base, 后缀)，base 当候选 `<xmp>`，再复用 `validate` 的全部
-    /// 关系校验（同目录 + `base + marker` 前缀锚定 + 符号链接 / 非常规文件拒绝）。
-    ///
-    /// - Parameter directory: 待判定文件所在目录（孤儿扫描只扫会话根第一层，目录已知）。
-    /// - Returns: 归一化后的 `<xmp>`；nil = 这个名字不可能是受控备份（调用方只能跳过）。
+    /// 扫描目录时没有交付行可佐证。只认生产者的 UUID 名，再验证同目录与文件类型。
     public static func anchoredXMPPath(
         forBackupName name: String,
         inDirectory directory: String
     ) -> String? {
-        guard !name.isEmpty, !name.contains("/"), !name.contains("\0"),
-              !directory.isEmpty else { return nil }
+        guard !directory.isEmpty, let source = XMPBackupNaming.source(of: name),
+              UUID(uuidString: source.suffix) != nil else { return nil }
+        let candidate = (directory as NSString).appendingPathComponent(source.base)
         let backupPath = (directory as NSString).appendingPathComponent(name)
-        for marker in controlledMarkers {
-            // 取**最后一次**出现：uuid 段不含标记；base 里出现同名字符串时以前缀为准
-            // （validate 会再确认 `base + marker` 是 backupName 的前缀）。
-            guard let range = name.range(
-                of: marker, options: [.backwards, .caseInsensitive]),
-                range.upperBound < name.endIndex else { continue }
-            let base = String(name[..<range.lowerBound])
-            guard !base.isEmpty else { continue }
-            let candidate = (directory as NSString).appendingPathComponent(base)
-            do {
-                _ = try validate(xmpPath: candidate, backupPath: backupPath)
-            } catch {
-                // 关系不成立（不是这份 xmp 的备份）：试下一个标记，最终 nil。
-                continue
-            }
+        do {
+            _ = try validate(xmpPath: candidate, backupPath: backupPath)
             return TSPath.normalize(candidate)
+        } catch {
+            return nil
         }
-        return nil
     }
 
     /// 内嵌写回的照片拷贝型临时文件标记（C6）。
@@ -160,9 +140,10 @@ public enum DeliveryBackupPath {
         }
         guard let range = name.range(
             of: embeddedTempMarker, options: [.backwards, .caseInsensitive]),
-            range.upperBound < name.endIndex else { return nil }
+            range.lowerBound > name.startIndex,
+            UUID(uuidString: String(name[range.upperBound...])) != nil else { return nil }
         let base = String(name[name.index(after: name.startIndex)..<range.lowerBound])
-        guard !base.isEmpty else { return nil }
+        guard MetadataTargetPolicy.isJPEG(base) else { return nil }
         return base
     }
 
@@ -220,12 +201,8 @@ public enum DeliveryBackupPath {
         let baseName = (normalizedXMP as NSString).lastPathComponent
         let backupName = (normalizedBackup as NSString).lastPathComponent
             .precomposedStringWithCanonicalMapping
-        let matchesControlledName = controlledMarkers.contains { marker in
-            let prefix = (baseName + marker).precomposedStringWithCanonicalMapping
-            return backupName.range(of: prefix, options: [.caseInsensitive, .anchored]) != nil
-                && backupName.count > prefix.count
-        }
-        guard matchesControlledName else {
+        guard let source = XMPBackupNaming.source(of: backupName),
+              XMPBackupNaming.fold(source.base) == XMPBackupNaming.fold(baseName) else {
             throw DeliveryBackupPathError.unexpectedName(normalizedBackup)
         }
 

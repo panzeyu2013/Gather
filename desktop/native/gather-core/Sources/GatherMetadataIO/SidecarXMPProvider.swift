@@ -10,20 +10,19 @@
 //    绝不出现在 xmp:Label 的文本内部；label 无 C1 映射时删除旧 Urgency。
 // 3. 支持属性形式的 XMP（rdf:Description 上直接挂 xmp:Rating="5" xmp:Label="Green"）：
 //    读取识别属性形式，写入删除该属性并落为元素形式。
-// 4. 写入后重读校验目标字段真的落盘；不一致抛类型化
+// 4. 从临时文件回读校验目标字段后再提交；不一致抛类型化
 //    SidecarXMPError.verificationFailed（携带 xmpPath 与字段名），不再用 NSError 散文。
 // 5. sidecar 路径大小写回退：磁盘上是 photo.XMP 时读写 photo.XMP，绝不另建 photo.xmp。
 // 6. 原子写：临时文件 + replace（目标不存在时 move）；目标不存在也能落盘。
 // 7. 未知命名空间与未知字段逐字节保留：只改本宿主拥有的四个字段。
 // 8. 读取优先级（本 provider 的契约）：sidecar 文件是本 provider 的唯一读取来源；
 //    内嵌 XMP 与 sidecar 的合并由 GatherApplication.MetadataService 负责（sidecar 覆盖内嵌）。
-// 注（WP5 拆分）：写入管线（补丁 / 命名空间 / 原子落盘）见 SidecarXMPProvider+Patching.swift；
+// 注（WP5 拆分）：写入管线（补丁 / 命名空间）见 SidecarXMPProvider+Patching.swift；
 
 import Foundation
 import Darwin
 import GatherProtocol
 import GatherPersistence
-import GatherAnalysis
 
 /// 类型化错误：code 是稳定错误码（可直接作错误载荷，对齐 ADR-016/017），
 /// 结构化字段（xmpPath / 字段 / 原因）经 associated value 暴露给报告卡。
@@ -122,11 +121,18 @@ public final class SidecarXMPProvider: XMPProvider {
 
     /// 合并读：dc:subject（扁平）+ lr:hierarchicalSubject（层级）去重后的路径列表。
     public func readKeywords(photoPath: String) async throws -> [String] {
-        try readSidecar(photoPath).mergedKeywords
+        try readSidecar(Self.resolveSidecarPath(photoPath)).mergedKeywords
     }
 
     public func readAttributes(photoPath: String) async throws -> MetadataWriteAttributes {
-        let parsed = try readSidecar(photoPath)
+        try readAttributes(xmpPath: Self.resolveSidecarPath(photoPath))
+    }
+
+    func readAttributes(xmpPath: String) throws -> MetadataWriteAttributes {
+        Self.attributes(try readSidecar(xmpPath))
+    }
+
+    private static func attributes(_ parsed: ParsedSidecar) -> MetadataWriteAttributes {
         // P1 下一波 §3.6.2：两套列表合并去重（层级优先，叶子重复不重复计数）。
         let keywords = parsed.mergedKeywords
         return MetadataWriteAttributes(
@@ -158,11 +164,18 @@ public final class SidecarXMPProvider: XMPProvider {
     /// 因此生产路径不存在两个并发写同一 sidecar；外部软件并发由租约 + 指纹冲突检测兜底
     /// （写前比对 base_fingerprint，冲突转 conflict 交用户裁决，绝不静默覆盖）。
     public func writeAttributes(photoPath: String, attributes: MetadataWriteAttributes) async throws {
-        // 没有任何目标字段：不改写、也不创建空 sidecar（消灭旧的「写空文档报成功」）。
         guard !attributes.isEmpty else { return }
         let xmpPath = Self.resolveSidecarPath(photoPath)
+        try writeAttributes(xmpPath: xmpPath, attributes: attributes, revision: MetadataFileRevision(path: xmpPath))
+    }
+
+    func writeAttributes(
+        xmpPath: String, attributes: MetadataWriteAttributes, revision: MetadataFileRevision?,
+        backup: MetadataFileSnapshot? = nil
+    ) throws {
+        guard !attributes.isEmpty else { return }
         let document: String
-        if FileManager.default.fileExists(atPath: xmpPath) {
+        if revision != nil {
             guard let existing = try? String(contentsOfFile: xmpPath, encoding: .utf8) else {
                 throw SidecarXMPError.readFailed(xmpPath: xmpPath, reason: "utf8 decode failed")
             }
@@ -175,26 +188,42 @@ public final class SidecarXMPProvider: XMPProvider {
             document, attributes: attributes, xmpPath: xmpPath,
             dcSubjectStyle: dcSubjectStyle)
         if let writeTransform { patched = writeTransform(patched) }
-        // 补丁产物必须是良构 XML：宁可失败也绝不把损坏文档写盘。
-        do {
-            try Self.assertWellFormed(patched, xmpPath: xmpPath)
-        } catch {
-            throw SidecarXMPError.documentUnsupported(xmpPath: xmpPath, reason: "patched document is not well-formed")
-        }
-        // 良构 ≠ 命名空间合法：所有使用到的前缀都必须有作用域内声明。
         try Self.assertNamespacePrefixes(patched, xmpPath: xmpPath)
-        try Self.writeAtomic(xmpPath: xmpPath, content: patched)
-        // 写后校验：重新从盘上读取，目标字段必须真的生效。
-        let actual = try await readAttributes(photoPath: photoPath)
-        try Self.verify(
-            xmpPath: xmpPath, expected: attributes, actual: actual,
-            dcSubjectStyle: dcSubjectStyle)
+        let bytes = Data(patched.utf8)
+        let temporary = xmpPath + ".tmp-" + UUID().uuidString.lowercased()
+        do {
+            let staged = try MetadataFileSnapshot(temporary: temporary, synchronize: false) {
+                try $0.write(contentsOf: bytes)
+            }
+            do {
+                let written = try Data(contentsOf: URL(fileURLWithPath: temporary))
+                guard written == bytes, let parsed = Self.parseSidecar(written) else {
+                    throw SidecarXMPError.documentUnsupported(xmpPath: xmpPath, reason: "invalid sidecar output")
+                }
+                try Self.verify(xmpPath: xmpPath, expected: attributes, actual: Self.attributes(parsed),
+                                dcSubjectStyle: dcSubjectStyle)
+                try backup?.requireUnchanged()
+                try staged.install(at: xmpPath, replacing: revision)
+            } catch {
+                staged.discard()
+                throw error
+            }
+        } catch let error as SidecarXMPError {
+            throw error
+        } catch EmbeddedSessionError.externalConflict {
+            throw MetadataWriteRouterError.externalConflict(xmpPath)
+        } catch {
+            throw SidecarXMPError.writeFailed(xmpPath: xmpPath, reason: String(describing: error))
+        }
     }
 
     // MARK: - XMPProvider（备份 / 恢复 / 存在性 / 删除）
 
     public func backup(photoPath: String) async throws -> String {
-        let xmpPath = Self.resolveSidecarPath(photoPath)
+        try backup(xmpPath: Self.resolveSidecarPath(photoPath))
+    }
+
+    func backup(xmpPath: String) throws -> String {
         var file = stat()
         if lstat(xmpPath, &file) != 0 {
             let status = errno
@@ -220,15 +249,21 @@ public final class SidecarXMPProvider: XMPProvider {
         guard FileManager.default.fileExists(atPath: backupPath) else {
             throw SidecarXMPError.backupMissing(path: backupPath)
         }
+        let revision = MetadataFileRevision(path: xmpPath)
         let tempPath = xmpPath + ".restore-\(ProcessInfo.processInfo.processIdentifier)-"
             + UUID().uuidString.lowercased()
         do {
             try FileManager.default.copyItem(atPath: backupPath, toPath: tempPath)
-            try Self.install(tempPath: tempPath, at: xmpPath)
+            let staged = try MetadataFileSnapshot(tempPath)
+            do {
+                try staged.install(at: xmpPath, replacing: revision)
+            } catch {
+                staged.discard()
+                throw error
+            }
             // 刻意不删除备份：restore 必须是幂等的拷贝语义，否则"恢复成功后删行失败"
             // 会让行永久 backupMissing。备份文件由内核在事务行删除成功后清理。
         } catch {
-            try? FileManager.default.removeItem(atPath: tempPath)
             throw SidecarXMPError.restoreFailed(
                 xmpPath: xmpPath, backupPath: backupPath, reason: String(describing: error))
         }
@@ -247,23 +282,39 @@ public final class SidecarXMPProvider: XMPProvider {
     /// sidecar 的实际路径：优先返回磁盘上真实存在的条目（photo.XMP → photo.XMP），
     /// 找不到时才使用规范的 .xmp 小写路径（新建 sidecar）。
     public static func resolveSidecarPath(_ photoPath: String) -> String {
+        resolveFiles(photoPath, checkRaw: false).path
+    }
+
+    /// 自动路由同时查询 RAW 兄弟。复用大小写回退的目录枚举，不再按扩展名逐一 stat。
+    static func resolveFiles(_ photoPath: String, checkRaw: Bool) -> (path: String, preferSidecar: Bool) {
         let canonical = TSPath.xmpSidecarPath(photoPath)
-        // 快路径（2026-12-09 性能剖析）：open + F_GETPATH 取磁盘真实大小写尾名，跳过整目录枚举
-        // （10k 条目目录实测 25.6ms → 0.008ms）。只在本地卷上启用且不跟随符号链接，
-        // 其余情况（网络卷/链接/无读权限/不存在/特殊文件）一律回退下面的枚举，保证与旧实现一致。
         if let actual = onDiskBaseName(ofCanonical: canonical) {
             let directory = (canonical as NSString).deletingLastPathComponent
-            return (directory as NSString).appendingPathComponent(actual)
+            return ((directory as NSString).appendingPathComponent(actual), true)
         }
-        let url = URL(fileURLWithPath: canonical)
-        let directory = url.deletingLastPathComponent().path
-        let target = url.lastPathComponent.lowercased()
+        let directory = URL(fileURLWithPath: canonical).deletingLastPathComponent().path
+        let target = (canonical as NSString).lastPathComponent.lowercased()
+        let stem = String(target.dropLast(3)) // 保留扩展名前的点
+        var raw = false
         if let entries = try? FileManager.default.contentsOfDirectory(atPath: directory) {
-            for entry in entries where entry.lowercased() == target {
-                return (directory as NSString).appendingPathComponent(entry)
+            for entry in entries {
+                let name = entry.lowercased()
+                // 包含断链。不能因 fileExists 跟随链接失败而改写原片。
+                if name == target { return ((directory as NSString).appendingPathComponent(entry), true) }
+                if checkRaw && !raw && name.hasPrefix(stem) {
+                    raw = PhotoFileTypes.rawExtensions.contains("." + name.dropFirst(stem.count))
+                }
+            }
+        } else if checkRaw {
+            // 目录不允许列举时仍可按已知路径访问文件。
+            let path = (canonical as NSString).deletingPathExtension
+            raw = PhotoFileTypes.sortedRawExtensions.contains { ext in
+                FileManager.default.fileExists(atPath: path + ext) ||
+                    FileManager.default.fileExists(atPath: path + ext.uppercased())
             }
         }
-        return canonical
+        var info = stat()
+        return (canonical, raw || lstat(canonical, &info) == 0 || errno != ENOENT)
     }
 
     /// canonical 在磁盘上的真实尾名（大小写）；F_GETPATH 不可用/尾名被解析成别的名字时返回 nil。
@@ -299,7 +350,7 @@ public final class SidecarXMPProvider: XMPProvider {
         var dateTaken: String?
         var latitude: Double?
         var longitude: Double?
-        /// P1 / IPTC：描述性元数据（由 IPTCXMLDelegate 二次解析填入）。
+        /// P1 / IPTC：描述性元数据与关键词由同一遍解析填入。
         var descriptive = DescriptiveMetadata()
         /// P1 / E：私有命名空间信号（gather:Triage）。
         var triageSignal: String?
@@ -327,38 +378,28 @@ public final class SidecarXMPProvider: XMPProvider {
         }
     }
 
-    private func readSidecar(_ photoPath: String) throws -> ParsedSidecar {
-        let path = Self.resolveSidecarPath(photoPath)
+    private func readSidecar(_ path: String) throws -> ParsedSidecar {
         // contents 已表达「不存在/不可读 → nil」，再 fileExists 是多一次 stat
         // （性能审计 2026-11-17：这是逐张照片读取 sidecar 的路径）。语义不变。
         guard let data = FileManager.default.contents(atPath: path)
         else { return ParsedSidecar() }
+        return Self.parseSidecar(data) ?? ParsedSidecar()
+    }
+
+    private static func parseSidecar(_ data: Data) -> ParsedSidecar? {
         let parser = XMLParser(data: data)
         let delegate = SidecarXMLDelegate()
         parser.delegate = delegate
-        guard parser.parse() else {
-            // 损坏 sidecar：readAttributes 语义为 corrupt 视为空（调用方
-            // preserveValuesOnCorruptSidecar 的判别依据），不抛错；写入路径则抛。
-            return ParsedSidecar()
-        }
+        guard parser.parseCompletely() else { return nil }
         var result = delegate.result
-        // P1 / IPTC：同一份数据再跑一次描述性字段收集（表驱动，与写入共用 descriptor 表）。
-        // 先把"已知命名空间绑到非规范前缀"的别名改写成规范前缀（只动标签内部）。
-        let iptcParser = XMLParser(data: Self.normalizeKnownPrefixes(data))
-        let iptcDelegate = IPTCXMLDelegate()
-        iptcParser.delegate = iptcDelegate
-        if iptcParser.parse() {
-            result.descriptive = iptcDelegate.descriptive
-            result.triageSignal = iptcDelegate.triageSignal
-        }
+        result.descriptive = delegate.iptc.descriptive
+        result.triageSignal = delegate.iptc.triageSignal
         return result
     }
 
     private static func assertWellFormed(_ text: String, xmpPath: String) throws {
         let parser = XMLParser(data: Data(text.utf8))
-        let delegate = SidecarXMLDelegate()
-        parser.delegate = delegate
-        guard parser.parse() else { throw SidecarXMPError.documentCorrupt(xmpPath: xmpPath) }
+        guard parser.parseCompletely() else { throw SidecarXMPError.documentCorrupt(xmpPath: xmpPath) }
     }
 
     // MARK: - 新建 sidecar 的骨架文档
@@ -388,6 +429,33 @@ private final class SidecarXMLDelegate: NSObject, XMLParserDelegate {
     /// 两套列表结构相同（rdf:Bag + rdf:li），用层标记区分，避免两次解析。
     private enum KeywordLayer { case flat, hierarchical }
 
+    // 读侧在 SAX 事件上解析别名，保留原始 XML 和每一层的命名空间作用域。
+    // 只有遇到别名或重绑定时才复制映射，常规文档直接使用原标签名。
+    private static let canonical = SidecarXMPProvider.prefixForNamespace
+    private static let known = Set(canonical.values)
+    private var aliases: [String: String] = [:]
+    private var scopes: [(depth: Int, aliases: [String: String])] = []
+    private var depth = 0
+
+    private func enter(_ attributes: [String: String]) {
+        depth += 1
+        for (key, uri) in attributes where key.hasPrefix("xmlns:") {
+            let prefix = String(key.dropFirst(6))
+            let canonical = Self.canonical[uri] ?? (Self.known.contains(prefix) ? "" : prefix)
+            let replacement = canonical == prefix ? nil : canonical
+            guard aliases[prefix] != replacement else { continue }
+            if scopes.last?.depth != depth { scopes.append((depth, aliases)) }
+            aliases[prefix] = replacement
+        }
+    }
+
+    private func resolved(_ name: String) -> String {
+        guard !aliases.isEmpty, let colon = name.firstIndex(of: ":"),
+              let prefix = aliases[String(name[..<colon])] else { return name }
+        return prefix + name[colon...]
+    }
+
+    let iptc = IPTCFieldCollector()
     private var keywordLayer: KeywordLayer?
     private var listDepth = 0
     private var currentElement: String?
@@ -401,9 +469,14 @@ private final class SidecarXMLDelegate: NSObject, XMLParserDelegate {
         qualifiedName qName: String?,
         attributes attributeDict: [String: String] = [:]
     ) {
-        let name = qName ?? elementName
+        enter(attributeDict)
+        let name = resolved(qName ?? elementName)
+        let attributes = aliases.isEmpty ? attributeDict : attributeDict.reduce(into: [String: String]()) {
+            $0[resolved($1.key)] = $1.value
+        }
+        iptc.start(name, attributes: attributes)
         if name == "rdf:Description" {
-            applyDescriptionAttributes(attributeDict)
+            applyDescriptionAttributes(attributes)
             return
         }
         switch name {
@@ -427,6 +500,7 @@ private final class SidecarXMLDelegate: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
+        iptc.characters(string)
         if currentElement != nil { currentText += string }
     }
 
@@ -436,11 +510,14 @@ private final class SidecarXMLDelegate: NSObject, XMLParserDelegate {
         namespaceURI: String?,
         qualifiedName qName: String?
     ) {
-        let name = qName ?? elementName
+        let name = resolved(qName ?? elementName)
+        if scopes.last?.depth == depth { aliases = scopes.removeLast().aliases }
+        depth -= 1
+        iptc.end(name)
         let layer = keywordLayer
         if name == "dc:subject" || name == "lr:hierarchicalSubject" { keywordLayer = nil }
         if name == "rdf:Bag" || name == "rdf:Seq" { listDepth = max(0, listDepth - 1) }
-        let element = currentElement
+        guard let element = currentElement else { return }
         let text = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
         currentElement = nil
         currentText = ""

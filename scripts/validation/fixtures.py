@@ -15,8 +15,9 @@ import argparse
 import hashlib
 import json
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
@@ -52,7 +53,7 @@ def split_jpeg(data: bytes) -> tuple[list[tuple[int, bytes]], bytes]:
     out: list[tuple[int, bytes]] = []
     i = 2
     while i < len(data):
-        if data[i] != 0xFF:
+        if i + 1 >= len(data) or data[i] != 0xFF:
             raise ValueError(f"bad marker at {i}")
         marker = data[i + 1]
         if marker == 0xDA:
@@ -62,6 +63,8 @@ def split_jpeg(data: bytes) -> tuple[list[tuple[int, bytes]], bytes]:
             i += 2
             continue
         length = int.from_bytes(data[i + 2 : i + 4], "big")
+        if length < 2 or i + 2 + length > len(data):
+            raise ValueError(f"invalid segment length at {i}")
         payload = data[i + 4 : i + 2 + length]
         out.append((marker, payload))
         i += 2 + length
@@ -178,10 +181,14 @@ def load_icc() -> bytes | None:
         p = Path(path)
         if p.is_file():
             return p.read_bytes()
-    return None
+    try:
+        from PIL import ImageCms
+    except ImportError:
+        return None
+    return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
 
 
-def make_base(path: Path, icc: bytes | None, with_exif: bool) -> None:
+def make_base(icc: bytes | None, with_exif: bool) -> tuple[list[tuple[int, bytes]], bytes]:
     width, height = 640, 400
     image = Image.new("RGB", (width, height))
     draw = ImageDraw.Draw(image)
@@ -202,12 +209,12 @@ def make_base(path: Path, icc: bytes | None, with_exif: bool) -> None:
         kwargs["exif"] = exif
     if icc:
         kwargs["icc_profile"] = icc
-    image.save(path, "JPEG", **kwargs)
+    buffer = BytesIO()
+    image.save(buffer, "JPEG", **kwargs)
+    return split_jpeg(buffer.getvalue())
 
 
-def inject(path: Path, spec: Spec) -> None:
-    data = path.read_bytes()
-    segments, scan = split_jpeg(data)
+def inject(segments: list[tuple[int, bytes]], scan: bytes, spec: Spec) -> bytes:
     segments = [(m, p) for m, p in segments if not is_xmp(p) and not is_photoshop(p)]
     insert_at = 0
     for index, (_, payload) in enumerate(segments):
@@ -231,12 +238,7 @@ def inject(path: Path, spec: Spec) -> None:
         else:
             inserted.append((0xED, app13(blob)))
     segments[insert_at:insert_at] = inserted
-    path.write_bytes(build_jpeg(segments, scan))
-
-
-def scan_sha256(data: bytes) -> str:
-    _, scan = split_jpeg(data)
-    return hashlib.sha256(scan).hexdigest()
+    return build_jpeg(segments, scan)
 
 
 CATEGORIES = {
@@ -309,17 +311,18 @@ def generate(out: Path, counts: dict[str, int]) -> int:
         "icc": bool(icc),
         "files": [],
     }
+    # 每种基图只编码、分段一次。inject 只改自己的段列表，每个成品只落盘一次。
+    bases = {flag: make_base(icc, with_exif=flag) for flag in (False, True)}
     for spec in make_specs(counts):
-        path = out / spec.name
-        make_base(path, icc, with_exif=spec.category not in ("F-bare",))
-        inject(path, spec)
-        data = path.read_bytes()
+        segments, scan = bases[spec.category != "F-bare"]
+        data = inject(segments, scan, spec)
+        (out / spec.name).write_bytes(data)
         entry = {
             "name": spec.name,
             "category": spec.category,
             "bytes": len(data),
             "sha256": hashlib.sha256(data).hexdigest(),
-            "scan_sha256": scan_sha256(data),
+            "scan_sha256": hashlib.sha256(scan).hexdigest(),
             "xmp": spec.xmp,
             "iptc_chunks": spec.iptc_chunks if spec.iptc else 0,
             "expected": spec.fields,
@@ -338,8 +341,17 @@ def generate(out: Path, counts: dict[str, int]) -> int:
     return 0
 
 
-def verify(directory: Path) -> int:
+def verify(directory: Path, *, matrix: bool = False) -> int:
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    counts = manifest["counts"]
+    if (set(counts) != set(CATEGORIES) or any(type(n) is not int or n <= 0 for n in counts.values())
+            or sum(counts.values()) != len(manifest["files"]) or (matrix and counts != MATRIX)):
+        raise ValueError("invalid fixture counts")
+    expected = {spec.name: spec.category for spec in make_specs(counts)}
+    if {e["name"]: e["category"] for e in manifest["files"]} != expected:
+        raise ValueError("missing, duplicate or mislabeled manifest entries")
+    if {p.name for p in directory.iterdir() if p.suffix.lower() == ".jpg"} != expected.keys():
+        raise ValueError("JPEG files do not match manifest")
     failures: list[str] = []
     for entry in manifest["files"]:
         before = len(failures)
@@ -347,28 +359,27 @@ def verify(directory: Path) -> int:
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != entry["sha256"]:
             failures.append(f"{entry['name']}: sha256 mismatch")
-        if scan_sha256(data) != entry["scan_sha256"]:
+        segments, scan = split_jpeg(data)
+        if hashlib.sha256(scan).hexdigest() != entry["scan_sha256"]:
             failures.append(f"{entry['name']}: scan sha256 mismatch")
-        segments, _ = split_jpeg(data)
-        xmp_segments = [p for _, p in segments if is_xmp(p)]
-        ps_segments = [p for _, p in segments if is_photoshop(p)]
+        xmp_segments = [p for m, p in segments if m == 0xE1 and is_xmp(p)]
+        ps_segments = [p for m, p in segments if m == 0xED and is_photoshop(p)]
         icc_segments = [p for m, p in segments if m == 0xE2 and p.startswith(b"ICC_PROFILE\x00")]
-        expected_xmp = 1 if entry["xmp"] else 0
-        expected_ps = entry["iptc_chunks"]
+        expected_xmp, _, expected_ps = CATEGORIES[entry["category"]]
         if len(xmp_segments) != expected_xmp:
             failures.append(f"{entry['name']}: xmp segments {len(xmp_segments)} != {expected_xmp}")
         if len(ps_segments) != expected_ps:
             failures.append(f"{entry['name']}: app13 segments {len(ps_segments)} != {expected_ps}")
         if manifest.get("icc") and entry["category"] != "F-bare" and not icc_segments:
             failures.append(f"{entry['name']}: missing ICC APP2")
-        with Image.open(path) as image:
+        with Image.open(BytesIO(data)) as image:
             image.load()
             exif = image.getexif()
             if entry["category"] != "F-bare" and exif.get(0x0110) != "FixtureCam":
                 failures.append(f"{entry['name']}: EXIF Model missing")
             if manifest.get("icc") and entry["category"] != "F-bare" and not image.info.get("icc_profile"):
                 failures.append(f"{entry['name']}: Pillow ICC missing")
-            if entry["xmp"]:
+            if expected_xmp and xmp_segments:
                 packet = xmp_segments[0][len(XMP_ID) :]
                 try:
                     root = ET.fromstring(packet)
@@ -404,11 +415,18 @@ def main() -> int:
     gen.add_argument("--matrix", action="store_true", help="100 张：A30 B20 C20 D10 E10 F10")
     ver = sub.add_parser("verify")
     ver.add_argument("--dir", type=Path, required=True)
+    ver.add_argument("--matrix", action="store_true", help="要求完整的 100 张验收矩阵")
     args = parser.parse_args()
     if args.command == "generate":
+        if args.per_category < 1:
+            parser.error("--per-category must be positive")
         counts = MATRIX if args.matrix else {name: args.per_category for name in CATEGORIES}
         return generate(args.out, counts)
-    return verify(args.dir)
+    try:
+        return verify(args.dir, matrix=args.matrix)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        print(f"FAIL: {args.dir}: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

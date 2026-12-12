@@ -18,16 +18,19 @@ public enum PhotoAssets {
         return String(filename[index...]).lowercased()
     }
 
-    /// 每组合并：key = asset_id ?? "photo:<id>"，组内优先 RAW 变体，否则首项。
+    /// 与图库的 COALESCE(NULLIF(asset_id, ''), id) 同口径。
+    /// 仅已关联资产的 RAW 变体享有优先级，与 PhotoRepo.rawPreferenceSQL 一致。
     /// 保留 photos 的导入顺序（各组按首次出现顺序）。
     public static func collapse<T: PhotoAssetCandidate>(_ photos: [T]) -> [T] {
+        func isLinkedRaw(_ photo: T) -> Bool {
+            photo.assetId?.isEmpty == false && rawExtensions.contains(extensionName(of: photo.filename))
+        }
         var positions: [String: Int] = [:]
         var representatives: [T] = []
         for photo in photos {
-            let key = photo.assetId ?? "photo:\(photo.id)"
+            let key = photo.assetId.flatMap { $0.isEmpty ? nil : $0 } ?? photo.id
             if let position = positions[key] {
-                if rawExtensions.contains(extensionName(of: photo.filename)),
-                   !rawExtensions.contains(extensionName(of: representatives[position].filename)) {
+                if isLinkedRaw(photo), !isLinkedRaw(representatives[position]) {
                     representatives[position] = photo
                 }
             } else {

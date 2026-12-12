@@ -29,9 +29,14 @@ struct DeliveryFilePortTests {
         }
     }
 
-    @Test("照片原片绝不允许通过该端口删除")
-    func refusesPhotoFile() async throws {
-        let path = try makeTempFile("IMG_1.jpg")
+    @Test("用户文件绝不允许作为清理目标", arguments: [
+        "IMG_1.jpg", "相册.gather-backup-1.jpg", "IMG_1.jpg.gather-header-edited.NEF",
+        "a.xmp.gather-backup-final.txt", "notes.gather-header-x", "IMG_1.JPG.gather-header-"
+    ])
+    func refusesPhotoFile(_ name: String) async throws {
+        let path = try makeTempFile(name)
+        let directory = (path as NSString).deletingLastPathComponent
+        #expect(DeliveryBackupPath.anchoredXMPPath(forBackupName: name, inDirectory: directory) == nil)
         defer { try? FileManager.default.removeItem(atPath: path) }
         let port = XMPDeliveryFilePort(SidecarXMPProvider())
         var didThrow = false

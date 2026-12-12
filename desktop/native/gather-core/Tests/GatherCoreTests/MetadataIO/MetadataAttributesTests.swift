@@ -10,39 +10,10 @@
 //    且 IIM 只出现 instructions（2:40），其余字段不编造 dataset。
 import Foundation
 import Testing
-import CoreGraphics
-import ImageIO
-import UniformTypeIdentifiers
 import GatherAnalysis
 import GatherProtocol
 import GatherTestSupport
 @testable import GatherMetadataIO
-
-/// 夹具在测试内用 ImageIO 生成，不依赖仓库二进制文件。
-private func wave5FixtureJPEG() throws -> Data {
-    let width = 48
-    let height = 32
-    let context = try #require(CGContext(
-        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-        space: CGColorSpaceCreateDeviceRGB(),
-        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
-    for y in 0..<height {
-        for x in 0..<width {
-            context.setFillColor(
-                red: CGFloat(x) / CGFloat(width), green: CGFloat(y) / CGFloat(height),
-                blue: 0.4, alpha: 1)
-            context.fill(CGRect(x: x, y: y, width: 1, height: 1))
-        }
-    }
-    let image = try #require(context.makeImage())
-    let data = NSMutableData()
-    let destination = try #require(CGImageDestinationCreateWithData(
-        data, UTType.jpeg.identifier as CFString, 1, nil))
-    CGImageDestinationAddImage(destination, image, nil)
-    let finalized = CGImageDestinationFinalize(destination)
-    #expect(finalized)
-    return data as Data
-}
 
 @Suite("内嵌描述性元数据映射（Wave5 字段）")
 struct MetadataAttributesTests {
@@ -104,7 +75,7 @@ struct MetadataAttributesTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let path = directory.appendingPathComponent("IMG_WAVE5.jpg").path
-        try wave5FixtureJPEG().write(to: URL(fileURLWithPath: path))
+        try metadataFixtureJPEG().write(to: URL(fileURLWithPath: path))
 
         var descriptive = DescriptiveMetadata()
         descriptive.set(.text("禁发至 2026-12-01"), for: .instructions)
@@ -254,7 +225,7 @@ struct MetadataEmbeddedGeoDateTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let path = directory.appendingPathComponent("GEO_1.jpg").path
-        try wave5FixtureJPEG().write(to: URL(fileURLWithPath: path))
+        try metadataFixtureJPEG().write(to: URL(fileURLWithPath: path))
 
         let attributes = MetadataWriteAttributes(latitude: 31.2304, longitude: 121.4737)
         // 写后校验走 ImageIO：文件没有相机 GPS 时 XMP 的 exif:GPSLatitude 会透出（实测）。

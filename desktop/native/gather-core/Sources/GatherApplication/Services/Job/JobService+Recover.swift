@@ -1,5 +1,4 @@
 // desktop/native/gather-core/Sources/GatherApplication/Services/Job/JobService+Recover.swift
-// P1-4 收口：JobService 按角色拆分（纯移动——方法体/错误/事务边界/顺序逐字未改）。
 // 角色：恢复与兜底（watchdog 回收 stale/自动恢复、取消宽限、停机强制迁移、宽限任务登记）。
 import Foundation
 import GatherPersistence
@@ -29,10 +28,21 @@ extension JobService {
             .filter { $0.value.autoResume && !JobService.nonAutoResumableTypes.contains($0.key) }
             .map(\.key)
             .sorted { $0.rawValue < $1.rawValue }
-        let cap = maxAutoResumeAttempts
         lock.unlock()
-        guard running, !types.isEmpty else { return }
-        _ = try? repo.resumeInterrupted(types: types, maxAttempts: cap)
+        guard running, !types.isEmpty,
+              let resumed = try? repo.resumeInterrupted(types: types, maxAttempts: maxAutoResumeAttempts),
+              resumed > 0 else { return }
+
+        // 自动恢复保留同一行 ID。等待者可能在任务重新获准执行前到达。
+        // 只清理查询队列前就存在的结果，不能误删并发发布的新结果。
+        let previous = lock.withLock { completedResults }
+        guard !previous.isEmpty, let queued = try? repo.list(status: .queued, includeCheckpoint: false) else { return }
+        lock.withLock {
+            for job in queued {
+                guard let stale = previous[job.id], stale === completedResults[job.id] else { continue }
+                completedResults.removeValue(forKey: job.id)
+            }
+        }
     }
 
     func clearGraceTask(id: String) {

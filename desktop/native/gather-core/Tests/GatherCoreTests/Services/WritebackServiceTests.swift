@@ -382,10 +382,11 @@ struct WritebackServiceTests {
         #expect(items.filter { $0.status == DeliveryItemStatus.failed.rawValue }.count == 1)
     }
 
-    @Test("retryFailed：从 delivery_items 读 failed 重放，不重新 preview")
-    func retryFailedReexecutesFailedItems() async throws {
+    @Test("重试沿用首次备份，备份丢失时不覆盖侧车", arguments: [false, true])
+    func retryFailedReexecutesFailedItems(lostBackup: Bool) async throws {
         let fixture = try WritebackFixture(photoCount: 1)
         defer { fixture.cleanup() }
+        if lostBackup { try writeInitialSidecar(fixture, keywords: ["original"]) }
         let xmp = WritebackFSXMPProvider()
         xmp.setWriteFailure(fixture.photoPaths[0])
         let service = makeService(fixture: fixture, xmp: xmp)
@@ -405,8 +406,19 @@ struct WritebackServiceTests {
 
         // 不重新 preview：解除注入失败后直接重试失败项。
         xmp.setWriteFailure(fixture.photoPaths[0], false)
+        if lostBackup {
+            let backup = try #require(try fixture.delivery(sidecar)?.backupPath)
+            try FileManager.default.removeItem(atPath: backup)
+        }
         let retried = try await service.retryFailed(
             sessionId: fixture.sessionId, module: "similarity")
+        if lostBackup {
+            #expect(retried.failed == 1)
+            #expect(retried.written == 0)
+            #expect(try await xmp.readKeywords(photoPath: fixture.photoPaths[0]) == ["original"])
+            #expect(try fixture.delivery(sidecar)?.status == DeliveryStatus.failed.rawValue)
+            return
+        }
         #expect(retried.written == 1)
         #expect(retried.failed == 0)
         #expect(retried.skipped == 0)

@@ -77,6 +77,6 @@ enum XMPPacketStore {
 
     private static func isWellFormedXML(_ text: String) -> Bool {
         let parser = XMLParser(data: Data(text.utf8))
-        return parser.parse()
+        return parser.parseCompletely()
     }
 }

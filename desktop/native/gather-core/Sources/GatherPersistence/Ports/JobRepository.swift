@@ -139,4 +139,18 @@ public extension JobRepository {
     }
 }
 
+/// 生产仓储按索引取队首。已有仓储与测试替身仍可用排序列表和单行读取。
+package extension JobRepository {
+    func nextQueuedJob(types: [AnalysisJobType], excluding ids: Set<String>) throws -> AnalysisJobData? {
+        guard !types.isEmpty else { return nil }
+        if let repo = self as? AnalysisJobRepo {
+            return try repo.queuedHead(types: types, excluding: ids)
+        }
+        guard let job = try list(status: .queued, includeCheckpoint: false).first(where: {
+            types.contains($0.type) && !ids.contains($0.id)
+        }) else { return nil }
+        return try get(job.id)
+    }
+}
+
 extension AnalysisJobRepo: JobRepository {}

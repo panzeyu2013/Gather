@@ -209,9 +209,14 @@ struct AnalysisJobRepoTests {
         #expect(try MetadataScanScope(checkpoint: b.checkpoint) == .paths(["/shoot/b"]))
         #expect(try repo.claim(id: a.id, leaseOwner: "one"))
         #expect(try !repo.claim(id: b.id, leaseOwner: "two"))
+        let jobs: any JobRepository = repo
+        #expect(try jobs.nextQueuedJob(types: [], excluding: []) == nil)
+        #expect(try jobs.nextQueuedJob(types: [.metadataScan], excluding: [])?.id == other.id)
+        #expect(try jobs.nextQueuedJob(types: [.metadataScan], excluding: [other.id]) == nil)
         #expect(try repo.claim(id: other.id, leaseOwner: "two"))
         #expect(try repo.finish(id: a.id, leaseOwner: "one", status: .succeeded))
         #expect(try repo.latestScanJob(sessionId: "s1")?.status == "queued")
+        #expect(try jobs.nextQueuedJob(types: [.metadataScan], excluding: [])?.checkpoint == b.checkpoint)
         #expect(try repo.claim(id: b.id, leaseOwner: "two"))
     }
 
@@ -294,6 +299,9 @@ struct AnalysisJobRepoTests {
         #expect(try repo.get(running.id)?.status == .cancelling)
         // cancelling 行重复取消：幂等。
         #expect(try repo.requestCancel(running.id) == .alreadyCancelling)
+        #expect(try !repo.finish(id: running.id, leaseOwner: "w", status: .succeeded))
+        #expect(try !repo.finish(id: running.id, leaseOwner: "w", status: .failed))
+        #expect(try repo.finish(id: running.id, leaseOwner: "w", status: .cancelled))
 
         #expect(try repo.requestCancel("missing") == .notCancellable)
     }

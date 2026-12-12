@@ -92,11 +92,23 @@ UNKNOWN_ARGS = [arg for arg in ARGS if arg != '--self-test']
 FAIL = False
 
 # ---- 共用：一次 git ls-files；文件内容按需缓存，一次读盘复用给多节 ----
+def tracked_worktree_paths(records):
+    # --cached --deleted 同时列出索引项和工作区删除标记。删除、移动文件在
+    # 暂存前后应得到相同的清单，链接和必需的包仍须指向实际存在的文件。
+    indexed = set()
+    deleted = set()
+    for record in records.split(b'\0'):
+        if record:
+            target = deleted if record.startswith(b'R ') else indexed
+            target.add(os.fsdecode(record[2:]))
+    return sorted(indexed - deleted)
+
+
 if SELFTEST:
     tracked = []  # --self-test 只跑 [h] 的合成样本，不依赖 git 检出
 else:
-    tracked = subprocess.check_output(['git', 'ls-files', '-z']).split(b'\0')
-    tracked = sorted(p.decode('utf-8', 'surrogateescape') for p in tracked if p)
+    tracked = tracked_worktree_paths(subprocess.check_output(
+        ['git', 'ls-files', '--cached', '--deleted', '-t', '-z']))
 # 空 tracked：与旧实现一致——[a] 打印 FAIL 并结束本节，其余节仍按空清单继续检查。
 TRACKED_EMPTY = not tracked
 
@@ -1033,6 +1045,12 @@ def self_test_package_set():
     extra = good + ['desktop/native/gather-tools/Package.swift']
     missing = good[:1]
     failures = []
+    records = b'H scripts/old test.swift\0R scripts/old test.swift\0H path with spaces\0'
+    if tracked_worktree_paths(records) != ['path with spaces']:
+        failures.append('未暂存的删除或带空格的路径识别错误')
+    records = b''.join(b'H ' + os.fsencode(path) + b'\0' for path in good)
+    if not package_set_problems(tracked_worktree_paths(records + b'R ' + os.fsencode(good[0]) + b'\0')):
+        failures.append('工作区删除必需的 Package.swift 未被发现')
     if package_set_problems(good):
         failures.append('正样本（2 个包）被误报')
     if not package_set_problems(extra):

@@ -1,14 +1,8 @@
 // desktop/native/gather-core/Sources/GatherMetadataIO/JPEGMetadataWriter.swift
 // JPEG 内嵌元数据写入器：XMP（APP1）+ IPTC-IIM（APP13/0x0404）双写，scan 逐字节不动。
 //
-// 写入序列（每一步失败都不得留下半成品）：
-//   读文件 → 段表 → 补丁 XMP → 更新 IIM → 重建 → 头部备份 → 原子替换 → 双读校验
-// 校验失败用原字节回滚（备份保留，交付层可重试/审计）。
-//
-// P1 下一波（plan §3.2.7）：段编辑逻辑抽成 `segmentEdits`，被两条路径共用——
-//   - `rewritten(document:)`：纯数据重写（旧路径，语义逐字节不变）；
-//   - `rewriteHeader(segments:)`：只重建头部（流式快路径，scan 由调用方分块拷贝）。
-// 两者对"改哪几段、IIM 怎么合并"必须完全一致，否则快慢路径会写出不同的文件。
+// 所有写盘路径先校验同目录的临时文件。纯数据重写和分块写入共用 segmentEdits。
+import CryptoKit
 import Foundation
 import GatherAnalysis
 import GatherProtocol
@@ -122,189 +116,201 @@ enum JPEGMetadataWriter {
 
         let iimUpdates = IPTCIIMMapping.updates(
             for: attributes.descriptive, keywords: attributes.keywords)
-        var iptcEdit: JPEGPhotoshopEdit = .keep
-        var touchedIIM = false
-        if !iimUpdates.isEmpty {
-            // 合并**全部** APP13 的资源：Photoshop 在资源区 >64KB 时会拆段，只解析首个
-            // 会静默丢资源（缩略图 / 裁剪路径 / 大 IPTC）。任一段解析失败就整块不动：
-            // 把"解析不了的 IIM"当成空表重写会删掉别人的 dataset。
-            var resources: [PhotoshopIRB]? = []
-            for payload in photoshopIRBPayloads {
-                do {
-                    resources?.append(contentsOf: try PhotoshopIRBList.parse(payload))
-                } catch {
-                    GatherLogger.log(
-                        "embedded APP13 parse failed, keeping IRB untouched: \(error)",
-                        level: .warn)
-                    resources = nil
-                    break
-                }
-            }
-            if var merged = resources {
-                // 多个 0x0404 IIM 只可能是外部工具的大 IPTC 拆分。读侧
-                // （XMPPacketReader / ImageIO / Bridge）都只认其中一段；如果这里只改首段、
-                // 保留其余段，会写出"Gather 看到新值、Bridge 看到旧值"的双真相。
-                // 宁可显式拒绝，也不静默做部分更新。
-                let iimCount = merged.filter { $0.resourceID == PhotoshopIRB.iptcNAA }.count
-                guard iimCount <= 1 else {
-                    throw EmbeddedJPEGError.layoutUnsupported(
-                        "multiple IPTC IIM resources (\(iimCount)); refusing partial rewrite")
-                }
-                let iptcIndex = merged.firstIndex { $0.resourceID == PhotoshopIRB.iptcNAA }
-                let existingIIM: IPTCIIM
-                if let iptcIndex {
-                    existingIIM = (try? IPTCIIM.parse(merged[iptcIndex].data)) ?? IPTCIIM()
-                } else {
-                    existingIIM = IPTCIIM()
-                }
-                let updated = try existingIIM.replacing(iimUpdates)
-                if let iptcIndex {
-                    if updated.isEmpty {
-                        merged.remove(at: iptcIndex)
-                    } else {
-                        merged[iptcIndex] = PhotoshopIRB(
-                            resourceID: PhotoshopIRB.iptcNAA,
-                            name: merged[iptcIndex].name,
-                            data: try updated.encoded())
-                    }
-                } else if !updated.isEmpty {
-                    merged.append(PhotoshopIRB(
-                        resourceID: PhotoshopIRB.iptcNAA, name: Data(), data: try updated.encoded()))
-                }
-                iptcEdit = merged.isEmpty ? .remove : .replace(merged)
-                touchedIIM = true
-            }
+        guard !iimUpdates.isEmpty else {
+            return SegmentEdits(xmp: .replace(packet), iptc: .keep, touchedIIM: false)
         }
-        return SegmentEdits(xmp: .replace(packet), iptc: iptcEdit, touchedIIM: touchedIIM)
+
+        // 读侧可以跳过损坏的资源。双写时必须完整解析全部 APP13，防止
+        // 把无法解码的 IIM 当成空表覆盖，或留下与新 XMP 矛盾的旧字段。
+        var resources = try photoshopIRBPayloads.flatMap { try PhotoshopIRBList.parse($0) }
+        var index: Int?
+        for i in resources.indices where resources[i].resourceID == PhotoshopIRB.iptcNAA {
+            guard index == nil else {
+                throw EmbeddedJPEGError.layoutUnsupported("multiple IPTC IIM resources; refusing partial rewrite")
+            }
+            index = i
+        }
+        let existing = try index.map { try IPTCIIM.parse(resources[$0].data) } ?? IPTCIIM()
+        let updated = try existing.replacing(iimUpdates)
+        if let index {
+            if updated.isEmpty {
+                resources.remove(at: index)
+            } else {
+                resources[index] = PhotoshopIRB(
+                    resourceID: PhotoshopIRB.iptcNAA, name: resources[index].name, data: try updated.encoded())
+            }
+        } else if !updated.isEmpty {
+            resources.append(PhotoshopIRB(
+                resourceID: PhotoshopIRB.iptcNAA, name: Data(), data: try updated.encoded()))
+        }
+        let edit: JPEGPhotoshopEdit = resources.isEmpty ? .remove : .replace(resources)
+        return SegmentEdits(xmp: .replace(packet), iptc: edit, touchedIIM: true)
     }
 
-    /// 写盘：原子替换 + 写后双读校验；校验失败回滚原字节。
+    /// 兼容路径与会话共用分块拷贝。完整的扫描段和 ImageIO 回读均在替换前校验。
     static func write(
         photoPath: String,
         attributes: MetadataWriteAttributes,
-        headerBackupPath: String? = nil,
-        dcSubjectStyle: KeywordDCSubjectStyle = .leaf
+        backup: MetadataFileSnapshot? = nil,
+        expectedRevision: MetadataFileRevision? = nil,
+        keepBackup: Bool = true,
+        dcSubjectStyle: KeywordDCSubjectStyle = .leaf,
+        isEmbeddedTarget: @Sendable (String) -> Bool = { _ in true }
     ) async throws -> EmbeddedMetadataWriteReport {
         guard !attributes.isEmpty else {
             throw JPEGMetadataWriterError.verificationFailed("empty attributes")
         }
-        let original = try Data(contentsOf: URL(fileURLWithPath: photoPath))
-        let document = try JPEGDocument(data: original)
-        let rewritten = try rewritten(
-            document: document, attributes: attributes, target: photoPath,
-            dcSubjectStyle: dcSubjectStyle)
-
-        // 头部备份：只需 SOI…SOS 之前的字节；restore = 旧头部 + 当前 scan。
-        let headerLength = original.count - document.scan.count
-        let header = original.prefix(headerLength)
-        let backupPath = headerBackupPath
-            ?? (photoPath + ".gather-header-" + UUID().uuidString.lowercased())
-        do {
-            // 原子写：磁盘满/中断只留临时文件，不会留下"SOI 开头但被截断"的坏备份
-            // 被 restore 当成本次写入的还原点。
-            try Data(header).write(to: URL(fileURLWithPath: backupPath), options: .atomic)
-        } catch {
-            throw JPEGMetadataWriterError.backupFailed(String(describing: error))
+        let source = try FileHandle(forReadingFrom: URL(fileURLWithPath: photoPath))
+        defer { closeQuietly(source) }
+        guard let revision = MetadataFileRevision(handle: source) else {
+            throw JPEGMetadataWriterError.verificationFailed("cannot stat JPEG")
+        }
+        if let expectedRevision, revision != expectedRevision {
+            throw EmbeddedSessionError.externalConflict("source changed after backup")
+        }
+        let original = try JPEGSegmentScanner.readHeader(from: source)
+        try original.scanner.finish()
+        let rewritten = try rewriteHeader(segments: original.scanner.segments, attributes: attributes,
+                                          target: photoPath, dcSubjectStyle: dcSubjectStyle)
+        var saved = backup
+        if let backup {
+            try backup.requireUnchanged()
+            guard try Data(contentsOf: URL(fileURLWithPath: backup.path)) == original.bytes else {
+                throw EmbeddedSessionError.externalConflict("source header changed after backup")
+            }
+        } else if keepBackup {
+            let path = photoPath + ".gather-header-" + UUID().uuidString.lowercased()
+            do {
+                try original.bytes.write(to: URL(fileURLWithPath: path), options: .atomic)
+                saved = try MetadataFileSnapshot(path)
+            } catch {
+                throw JPEGMetadataWriterError.backupFailed(String(describing: error))
+            }
         }
 
-        try atomicReplace(path: photoPath, data: rewritten.data)
-
+        var hasher = CryptoKit.SHA256()
+        let staged = try stage(for: photoPath, header: rewritten.header, source: source,
+                               prefix: original.scanner.scanRemainder) { hasher.update(data: $0) }
+        let digest = hasher.finalize()
+        var installed = false
+        defer { if !installed { staged.discard() } }
         do {
-            let check = try JPEGDocument(data: Data(contentsOf: URL(fileURLWithPath: photoPath)))
-            guard check.scanDigest == document.scanDigest else {
-                throw JPEGMetadataWriterError.verificationFailed("scan bytes changed")
+            let check = try FileHandle(forReadingFrom: URL(fileURLWithPath: staged.path))
+            defer { closeQuietly(check) }
+            let written = try JPEGSegmentScanner.readHeader(from: check)
+            try written.scanner.finish()
+            var readback = CryptoKit.SHA256()
+            readback.update(data: written.scanner.scanRemainder)
+            while let chunk = try check.read(upToCount: 1 << 20), !chunk.isEmpty {
+                readback.update(data: chunk)
             }
-            let parsed = try await ImageIOExifProvider().parse(filePath: photoPath, isJpeg: true)
-            var actual = parsed.flatMap(MetadataAttributes.embeddedAttributesFromParse)
+            guard written.bytes == rewritten.header, readback.finalize() == digest,
+                  staged.revision.size == revision.size + Int64(written.bytes.count - original.bytes.count) else {
+                throw JPEGMetadataWriterError.verificationFailed("temporary JPEG mismatch")
+            }
+            guard let parsed = try await ImageIOExifProvider().parse(filePath: staged.path, isJpeg: true) else {
+                throw JPEGMetadataWriterError.verificationFailed("unreadable temporary JPEG")
+            }
+            var actual = MetadataAttributes.embeddedAttributesFromParse(parsed)
                 ?? MetadataWriteAttributes()
-            // gather:Triage 是私有命名空间，embeddedAttributesFromParse 不解析它；
-            // 直接从写后的 XMP 包体校验，避免"建议写回必失败并回滚"。
-            if let signal = attributes.triageSignal, !signal.isEmpty {
-                // 只在写后的 XMP 包体里找私有命名空间值：不再把整份 JPEG（可能几十 MB）
-                // 解成 String，避免一次写盘多出一份文件大小的峰值内存。
-                let packetText = check.xmpPacket.map { String(decoding: $0, as: UTF8.self) } ?? ""
-                guard packetText.contains(signal) else {
-                    throw JPEGMetadataWriterError.verificationFailed("triage signal not written")
+            // ImageIO 不识别私有信号和层级关键词。按实际字段验证，避免同名文本造成误判。
+            if attributes.triageSignal != nil || attributes.keywords != nil {
+                guard let xmp = written.scanner.segments.first(where: \.isXMP)?.xmpPacket,
+                      let packet = XMPPacketReader.read(xmpPacket: xmp, photoshopIRBPayloads: []) else {
+                    throw JPEGMetadataWriterError.verificationFailed("written XMP packet unreadable")
                 }
-                actual.triageSignal = signal
+                actual.triageSignal = packet.triageSignal
+                if attributes.keywords != nil {
+                    actual.keywords = KeywordCodec.merge(
+                        flat: actual.keywords ?? [], hierarchical: packet.hierarchicalKeywords).map(\.serialized)
+                }
             }
             try SidecarXMPProvider.verify(
-                xmpPath: photoPath, expected: attributes, actual: actual)
+                xmpPath: photoPath, expected: attributes, actual: actual, dcSubjectStyle: dcSubjectStyle)
+        } catch let error as JPEGMetadataWriterError {
+            throw error
         } catch {
-            // 回滚：原字节写回（备份保留，交给交付层清理/审计）。
-            do {
-                try atomicReplace(path: photoPath, data: original)
-            } catch {
-                GatherLogger.log(
-                    "embedded rollback failed (path token=\(TSPath.basename(photoPath))): \(error)",
-                    level: .error)
-            }
-            if let typed = error as? JPEGMetadataWriterError { throw typed }
             throw JPEGMetadataWriterError.verificationFailed(String(describing: error))
         }
-
+        guard isEmbeddedTarget(photoPath) else {
+            throw EmbeddedSessionError.externalConflict("write target changed during commit")
+        }
+        try saved?.requireUnchanged()
+        try install(staged, at: photoPath, replacing: revision)
+        installed = true
         return EmbeddedMetadataWriteReport(
-            photoPath: photoPath,
-            headerBackupPath: backupPath,
-            bytesBefore: original.count,
-            bytesAfter: rewritten.data.count,
-            scanDigest: document.scanDigest,
-            touchedIIM: rewritten.touchedIIM
-        )
+            photoPath: photoPath, headerBackupPath: saved?.path ?? "",
+            bytesBefore: Int(revision.size), bytesAfter: Int(staged.revision.size),
+            scanDigest: jpegDigestHex(digest), touchedIIM: rewritten.touchedIIM)
     }
 
-    /// 用头部备份还原（scan 取当前文件的，保证只回滚元数据）。
+    /// 只允许回滚 XMP 与 Photoshop 资源。即使备份在合法段边界截断，
+    /// 或被替换成另一幅图的编码表，也不能把它和现有像素拼在一起。
     static func restore(photoPath: String, headerBackupPath: String) throws {
         guard FileManager.default.fileExists(atPath: headerBackupPath) else {
             throw JPEGMetadataWriterError.backupFailed("missing " + headerBackupPath)
         }
         let header = try Data(contentsOf: URL(fileURLWithPath: headerBackupPath))
-        // 头部备份必须是 JPEG SOI 开头：错派/损坏的备份不能拼进原片。
-        guard header.count >= 2, header[header.startIndex] == 0xFF,
-              header[header.startIndex + 1] == 0xD8 else {
-            throw JPEGMetadataWriterError.verificationFailed("backup is not a JPEG header")
+        var saved = JPEGSegmentScanner()
+        _ = try saved.feed(header)
+        guard saved.isCompleteHeader else {
+            throw JPEGMetadataWriterError.verificationFailed("invalid JPEG header backup")
         }
-        let current = try Data(contentsOf: URL(fileURLWithPath: photoPath))
-        let document = try JPEGDocument(data: current)
-        var restored = header
-        restored.append(document.scan)
-        // 拼装结果必须仍是结构完整的 JPEG：备份被截断/写坏时解析会失败，
-        // 此时绝不覆盖原片（让调用方按「恢复失败」处理，交付行保持 failed 可审计）。
-        let candidate = try JPEGDocument(data: restored)
-        guard candidate.scan.count == document.scan.count else {
-            throw JPEGMetadataWriterError.verificationFailed("restore 改变了 scan 长度")
+        let source = try FileHandle(forReadingFrom: URL(fileURLWithPath: photoPath))
+        defer { closeQuietly(source) }
+        guard let revision = MetadataFileRevision(handle: source) else {
+            throw JPEGMetadataWriterError.verificationFailed("cannot stat JPEG")
         }
-        try atomicReplace(path: photoPath, data: restored)
+        let current = try JPEGSegmentScanner.readHeader(from: source).scanner
+        try current.finish()
+        func unchanged(_ segment: JPEGSegment) -> Bool { !segment.isXMP && !segment.isPhotoshop }
+        guard saved.segments.lazy.filter(unchanged).elementsEqual(current.segments.lazy.filter(unchanged)),
+              let offset = current.scanOffset else {
+            throw JPEGMetadataWriterError.verificationFailed("JPEG header does not match current image")
+        }
+        let staged = try stage(for: photoPath, header: header, source: source, prefix: current.scanRemainder)
+        guard staged.revision.size == Int64(header.count) + revision.size - offset else {
+            staged.discard()
+            throw JPEGMetadataWriterError.verificationFailed("incomplete JPEG scan")
+        }
+        do {
+            try install(staged, at: photoPath, replacing: revision)
+        } catch {
+            staged.discard()
+            throw error
+        }
     }
 
-    // MARK: - 原子写
-
-    /// 清理临时文件：文件不存在视为成功；其它失败只记日志（不覆盖用户数据）。
-    static func removeTemporary(_ path: String) {
+    /// 从同一个已打开的原片句柄接续读取，首块包含探测 SOS 时多读的扫描数据。
+    static func stage(
+        for path: String, header: Data, source: FileHandle, prefix: Data = Data(),
+        chunkBytes: Int = 1 << 20, onScan: (Data) -> Void = { _ in }
+    ) throws -> MetadataFileSnapshot {
         do {
-            try FileManager.default.removeItem(atPath: path)
-        } catch let error as NSError where error.code == NSFileNoSuchFileError {
-            return
+            return try MetadataFileSnapshot(temporary: temporaryPath(for: path)) { destination in
+                try destination.write(contentsOf: header)
+                if !prefix.isEmpty {
+                    try destination.write(contentsOf: prefix)
+                    onScan(prefix)
+                }
+                while let chunk = try source.read(upToCount: chunkBytes), !chunk.isEmpty {
+                    try destination.write(contentsOf: chunk)
+                    onScan(chunk)
+                }
+            }
         } catch {
-            GatherLogger.log("embedded temp cleanup failed: \(error)", level: .warn)
-        }
-    }
-
-    static func atomicReplace(path: String, data: Data) throws {
-        let temporary = temporaryPath(for: path)
-        do {
-            try data.write(to: URL(fileURLWithPath: temporary))
-            let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: temporary))
-            try handle.synchronize()
-            try handle.close()
-        } catch {
-            removeTemporary(temporary)
             throw JPEGMetadataWriterError.atomicWriteFailed(String(describing: error))
         }
+    }
+
+    private static func install(
+        _ staged: MetadataFileSnapshot, at path: String, replacing revision: MetadataFileRevision
+    ) throws {
         do {
-            try install(temporary: temporary, at: path)
+            try staged.install(at: path, replacing: revision)
+        } catch let error as EmbeddedSessionError {
+            throw error
         } catch {
-            removeTemporary(temporary)
             throw JPEGMetadataWriterError.atomicWriteFailed(String(describing: error))
         }
     }
@@ -315,20 +321,5 @@ enum JPEGMetadataWriter {
         let name = (path as NSString).lastPathComponent
         return (directory as NSString).appendingPathComponent(
             "." + name + ".gather-embedded-" + UUID().uuidString.lowercased())
-    }
-
-    /// 把"已经写完并 fsync 过"的临时文件装到目标路径。
-    /// 不加 .usingNewMetadataOnly：保留原文件的权限/ACL/扩展属性，只替换内容
-    /// （只读介质/受控目录下这一点很关键）。
-    static func install(temporary: String, at path: String) throws {
-        if FileManager.default.fileExists(atPath: path) {
-            _ = try FileManager.default.replaceItemAt(
-                URL(fileURLWithPath: path),
-                withItemAt: URL(fileURLWithPath: temporary),
-                backupItemName: nil,
-                options: [])
-        } else {
-            try FileManager.default.moveItem(atPath: temporary, toPath: path)
-        }
     }
 }

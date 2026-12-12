@@ -87,6 +87,36 @@ public extension DeliverySummaryReading {
     }
 }
 
+/// 批量 SQL 只在持久化模块内选择，已有端口实现仍可逐条读取。
+package extension DeliverySummaryReading {
+    func sessionListSummaries(sessionIds: [String]) throws -> [String: DeliverySessionSummary] {
+        if let query = self as? DeliverySummaryQuery {
+            return try query.summaries(.sessionList(sessionIds))
+        }
+        var result: [String: DeliverySessionSummary] = [:]
+        for id in sessionIds { result[id] = try summary(sessionId: id) }
+        return result
+    }
+
+    /// 兼容逐模块读取的实现。共享路径只计一次，冲突优先于待处理（含失败）。
+    func xmpCounts(sessionId: String, modules: [DeliveryModule]) throws -> WorkspaceXmpCounts {
+        if let query = self as? DeliverySummaryQuery {
+            return try query.groupedXmpCounts(sessionId: sessionId, modules: modules)
+        }
+        var pending = Set<String>(), conflicts = Set<String>()
+        for module in modules {
+            for item in try metadataSummary(sessionId: sessionId, module: module).items {
+                switch item.status {
+                case .conflict: conflicts.insert(item.xmpPath)
+                case .pending, .failed: pending.insert(item.xmpPath)
+                default: break
+                }
+            }
+        }
+        return WorkspaceXmpCounts(pending: pending.subtracting(conflicts).count, conflict: conflicts.count)
+    }
+}
+
 // #6：CullingDecisionService 只用其中 2 个读方法，故同一实现额外声明窄端口（零成本）。
 // R2：FaceKwService 写回镜像只用 listItems(2 参) + itemBaseline，同样零成本加窄端口
 //（witness 复用上面 public extension 里的默认实现，实现仍只有 DeliveryRepo 一处）。

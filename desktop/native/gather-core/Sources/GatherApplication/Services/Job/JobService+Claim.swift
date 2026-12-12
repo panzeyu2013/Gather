@@ -1,5 +1,4 @@
 // desktop/native/gather-core/Sources/GatherApplication/Services/Job/JobService+Claim.swift
-// P1-4 收口：JobService 按角色拆分（纯移动——方法体/错误/事务边界/顺序逐字未改）。
 // 角色：准入与领取（pump 循环、weight 预算、claim、执行任务启动、心跳循环）。
 import Foundation
 import GatherPersistence
@@ -22,90 +21,63 @@ extension JobService {
         }
         pumping = true
         lock.unlock()
-        Task { [weak self] in
-            await self?.pumpLoop()
-        }
+        Task { [weak self] in self?.pumpLoop() }
     }
 
-    /// pumpLoop 每轮的锁内判定（多值判定 → 私有 enum，同 ScanSlotDecision）。
-    private enum PumpLoopStep {
-        /// 已停机：复位 pumping/pumpRequested 后退出。
-        case stop
-        /// 有待处理请求：复位 pumpRequested 后继续下一轮。
-        case continueLoop
-        /// 无待处理请求：复位 pumping 后退出。
-        case idle
-    }
-
-    /// 同步锁临界区辅助（Swift 6 并发检查：async 上下文不可直接拿 NSLock）。
-    private func pumpLoopStepLocked() -> PumpLoopStep {
-        lock.lock()
-        defer { lock.unlock() }
-        if stopped {
-            pumping = false
-            pumpRequested = false
-            return .stop
-        }
-        if pumpRequested {
-            pumpRequested = false
-            return .continueLoop
-        }
-        pumping = false
-        return .idle
-    }
-
-    private func pumpLoop() async {
-        while true {
-            startEligibleJobs()
-            switch pumpLoopStepLocked() {
-            case .stop:
-                return
-            case .continueLoop:
-                continue
-            case .idle:
-                return
+    private func pumpLoop() {
+        // 每次扫描前消费请求。扫描中的新增请求合并为下一轮，不丢唤醒。
+        while lock.withLock({
+            guard !stopped, pumpRequested, availableWeight > 0 else {
+                pumping = false
+                pumpRequested = false
+                return false
             }
+            pumpRequested = false
+            return true
+        }) {
+            startEligibleJobs()
         }
     }
 
-    /// 队列顺序 = repo 的唯一口径（priority ASC, updated_at ASC, rowid ASC）；
-    /// 逐个按 weight 预算准入，claim 失败（跨进程竞争）直接跳过。
+    /// 仅在 lock 内读取。用满预算时，执行器退出会再次触发 pump。
+    private var availableWeight: Int {
+        weightBudget - activeRuns.values.reduce(0) { $0 + $1.weight }
+    }
+
+    /// 每次只读取预算内的队首。跨进程竞争、暂时写失败和上一轮尚未退出的任务
+    /// 只在本次扫描跳过，下次唤醒从队首重选，保证新到的高优先级任务能及时进入。
     private func startEligibleJobs() {
-        let queued: [AnalysisJobData]
-        do {
-            queued = try repo.list(status: .queued)
-        } catch {
-            return
-        }
-        for job in queued {
+        var skipped = Set<String>()
+        while true {
+            let types: [AnalysisJobType] = lock.withLock {
+                let remaining = availableWeight
+                guard !stopped, remaining > 0 else { return [] }
+                return executors.compactMap { $0.value.weight <= remaining ? $0.key : nil }
+            }
+            guard let job = try? repo.nextQueuedJob(types: types, excluding: skipped) else { return }
+
+            let id = job.id
+            guard !skipped.contains(id) else { return } // 端口若重复返回已跳过的任务，结束本轮，避免空转。
             lock.lock()
             guard !stopped else {
                 lock.unlock()
                 return
             }
-            guard let registration = executors[job.type], activeRuns[job.id] == nil else {
+            guard job.status == .queued, let registration = executors[job.type],
+                  activeRuns[id] == nil, registration.weight <= availableWeight else {
                 lock.unlock()
-                continue
-            }
-            let used = activeRuns.values.reduce(0) { $0 + $1.weight }
-            guard registration.weight <= weightBudget - used else {
-                lock.unlock()
+                skipped.insert(id)
                 continue
             }
             let controller = JobAbortSignal()
+            let previous = completedResults[id]
             // 分配预算与登记取消信号一次完成。claim 返回后其他线程已经可以取消该任务。
-            activeRuns[job.id] = ActiveRun(controller: controller, weight: registration.weight)
+            activeRuns[id] = ActiveRun(controller: controller, weight: registration.weight)
             lock.unlock()
 
-            let claimed: Bool
-            do {
-                claimed = try repo.claim(id: job.id, leaseOwner: leaseOwner)
-            } catch {
-                removeActiveRun(id: job.id)
-                continue
-            }
-            guard claimed else {
-                removeActiveRun(id: job.id)
+            guard (try? repo.claim(id: id, leaseOwner: leaseOwner)) == true else {
+                removeActiveRun(id: id)
+                skipped.insert(id)
                 continue
             }
 
@@ -121,6 +93,8 @@ extension JobService {
 
             // 与释放槽位互斥，避免短任务先完成，旧句柄随后覆盖同 ID 的重试。
             lock.lock()
+            // claim 可能与自动恢复并行，且重试仍沿用同一 ID。不能清掉刚发布的取消结果。
+            if let previous, previous === completedResults[id] { completedResults.removeValue(forKey: id) }
             activeRuns[job.id]?.task = Task { [weak self] in
                 guard let self else { return }
                 await self.runClaimedJob(job: job, registration: registration, controller: controller)
@@ -176,6 +150,10 @@ extension JobService {
             outcome = .failure(error)
         }
         heartbeat.cancel()
+        // 只等在途的进度落库。尚在休眠的心跳会在同一把锁下看到取消信号。
+        if lock.withLock({ activeRuns[job.id]?.heartbeatInFlight == true }) {
+            await heartbeat.value
+        }
         await settle(job: job, outcome: outcome, controller: controller)
         removeActiveRun(id: job.id)
         pump()
@@ -186,7 +164,12 @@ extension JobService {
         var consecutiveErrors = 0
         while !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(heartbeatIntervalMs))
-            if Task.isCancelled || controller.aborted { return }
+            guard !controller.aborted, lock.withLock({
+                guard !Task.isCancelled else { return false }
+                activeRuns[job.id]?.heartbeatInFlight = true
+                return true
+            }) else { return }
+            defer { lock.withLock { activeRuns[job.id]?.heartbeatInFlight = false } }
             context.flushProgress()
             do {
                 let ok = try repo.heartbeat(id: job.id, leaseOwner: leaseOwner)
@@ -200,7 +183,7 @@ extension JobService {
             } catch {
                 consecutiveErrors += 1
                 guard consecutiveErrors >= 3 else { continue }
-                if let row = try? repo.get(job.id),
+                if let row = try? repo.get(job.id, includeCheckpoint: false),
                    row.leaseOwner == leaseOwner,
                    activeAnalysisJobStatuses.contains(row.status) {
                     // 读回确认租约仍属本进程：瞬时 DB 错误，继续 running。

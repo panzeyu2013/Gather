@@ -186,6 +186,9 @@ public final class Database: @unchecked Sendable {
         guard path != inMemoryPath else { return try openInMemory(options: options) }
         try ensureParentDirectory(for: path)
 
+        // SQLite 在打开时可能新建空的辅助文件，只为原先带侧车的旧库请求保留。
+        let hadSidecars = options.resetPolicy != .failClosed &&
+            ["-wal", "-shm"].contains { FileManager.default.fileExists(atPath: path + $0) }
         var didReset = false
         var resetOutcome: OpenOutcome?
         while true {
@@ -249,10 +252,11 @@ public final class Database: @unchecked Sendable {
                     )
 
                 case .incompatible(let reason):
-                    connection.close()
                     guard options.resetPolicy.permits(reason.resetReason), !didReset else {
                         throw incompatibleError(reason, path: path)
                     }
+                    if hadSidecars { try connection.preserveWALForReset() }
+                    connection.close()
                     let backup = try SchemaReset.reset(
                         at: path,
                         options: options,

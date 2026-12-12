@@ -1,21 +1,6 @@
 // desktop/native/gather-core/Sources/GatherPersistence/Database/Repositories/DeliverySummaryQuery.swift
-// Cut 2 / S4：delivery 的会话级派生读模型（draft §5.4 / D-021）。
-//
-// 边界：
-// 1. **只读**：本文件不写任何行（D-021 禁止回写 sessions.writeback_status）。
-//    会话级交付状态由 deliveries / delivery_items 聚合派生，供 DeliveryCoordinator
-//    的门禁与 UI 读取。
-// 2. **显式列 + 参数绑定**：聚合查询只读 status 与 COUNT，行映射读取的是本文件自己
-//    SELECT 的两列（不是 SELECT *），不依赖表的物理列序。
-// 3. **module 过滤口径**：delivery_items 没有 session_id，必须经 photos.session_id
-//    关联；module 非空时只统计「该会话内确有该模块 item」的交付，避免别的模块的
-//    pending/failed 阻塞本模块 confirm。
-// 4. cleanup/finalize 候选只选 **synced** 交付，且要求该会话在该模块下至少有一条
-//    synced item（两者只在文件阶段不同：cleanup 恢复备份，finalize 丢弃备份）。
-// 5. metadataSummary 是 syncStatus/flush/retry 的旧 MetadataSyncSummary 投影：
-//    按交付去重计数（不把 delivery 与 item 数量相加），item 的 pending/failed
-//    会把交付展示态升级。
-
+// 会话只读投影。delivery_sessions 定义交付归属，photos.session_id 定义项归属。
+// 按模块过滤交付时还须该会话有匹配的 item。共享文件的展示态取所有项的写入结果。
 import Foundation
 import GatherProtocol
 
@@ -117,13 +102,58 @@ public struct DeliverySummaryQuery: Sendable {
 
     /// 会话级聚合。module 非空时只统计该会话在该模块下真实存在的交付/item。
     public func summary(sessionId: String, module: DeliveryModule? = nil) throws -> DeliverySessionSummary {
-        guard !sessionId.isEmpty else {
-            throw DeliveryRepoError.invalidArgument("sessionId 不能为空")
+        let grouped = try summaries(.session(sessionId, module))
+        return grouped[sessionId] ?? DeliverySessionSummary(deliveryCounts: [:], itemCounts: [:])
+    }
+
+    enum SummaryScope {
+        case session(String, DeliveryModule?)
+        case sessionList([String])
+    }
+
+    /// 交付按关联会话计数，项按照片的所属会话计数。两个分组彼此独立。
+    func summaries(_ scope: SummaryScope) throws -> [String: DeliverySessionSummary] {
+        let ids: [String], join: String
+        var deliveryFilter = "", itemFilter = ""
+        var values: [DBValue?] = []
+        switch scope {
+        case .session(let id, let module):
+            ids = [id]
+            join = "JOIN"
+            deliveryFilter = "WHERE ds.session_id = ?"
+            itemFilter = "WHERE p.session_id = ?"
+            values.append(.text(id))
+            if let module {
+                deliveryFilter += " " + Self.matchesModule("?")
+                itemFilter += " AND di.module = ?"
+                values.append(.text(module.rawValue))
+            }
+        case .sessionList(let sessionIds):
+            ids = sessionIds
+            // 工作区列表覆盖全部会话。按交付项查照片，避免稀疏交付时逐张探测整个图库。
+            join = "CROSS JOIN"
         }
-        return DeliverySessionSummary(
-            deliveryCounts: try deliveryCounts(sessionId: sessionId, module: module),
-            itemCounts: try itemCounts(sessionId: sessionId, module: module)
-        )
+        guard !ids.isEmpty else { return [:] }
+        guard !ids.contains("") else { throw DeliveryRepoError.invalidArgument("sessionId 不能为空") }
+        // (delivery_id, session_id) 是主键；EXISTS 不会因多照片或多模块而重复计数。
+        let deliveries: [String: [DeliveryStatus: Int]] = try counts("""
+            SELECT ds.session_id, d.status, COUNT(*)
+            FROM delivery_sessions ds JOIN deliveries d ON d.id = ds.delivery_id
+            \(deliveryFilter)
+            GROUP BY ds.session_id, d.status
+            """, values)
+        let items: [String: [DeliveryItemStatus: Int]] = try counts("""
+            SELECT p.session_id, di.status, COUNT(*)
+            FROM delivery_items di \(join) photos p ON p.id = di.photo_id
+            \(itemFilter)
+            GROUP BY p.session_id, di.status
+            """, values)
+        var result: [String: DeliverySessionSummary] = [:]
+        result.reserveCapacity(ids.count)
+        for id in ids {
+            result[id] = DeliverySessionSummary(deliveryCounts: deliveries[id] ?? [:], itemCounts: items[id] ?? [:])
+        }
+        return result
     }
 
     /// synced 交付候选：cleanup（恢复备份后删行）与 finalize（保留 XMP、丢备份后删行）
@@ -206,39 +236,15 @@ public struct DeliverySummaryQuery: Sendable {
         guard !sessionId.isEmpty else {
             throw DeliveryRepoError.invalidArgument("sessionId 不能为空")
         }
-        var sql = """
-            SELECT d.xmp_path, d.status, d.revision, d.attempt_count,
-                   d.error_message, d.updated_at,
-                   COALESCE(items.failed_count, 0) AS failed_items,
-                   COALESCE(items.pending_count, 0) AS pending_items
-            FROM deliveries d
-            JOIN delivery_sessions ds ON ds.delivery_id = d.id
-            LEFT JOIN (
-              SELECT delivery_id,
-                     SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
-                     SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count
-              FROM delivery_items
-              GROUP BY delivery_id
-            ) items ON items.delivery_id = d.id
-            WHERE ds.session_id = ?
+        let sql = """
+            SELECT d.xmp_path, \(Self.metadataStatus), d.revision, d.attempt_count,
+                   d.error_message, d.updated_at
+            FROM deliveries d JOIN delivery_sessions ds ON ds.delivery_id = d.id
+            WHERE ds.session_id = ? \(module == nil ? "" : Self.matchesModule("?"))
+            ORDER BY d.id ASC
             """
         var values: [DBValue?] = [.text(sessionId)]
-        if let module {
-            sql += """
-
-              AND EXISTS (
-                SELECT 1
-                FROM delivery_items di
-                JOIN photos p ON p.id = di.photo_id
-                WHERE di.delivery_id = d.id
-                  AND di.module = ?
-                  AND p.session_id = ?
-              )
-            """
-            values.append(.text(module.rawValue))
-            values.append(.text(sessionId))
-        }
-        sql += " ORDER BY d.id ASC"
+        if let module { values.append(.text(module.rawValue)) }
 
         var pending = 0
         var writing = 0
@@ -251,28 +257,13 @@ public struct DeliverySummaryQuery: Sendable {
         for row in try connection.prepare(sql).query(values) {
             let xmpPath = row[0].textValue ?? ""
             let rawStatus = row[1].textValue ?? ""
-            guard let deliveryStatus = DeliveryStatus(rawValue: rawStatus) else {
+            guard let status = MetadataSyncStatus(rawValue: rawStatus), status != .clean else {
                 throw DeliveryRepoError.invalidArgument("未知 delivery.status: " + rawStatus)
             }
             let revision = Int(row[2].intValue ?? 0)
             let attemptCount = Int(row[3].intValue ?? 0)
             let errorMessage = row[4].textValue ?? ""
             let updatedAt = row[5].textValue ?? ""
-            let failedItems = Int(row[6].intValue ?? 0)
-            let pendingItems = Int(row[7].intValue ?? 0)
-
-            let status: MetadataSyncStatus = switch deliveryStatus {
-            case .conflict: .conflict
-            case .failed: .failed
-            case .writing: .writing
-            case .pending: .pending
-            case .written:
-                failedItems > 0 ? .failed : (pendingItems > 0 ? .pending : .written)
-            case .synced:
-                failedItems > 0 ? .failed : (pendingItems > 0 ? .pending : .synced)
-            case .cleaned: .cleaned
-            }
-
             switch status {
             case .pending: pending += 1
             case .writing: writing += 1
@@ -309,45 +300,63 @@ public struct DeliverySummaryQuery: Sendable {
 
     // MARK: - 聚合 SQL
 
-    private func deliveryCounts(
-        sessionId: String,
-        module: DeliveryModule?
-    ) throws -> [DeliveryStatus: Int] {
-        var sql = """
-            SELECT d.status AS status, COUNT(DISTINCT d.id) AS row_count
-            FROM deliveries d
-            JOIN delivery_sessions ds ON ds.delivery_id = d.id
-            WHERE ds.session_id = ?
+    /// 工作区只需要计数。xmp_path 唯一，三个模块通过同一个 EXISTS 过滤共享交付。
+    func groupedXmpCounts(sessionId: String, modules: [DeliveryModule]) throws -> WorkspaceXmpCounts {
+        guard !sessionId.isEmpty else { throw DeliveryRepoError.invalidArgument("sessionId 不能为空") }
+        var counts = WorkspaceXmpCounts(pending: 0, conflict: 0)
+        guard !modules.isEmpty else { return counts }
+        let marks = modules.map { _ in "?" }.joined(separator: ",")
+        let values: [DBValue?] = [.text(sessionId)] + modules.map { .text($0.rawValue) }
+        let sql = """
+            SELECT \(Self.metadataStatus) AS state, COUNT(*)
+            FROM deliveries d JOIN delivery_sessions ds ON ds.delivery_id = d.id
+            WHERE ds.session_id = ? \(Self.matchesModule(marks))
+            GROUP BY state
             """
-        var values: [DBValue?] = [.text(sessionId)]
-        if let module {
-            sql += """
-
-                  AND EXISTS (
-                    SELECT 1
-                    FROM delivery_items di
-                    JOIN photos p ON p.id = di.photo_id
-                    WHERE di.delivery_id = d.id
-                      AND di.module = ?
-                      AND p.session_id = ?
-                  )
-                """
-            values.append(.text(module.rawValue))
-            values.append(.text(sessionId))
-        }
-        sql += " GROUP BY d.status"
-
-        var counts: [DeliveryStatus: Int] = [:]
         for row in try connection.prepare(sql).query(values) {
-            guard let raw = row[0].textValue else {
-                throw DeliveryRepoError.invalidArgument("delivery.status 读回为空")
+            guard let raw = row[0].textValue, let status = DeliveryStatus(rawValue: raw) else {
+                throw DeliveryRepoError.invalidArgument("无效的交付状态")
             }
-            guard let status = DeliveryStatus(rawValue: raw) else {
-                throw DeliveryRepoError.invalidArgument("未知 delivery.status: \(raw)")
+            let count = Int(row[1].intValue ?? 0)
+            switch status {
+            case .pending, .failed: counts.pending += count
+            case .conflict: counts.conflict += count
+            case .writing, .written, .synced, .cleaned: break
             }
-            counts[status, default: 0] += Int(row[1].intValue ?? 0)
         }
         return counts
+    }
+
+    /// 只探测当前交付的未完成项（delivery_id 是唯一索引首列），避免每个会话重扫整库。
+    private static let metadataStatus = """
+        CASE
+          WHEN d.status NOT IN ('written','synced') THEN d.status
+          WHEN EXISTS (SELECT 1 FROM delivery_items WHERE delivery_id = d.id AND status = 'failed') THEN 'failed'
+          WHEN EXISTS (SELECT 1 FROM delivery_items WHERE delivery_id = d.id AND status = 'pending') THEN 'pending'
+          ELSE d.status
+        END
+        """
+
+    private static func matchesModule(_ marks: String) -> String {
+        """
+        AND EXISTS (
+            SELECT 1 FROM delivery_items di JOIN photos p ON p.id = di.photo_id
+            WHERE di.delivery_id = d.id AND di.module IN (\(marks)) AND p.session_id = ds.session_id
+        )
+        """
+    }
+
+    private func counts<Status: RawRepresentable & Hashable>(
+        _ sql: String, _ values: [DBValue?]
+    ) throws -> [String: [Status: Int]] where Status.RawValue == String {
+        var grouped: [String: [Status: Int]] = [:]
+        for row in try connection.prepare(sql).query(values) {
+            guard let id = row[0].textValue, let raw = row[1].textValue, let status = Status(rawValue: raw) else {
+                throw DeliveryRepoError.invalidArgument("无效的交付计数行 \(Status.self)")
+            }
+            grouped[id, default: [:]][status] = Int(row[2].intValue ?? 0)
+        }
+        return grouped
     }
 
     /// WP3b-1（WorkspaceStatus 下沉）：本会话某模块是否存在已落盘 item。
@@ -360,35 +369,5 @@ public struct DeliverySummaryQuery: Sendable {
               AND di.status IN ('written', 'synced')
             LIMIT 1
           """).get([.text(sessionId), .text(module.rawValue)]) != nil
-    }
-
-    private func itemCounts(
-        sessionId: String,
-        module: DeliveryModule?
-    ) throws -> [DeliveryItemStatus: Int] {
-        var sql = """
-            SELECT di.status AS status, COUNT(*) AS row_count
-            FROM delivery_items di
-            JOIN photos p ON p.id = di.photo_id
-            WHERE p.session_id = ?
-            """
-        var values: [DBValue?] = [.text(sessionId)]
-        if let module {
-            sql += " AND di.module = ?"
-            values.append(.text(module.rawValue))
-        }
-        sql += " GROUP BY di.status"
-
-        var counts: [DeliveryItemStatus: Int] = [:]
-        for row in try connection.prepare(sql).query(values) {
-            guard let raw = row[0].textValue else {
-                throw DeliveryRepoError.invalidArgument("delivery_items.status 读回为空")
-            }
-            guard let status = DeliveryItemStatus(rawValue: raw) else {
-                throw DeliveryRepoError.invalidArgument("未知 delivery_items.status: \(raw)")
-            }
-            counts[status, default: 0] += Int(row[1].intValue ?? 0)
-        }
-        return counts
     }
 }

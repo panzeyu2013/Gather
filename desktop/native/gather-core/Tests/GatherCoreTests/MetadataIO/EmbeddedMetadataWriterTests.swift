@@ -5,41 +5,11 @@
 
 import Foundation
 import Testing
-import CoreGraphics
-import ImageIO
-import UniformTypeIdentifiers
 import GatherApplication
 import GatherProtocol
 import GatherAnalysis
 import GatherTestSupport
 @testable import GatherMetadataIO
-
-private func embeddedFixtureJPEG(iptc: [String: Any]? = nil) throws -> Data {
-    let width = 48
-    let height = 32
-    let context = try #require(CGContext(
-        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-        space: CGColorSpaceCreateDeviceRGB(),
-        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
-    for y in 0..<height {
-        for x in 0..<width {
-            context.setFillColor(
-                red: CGFloat(x) / CGFloat(width), green: CGFloat(y) / CGFloat(height),
-                blue: 0.4, alpha: 1)
-            context.fill(CGRect(x: x, y: y, width: 1, height: 1))
-        }
-    }
-    let image = try #require(context.makeImage())
-    let data = NSMutableData()
-    let destination = try #require(CGImageDestinationCreateWithData(
-        data, UTType.jpeg.identifier as CFString, 1, nil))
-    var properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.9]
-    if let iptc { properties[kCGImagePropertyIPTCDictionary] = iptc }
-    CGImageDestinationAddImage(destination, image, properties as CFDictionary)
-    let finalized = CGImageDestinationFinalize(destination)
-    #expect(finalized)
-    return data as Data
-}
 
 @Suite("JPEG 内嵌元数据写入")
 struct EmbeddedMetadataWriterTests {
@@ -91,7 +61,7 @@ struct EmbeddedMetadataWriterTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let path = directory.appendingPathComponent("IMG_0001.jpg").path
-        let original = try embeddedFixtureJPEG(iptc: [
+        let original = try metadataFixtureJPEG(iptc: [
             "Caption/Abstract": "旧标题",
             "City": "Shanghai",
             "Keywords": ["old"],
@@ -137,7 +107,7 @@ struct EmbeddedMetadataWriterTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let path = directory.appendingPathComponent("IMG_0002.jpg").path
-        let original = try embeddedFixtureJPEG(iptc: ["Caption/Abstract": "原始标题"])
+        let original = try metadataFixtureJPEG(iptc: ["Caption/Abstract": "原始标题"])
         try original.write(to: URL(fileURLWithPath: path))
         let originalDocument = try JPEGDocument(data: original)
 
@@ -175,7 +145,7 @@ struct EmbeddedMetadataWriterTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let path = directory.appendingPathComponent("IMG_0004.jpg").path
-        let original = try embeddedFixtureJPEG(iptc: [
+        let original = try metadataFixtureJPEG(iptc: [
             "ContentLocationName": "外滩",
             "ObjectAttributeReference": "纪实",
         ])
@@ -217,7 +187,7 @@ struct EmbeddedMetadataWriterTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let path = directory.appendingPathComponent("IMG_0003.jpg").path
-        try embeddedFixtureJPEG().write(to: URL(fileURLWithPath: path))
+        try metadataFixtureJPEG().write(to: URL(fileURLWithPath: path))
         await #expect(throws: JPEGMetadataWriterError.self) {
             _ = try await JPEGMetadataWriter.write(
                 photoPath: path, attributes: MetadataWriteAttributes())

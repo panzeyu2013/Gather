@@ -37,7 +37,7 @@ public struct SessionRow: Equatable, Sendable {
 }
 
 public final class SessionRepo: Sendable {
-    private let connection: DBConnection
+    fileprivate let connection: DBConnection
 
     public init(connection: DBConnection) {
         self.connection = connection
@@ -125,9 +125,9 @@ public final class SessionRepo: Sendable {
         // 副作用不能再悄悄丢失）。同刻按 rowid 兜底，顺序确定。
         let rows = try connection.prepare("""
             \(Self.projectionSQL)
-            ORDER BY COALESCE(
-              NULLIF((SELECT MAX(j.updated_at) FROM analysis_jobs j WHERE j.scope_id = sessions.id), ''),
-              updated_at
+            ORDER BY MAX(
+              sessions.updated_at,
+              COALESCE((SELECT MAX(j.updated_at) FROM analysis_jobs j WHERE j.scope_id = sessions.id), '')
             ) DESC, rowid DESC
             """).queryNamed()
         return try rows.map { try SessionRow(row: $0) }
@@ -187,6 +187,17 @@ public final class SessionRepo: Sendable {
         return Int(row?[0].intValue ?? 0)
     }
 
+    /// 工作区阶段只依赖索引版本和是否存在可见照片。一次读取，避免重复推导任务状态和清点整库。
+    fileprivate func stageInputs(_ id: String) throws -> (indexSeq: Int, hasPhotos: Bool)? {
+        let row = try connection.prepare("""
+            SELECT index_seq, EXISTS (
+                SELECT 1 FROM photos p WHERE p.session_id = sessions.id AND \(PhotoVisibility.visiblePredicate())
+            )
+            FROM sessions WHERE id = ?
+            """).get([.text(id)])
+        return try row.map { (try Int(dbValue: $0[0], column: "index_seq"), $0[1].boolValue == true) }
+    }
+
     public func bumpIndexSeq(id: String) throws -> Int {
         try connection.transaction {
             _ = try connection.prepare("UPDATE sessions SET index_seq = index_seq + 1, updated_at = ? WHERE id = ?")
@@ -221,4 +232,14 @@ public final class SessionRepo: Sendable {
     }
 }
 
+package extension SessionRepository {
+    func workspaceStageInputs(_ id: String, photos: any PhotoRepository) throws -> (indexSeq: Int, hasPhotos: Bool)? {
+        if let repo = self as? SessionRepo, let source = photos as? PhotoRepo,
+           source.usesConnection(repo.connection) {
+            return try repo.stageInputs(id)
+        }
+        guard let row = try get(id: id) else { return nil }
+        return (row.indexSeq, try photos.countVisibleBySession(sessionId: id) > 0)
+    }
+}
 

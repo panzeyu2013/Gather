@@ -4,9 +4,6 @@
 import Foundation
 import Testing
 import GatherProtocol
-import GatherPersistence
-import GatherAnalysis
-import GatherApplication
 import GatherTestSupport
 @testable import GatherMetadataIO
 
@@ -137,13 +134,15 @@ struct SidecarXMPProviderIPTCTests {
     @Test("前缀归一化只改标签内部，不碰文本")
     func normalizesAliasPrefixesInsideTags() throws {
         let xml = """
-        <rdf:Description xmlns:ps="http://ns.adobe.com/photoshop/1.0/" ps:City="A">
+        <rdf:Description xmlns:ps="http://ns.adobe.com/photoshop/1.0/" ps:City="A" label="keep ps:City = B">
           <ps:City>B</ps:City>
           text ps: stays
+          <![CDATA[<ps:City>C</ps:City>]]>
         </rdf:Description>
         """
-        let out = String(
-            decoding: SidecarXMPProvider.normalizeKnownPrefixes(Data(xml.utf8)), as: UTF8.self)
+        let out = try SidecarXMPProvider.normalizeKnownPrefixes(xml, xmpPath: "test.xmp").text
+        #expect(out.contains("keep ps:City = B"))
+        #expect(out.contains("<![CDATA[<ps:City>C</ps:City>]]>"))
         #expect(out.contains("photoshop:City=\"A\""), "属性形式必须归一")
         #expect(out.contains("<photoshop:City>B</photoshop:City>"), "元素形式必须归一")
         #expect(out.contains("text ps: stays"), "文本内容不得改写")
@@ -160,6 +159,7 @@ struct SidecarXMPProviderIPTCTests {
             <rdf:Description rdf:about=""
                 xmlns:ps="http://ns.adobe.com/photoshop/1.0/"
                 xmlns:iptc="http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/"
+                xmlns:score="http://ns.adobe.com/xap/1.0/" score:Rating="3"
                 ps:Headline="别名属性">
               <ps:City>广州</ps:City>
               <iptc:Location>天河</iptc:Location>
@@ -172,6 +172,34 @@ struct SidecarXMPProviderIPTCTests {
         #expect(read.descriptive?.city == "广州", "元素形式的别名前缀必须按命名空间归一")
         #expect(read.descriptive?.location == "天河")
         #expect(read.descriptive?.headline == "别名属性", "属性形式的别名前缀同样要归一")
+        #expect(read.rating == 3)
+        let provider = SidecarXMPProvider()
+        try await provider.writeAttributes(photoPath: photo, attributes: MetadataWriteAttributes(rating: 5))
+        let updated = try await provider.readAttributes(photoPath: photo)
+        #expect(updated.rating == 5 && updated.descriptive?.city == "广州")
+        let saved = try String(contentsOfFile: sidecarPath, encoding: .utf8)
+        #expect(!saved.contains("score:Rating"))
+
+        // 同一前缀在下层被重新绑定，退出该层时须恢复原命名空间。
+        let nested = document.replacingOccurrences(of: "<iptc:Location>", with: """
+        <rdf:Description xmlns:ps="https://example.org/foreign">
+          <ps:City>错误值</ps:City><ps:Credit>错误值</ps:Credit>
+        </rdf:Description>
+        <ps:Source>原命名空间</ps:Source>
+        <iptc:Location>
+        """)
+        try nested.write(toFile: sidecarPath, atomically: true, encoding: .utf8)
+        let scoped = try await provider.readAttributes(photoPath: photo)
+        #expect(scoped.descriptive?.city == "广州" && scoped.descriptive?.credit == nil)
+        #expect(scoped.descriptive?.source == "原命名空间")
+        do {
+            try await provider.writeAttributes(
+                photoPath: photo, attributes: MetadataWriteAttributes(descriptive: .init(city: "北京")))
+            Issue.record("写入前须拒绝无法无损归一化的重绑定")
+        } catch let error as SidecarXMPError {
+            #expect(error.code == "XMP_DOCUMENT_UNSUPPORTED")
+        }
+        #expect(try String(contentsOfFile: sidecarPath, encoding: .utf8) == nested)
     }
 
     @Test("多语言 alt：写 x-default 保留其它语言，读回取 x-default")

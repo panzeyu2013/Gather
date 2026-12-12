@@ -10,8 +10,8 @@ import GatherProtocol
 /// - 趟数：旧路径对同一批输入做两次 O(n²) 邻接构建（clusterByHash + buildState），
 ///   本实现只做一次——result 与 state 同源。
 ///
-/// 超过 defaultMaxBitsetEntries 时自动切 streaming 图：一趟并查集同时得到度数 +
-/// 连通分量，分组阶段只在分量内枚举邻接（额外空间 O(n)）。
+/// 超过 defaultMaxBitsetEntries 时切换到 streaming 图。按档累计度数和并查集，
+/// 优先复用稀疏邻接，超出边数上限时在各连通分量内枚举邻接。
 ///
 /// global = 阈值图分量 + 度门控分组；sequential = 相邻条目连续段（无图、无 state）。
 public enum ClusterGraphPipeline {
@@ -54,11 +54,11 @@ public enum ClusterGraphPipeline {
             // 但代价从每组 O(n^2) 降到 Σ(分量大小^2)。原实现为度数、分量、分组各扫一趟。
             let summaries = table.streamingSummaries(
                 thresholds: [threshold], onProgress: onProgress)
-            let (degrees, components) = summaries.tiers[0]
-            workspace.beginComponents(nodeCount: entries.count)
+            let summary = summaries.tiers[0]
+            let components = summary.components
             workspace.setComponents(components)
             let graph = StreamingNeighborhoodGraph(
-                table: table, threshold: threshold, degrees: degrees,
+                table: table, threshold: threshold, degrees: summary.degrees,
                 components: components, adjacency: summaries.adjacency)
             _ = DegreeGatedBFS.groups(
                 of: graph, minGroupSize: minGroupSize, into: &workspace)
@@ -72,7 +72,7 @@ public enum ClusterGraphPipeline {
     }
 
     /// 多档位全量共用精确邻接枚举。位集档存储最高档并集位图；streaming 档
-    /// 累加各档的度数和连通分量，再按档在分量内分组。返回值保留输入档位顺序和重复项。
+    /// 优先共用稀疏邻接，按档分组。返回值保留输入档位顺序和重复项。
     /// - Parameter maxBitsetEntries: 位集上限注入（默认 32,768；0/负数强制 streaming）。
     public static func runTiers(
         entries: [HashEntry],
@@ -82,19 +82,27 @@ public enum ClusterGraphPipeline {
         onProgress: ((Int, Int) -> Void)? = nil
     ) throws -> [ClusterResult] {
         guard !thresholds.isEmpty else { return [] }
-        let empty = thresholds.map { _ in ClusterResult(groups: [], ungrouped: []) }
-        guard !entries.isEmpty else { return empty }
+        guard !entries.isEmpty else {
+            return thresholds.map { _ in ClusterResult(groups: [], ungrouped: []) }
+        }
 
         let ids = entries.map { entry in entry.photoId }
         let table = try HashGraphTable(hashes: entries.map { entry in entry.hash })
         let unique = Set(thresholds).sorted()
-        var unresolved = Array(unique.prefix { $0 < table.pairDistanceUpperBound })
+        let nonnegative = unique.drop { $0 < 0 }
+        var unresolved = Array(nonnegative.prefix { $0 < table.pairDistanceUpperBound })
         var byThreshold: [Int: ClusterResult] = [:]
-        if unresolved.count < unique.count {
+        if nonnegative.startIndex > 0 {
+            let isolated = minGroupSize <= 1
+                ? ClusterResult(groups: ids.map { [$0] }, ungrouped: [])
+                : ClusterResult(groups: [], ungrouped: ids)
+            for tier in unique[..<nonnegative.startIndex] { byThreshold[tier] = isolated }
+        }
+        if unresolved.count < nonnegative.count {
             let complete = ids.count >= minGroupSize
                 ? ClusterResult(groups: [ids], ungrouped: [])
                 : ClusterResult(groups: [], ungrouped: ids)
-            for tier in unique.dropFirst(unresolved.count) { byThreshold[tier] = complete }
+            for tier in nonnegative.dropFirst(unresolved.count) { byThreshold[tier] = complete }
         }
 
         if unresolved.last == 0, table.width == 8 {
@@ -115,15 +123,19 @@ public enum ClusterGraphPipeline {
             // A normal precompute has up to four tiers. Bound working memory
             // for callers supplying a larger threshold list.
             let batchSize = 4
+            let batchCount = (unresolved.count + batchSize - 1) / batchSize
             for start in stride(from: 0, to: unresolved.count, by: batchSize) {
                 let batch = Array(unresolved[start..<min(start + batchSize, unresolved.count)])
-                let summaries = table.streamingSummaries(
-                    thresholds: batch, onProgress: start == 0 ? onProgress : nil)
+                let summaries = table.streamingSummaries(thresholds: batch) { done, total in
+                    // 各批各扫描一遍，保持进度分母为输入条数。
+                    onProgress?((start / batchSize * total + done) / batchCount, total)
+                }
                 for (tier, summary) in zip(batch, summaries.tiers) {
                     let graph = StreamingNeighborhoodGraph(
                         table: table, threshold: tier,
-                        degrees: summary.degrees, components: summary.components,
-                        adjacency: tier < table.maxDistance ? summaries.adjacency : nil)
+                        degrees: summary.degrees,
+                        components: summaries.adjacency == nil ? summary.components : nil,
+                        adjacency: summaries.adjacency)
                     let groups = DegreeGatedBFS.groups(of: graph, minGroupSize: minGroupSize)
                     byThreshold[tier] = result(from: groups, ids: ids)
                 }
@@ -162,8 +174,9 @@ public enum ClusterGraphPipeline {
         onProgress: ((Int, Int) -> Void)? = nil
     ) throws -> [ClusterResult] {
         guard !thresholds.isEmpty else { return [] }
-        let empty = thresholds.map { _ in ClusterResult(groups: [], ungrouped: []) }
-        guard !entries.isEmpty else { return empty }
+        guard !entries.isEmpty else {
+            return thresholds.map { _ in ClusterResult(groups: [], ungrouped: []) }
+        }
         let ids = entries.map { entry in entry.photoId }
         let table = try HashGraphTable(hashes: entries.map { entry in entry.hash })
         let total = thresholds.count * entries.count
@@ -265,7 +278,8 @@ public enum ClusterGraphPipeline {
     // MARK: 映射
 
     private static func result(from workspace: ClusterWorkspace, ids: [String]) -> ClusterResult {
-        ClusterResult(
+        if workspace.groups.isEmpty { return ClusterResult(groups: [], ungrouped: ids) }
+        return ClusterResult(
             groups: workspace.groupIDs(ids),
             ungrouped: workspace.ungroupedNodes.map { node in ids[node] }
         )

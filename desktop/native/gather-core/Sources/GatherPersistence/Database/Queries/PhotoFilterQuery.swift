@@ -158,7 +158,7 @@ public final class PhotoFilterQuery {
             "LEFT JOIN photo_metadata_cache pmc ON p.id = pmc.photo_id",
             "WHERE \(sessionFilter) AND (\(clause.sql.isEmpty ? "1=1" : clause.sql))",
             // P0 / A1：已移出工作区的照片不进入图库/检索结果。
-            "AND \(PhotoVisibility.visiblePredicate())",
+            "AND p.id <> '' AND \(PhotoVisibility.visiblePredicate())",
         ].joined(separator: " ")
 
         var allParams: [DBValue] = sessionId == "__global__" ? clause.params : [.text(sessionId)] + clause.params
@@ -200,9 +200,12 @@ public final class PhotoFilterQuery {
         limit: Int,
         descending: Bool = false
     ) throws -> (rows: [PhotoPageRow], cursor: Int64?) {
-        let clause = try buildWhereClause(criteria ?? FilterGroup(logic: .and, conditions: []))
-        return try readAssetPage(
-            sessionId: sessionId, clause: clause, cursor: afterFirstRowid, limit: limit, descending: descending)
+        try connection.withReadSnapshot { reader in
+            let query = PhotoFilterQuery(connection: reader)
+            let clause = try query.buildWhereClause(criteria ?? FilterGroup(logic: .and, conditions: []))
+            return try query.readAssetPage(
+                sessionId: sessionId, clause: clause, cursor: afterFirstRowid, limit: limit, descending: descending)
+        }
     }
 
     func assetPage(_ query: PhotoPageQuery) throws -> (rows: [PhotoPageRow], cursor: Int64?) {
@@ -220,7 +223,7 @@ public final class PhotoFilterQuery {
 
     private func assetStartRowID(query: PhotoPageQuery, clause: FilterWhereClause) throws -> Int64? {
         let filter = clause.sql.isEmpty ? "" : "AND (\(clause.sql))"
-        let join = clause.sql.contains("pmc.") ? "LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id" : ""
+        let join = Self.metadataJoin(referencedBy: clause.sql)
         for (column, value) in [("id", query.startAtPhotoId), ("filepath", query.startAtFilepath)] {
             guard let value else { continue }
             // Match the target in the same snapshot and compute the group's key
@@ -229,11 +232,11 @@ public final class PhotoFilterQuery {
                 SELECT MIN(p.rowid)
                 FROM photos p
                 \(join)
-                WHERE p.session_id = ? AND \(PhotoVisibility.visiblePredicate()) \(filter)
+                WHERE p.session_id = ? AND p.id <> '' AND \(PhotoVisibility.visiblePredicate()) \(filter)
                   AND COALESCE(NULLIF(p.asset_id, ''), p.id) = (
                     SELECT COALESCE(NULLIF(target.asset_id, ''), target.id)
                     FROM photos target
-                    WHERE target.\(column) = ? AND target.session_id = ?
+                    WHERE target.\(column) = ? AND target.session_id = ? AND target.id <> ''
                       AND \(PhotoVisibility.visiblePredicate(alias: "target"))
                   )
                 """).get([.text(query.sessionId)] + clause.params + [.text(value), .text(query.sessionId)])
@@ -246,9 +249,6 @@ public final class PhotoFilterQuery {
         sessionId: String, clause: FilterWhereClause, cursor: Int64?, limit: Int,
         descending: Bool, inclusive: Bool = false
     ) throws -> (rows: [PhotoPageRow], cursor: Int64?) {
-        let predicate = clause.sql.isEmpty ? "1=1" : clause.sql
-        let direction = descending ? "DESC" : "ASC"
-        let comparison = (descending ? "<" : ">") + (inclusive ? "=" : "")
         let cursorValue = cursor ?? (descending ? Int64.max : 0)
         let gids: [VisibleAssetPageKeys.Key]
         if clause.sql.isEmpty {
@@ -256,48 +256,22 @@ public final class PhotoFilterQuery {
                 connection: connection, sessionId: sessionId, after: cursorValue,
                 limit: max(1, limit), descending: descending, inclusive: inclusive)
         } else {
+            let direction = descending ? "DESC" : "ASC"
+            let comparison = (descending ? "<" : ">") + (inclusive ? "=" : "")
             let groups = try connection.prepare("""
-                WITH matching AS (
-                  SELECT p.rowid AS rowid,
-                         COALESCE(NULLIF(p.asset_id, ''), p.id) AS gid
-                  FROM photos p
-                  LEFT JOIN photo_metadata_cache pmc ON pmc.photo_id = p.id
-                  WHERE p.session_id = ? AND (\(predicate))
-                    AND \(PhotoVisibility.visiblePredicate(alias: "p"))
-                ),
-                asset_groups AS (
-                  SELECT gid, MIN(rowid) AS first_rowid
-                  FROM matching
-                  GROUP BY gid
-                  HAVING MIN(rowid) \(comparison) ?
-                  ORDER BY MIN(rowid) \(direction)
-                  LIMIT ?
-                )
-                SELECT gid, first_rowid FROM asset_groups ORDER BY first_rowid \(direction)
+                SELECT COALESCE(NULLIF(p.asset_id, ''), p.id) AS gid, MIN(p.rowid) AS first_rowid
+                FROM photos p \(Self.metadataJoin(referencedBy: clause.sql))
+                WHERE p.session_id = ? AND p.id <> '' AND (\(clause.sql))
+                  AND \(PhotoVisibility.visiblePredicate())
+                GROUP BY gid HAVING MIN(p.rowid) \(comparison) ?
+                ORDER BY first_rowid \(direction) LIMIT ?
                 """).query(
                     [.text(sessionId)] + clause.params
                         + [.int(cursorValue), .int(Int64(max(1, limit)))])
             gids = groups.map { (gid: $0[0].textValue ?? "", firstRowid: $0[1].intValue ?? 0) }
         }
-        guard let last = gids.last else { return ([], nil) }
-        var rows: [PhotoPageRow] = []
-        for chunkStart in stride(from: 0, to: gids.count, by: 800) {
-            let chunk = gids[chunkStart..<min(chunkStart + 800, gids.count)].map(\.gid)
-            let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
-            // A4：行序与游标方向必须一致（原实现固定 ORDER BY p.rowid ASC，降序页
-            // 的游标按 DESC 推进、页内行却仍升序 —— 首页"最新在前"之后每一页都反着
-            // 排，UI 直接拼接时出现锯齿）。
-            let chunkRows = try connection.prepare("""
-                SELECT \(PhotoRepo.photoPageColumns) FROM photos p
-                WHERE p.session_id = ?
-                  AND COALESCE(NULLIF(p.asset_id, ''), p.id) IN (\(placeholders))
-                  AND \(PhotoVisibility.visiblePredicate(alias: "p"))
-                ORDER BY p.rowid \(direction)
-                """).query([.text(sessionId)] + chunk.map { .text($0) })
-            rows.append(contentsOf: try chunkRows.map { try PhotoPageRow(row: $0) })
-        }
-        // 排序方向一致：降序页的游标要回到组首，UI 只把它当不透明标记传回。
-        return (rows, last.firstRowid)
+        return try VisibleAssetPageKeys.expand(
+            gids, connection: connection, sessionId: sessionId, descending: descending)
     }
 
     /// K0：相机（会话内，≥2 字符）+ 关键词（1 个汉字也允许，按 fold 包含匹配）。
@@ -866,18 +840,17 @@ public final class PhotoFilterQuery {
     ) throws -> (sql: String, params: [DBValue]) {
         let expanded = terms.map { keywordTermAlternatives($0, includeLeaves: true) }
         guard expanded.contains(where: { $0.count > 1 }) else {
-            let sorted = terms.sorted()
-            let sortedJSON = try JSONSerialization.data(withJSONObject: sorted)
-            let jsonString = String(data: sortedJSON, encoding: .utf8) ?? "[]"
+            // 两侧统一由 SQLite 排序，子查询写法也兼容不支持聚合内 ORDER BY 的系统库。
+            let json = try JSONSerialization.data(withJSONObject: terms)
             return (
                 sql: """
                     (
-                      SELECT json_group_array(value ORDER BY value) FROM json_each(pmc.keywords)
+                      SELECT json_group_array(value) FROM (SELECT value FROM json_each(pmc.keywords) ORDER BY value)
                     ) = (
-                      SELECT json_group_array(value ORDER BY value) FROM json_each(?)
+                      SELECT json_group_array(value) FROM (SELECT value FROM json_each(?) ORDER BY value)
                     )
                 """,
-                params: [.text(jsonString)]
+                params: [.text(String(decoding: json, as: UTF8.self))]
             )
         }
         // eq = 整组关键词相等；同义词是"等价替换"，整表比较无法表达，
@@ -1141,13 +1114,6 @@ public func escapeLike(_ value: String) -> String {
 func stringValue(_ value: JSONValue) -> String {
     if let string = value.stringValue { return string }
     return "\(value)"
-}
-
-func parseKeywords(_ json: String) -> [String] {
-    guard let data = json.data(using: .utf8),
-          let parsed = try? JSONSerialization.jsonObject(with: data) as? [Any]
-    else { return [] }
-    return parsed.compactMap { $0 as? String }
 }
 
 /// SQL 生成错误（Application 的 FilterEngine 门面映射为 FilterEngineError，

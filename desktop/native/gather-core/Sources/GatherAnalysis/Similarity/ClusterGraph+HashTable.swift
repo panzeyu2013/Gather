@@ -198,80 +198,87 @@ public struct HashGraphTable: Sendable {
         }
     }
 
-    /// Streaming tiers share a distance scan while keeping each tier's own union-find.
-    /// The component output remains sorted by first member, with members in input order.
+    /// 多档共享一次距离枚举。单档落库需要分量，多档仅在没有稀疏邻接时才展开分量。
     func streamingSummaries(
         thresholds: [Int],
         onProgress: ((Int, Int) -> Void)? = nil
-    ) -> (tiers: [(degrees: [Int], components: [[Int]])], adjacency: SparseHashAdjacency?) {
-        guard count > 0 else { return (thresholds.map { _ in ([], []) }, nil) }
-        let tiers = thresholds.filter { $0 >= 0 && $0 < maxDistance }
-        var states = tiers.map { _ in ComponentBuilder(count: count) }
-
-        var adjacency: SparseHashAdjacency?
-        if let maxTier = tiers.indices.max(by: { tiers[$0] < tiers[$1] }) {
-            var builder = SparseHashAdjacency.Builder(table: self)
-            forEachEdge(upTo: tiers[maxTier], onProgress: onProgress) { first, second, distance in
-                for tier in tiers.indices where distance <= tiers[tier] {
-                    states[tier].addEdge(first, second)
-                }
-                if builder?.append(first, second, distance: distance) == false {
-                    builder = nil
-                }
-            }
-            adjacency = builder?.build(degrees: states[maxTier].degrees)
+    ) -> (tiers: [StreamingTier], adjacency: SparseHashAdjacency?) {
+        let active = thresholds.indices.filter { (0..<pairDistanceUpperBound).contains(thresholds[$0]) }
+        var tiers = thresholds.map { StreamingTier(count: count, complete: $0 >= pairDistanceUpperBound) }
+        guard let highest = active.max(by: { thresholds[$0] < thresholds[$1] }) else {
+            if count > 0 { onProgress?(count, count) }
+            return (tiers, nil)
         }
 
-        var index = 0
-        let summaries: [(degrees: [Int], components: [[Int]])] = thresholds.map { threshold in
-            if threshold < 0 {
-                return ([Int](repeating: 0, count: count), (0..<count).map { [$0] })
+        var builder = SparseHashAdjacency.Builder(table: self)
+        forEachEdge(upTo: thresholds[highest], onProgress: onProgress) { first, second, distance in
+            for tier in active where distance <= thresholds[tier] {
+                tiers[tier].addEdge(first, second)
             }
-            if threshold >= maxDistance {
-                return ([Int](repeating: count - 1, count: count), [Array(0..<count)])
-            }
-            defer { index += 1 }
-            return states[index].finish()
+            if builder?.append(first, second, distance: distance) == false { builder = nil }
         }
-        return (summaries, adjacency)
+        return (tiers, builder?.build(degrees: tiers[highest].degrees))
     }
 
-    private struct ComponentBuilder {
-        var degrees: [Int]
-        var parent: [Int]
-        var sizes: [Int]
+    struct StreamingTier {
+        private(set) var degrees: [Int]
+        // 根存负的分量大小，非根存父下标。完全图无需并查集。
+        private var parent: [Int]
 
-        init(count: Int) {
-            degrees = [Int](repeating: 0, count: count)
-            parent = Array(0..<count)
-            sizes = [Int](repeating: 1, count: count)
+        fileprivate init(count: Int, complete: Bool) {
+            degrees = [Int](repeating: complete ? count - 1 : 0, count: count)
+            parent = complete ? [] : [Int](repeating: -1, count: count)
         }
 
-        @inline(__always)
-        mutating func addEdge(_ first: Int, _ second: Int) {
+        private mutating func root(_ node: Int) -> Int {
+            var current = node
+            while parent[current] >= 0 {
+                let next = parent[current]
+                if parent[next] >= 0 { parent[current] = parent[next] }
+                current = parent[current]
+            }
+            return current
+        }
+
+        fileprivate mutating func addEdge(_ first: Int, _ second: Int) {
             degrees[first] += 1
             degrees[second] += 1
-            HashGraphTable.union(first, second, &parent, &sizes)
+            // 稠密分量内常已挂在同一父节点。负值只表示大小，不能据此判同。
+            if parent[first] >= 0, parent[first] == parent[second] { return }
+            var a = root(first)
+            var b = root(second)
+            guard a != b else { return }
+            if parent[a] > parent[b] { swap(&a, &b) }
+            parent[a] += parent[b]
+            parent[b] = a
         }
 
-        mutating func finish() -> (degrees: [Int], components: [[Int]]) {
-            (degrees, HashGraphTable.components(count: degrees.count) { findRoot($0, &parent) })
+        /// 按首次遇到成员的顺序分配分量，根不一定是最小的成员。
+        var components: [[Int]] {
+            guard !degrees.isEmpty else { return [] }
+            if parent.isEmpty { return [Array(degrees.indices)] }
+            var segments = [Int](repeating: -1, count: degrees.count)
+            var result: [[Int]] = []
+            for node in parent.indices {
+                var root = node
+                while parent[root] >= 0 { root = parent[root] }
+                if segments[root] < 0 {
+                    segments[root] = result.count
+                    result.append([])
+                    result[segments[root]].reserveCapacity(-parent[root])
+                }
+                result[segments[root]].append(node)
+            }
+            return result
         }
     }
 
     /// 零距离分量内每对都相邻。直接按解码后的字分组，免去稠密分量的逐边展开。
     func identicalComponents() -> [[Int]] {
         precondition(width == 8)
-        return Self.components(count: count) { words[$0] }
-    }
-
-    /// 按首个成员出现的顺序归并，分量和成员均保持输入顺序。
-    private static func components<Key: Hashable>(count: Int, key: (Int) -> Key) -> [[Int]] {
-        var segmentByRoot = Dictionary<Key, Int>(minimumCapacity: min(64, count))
+        var segmentByRoot = Dictionary<UInt64, Int>(minimumCapacity: count)
         var components: [[Int]] = []
-        components.reserveCapacity(64)
-        for node in 0..<count {
-            let root = key(node)
+        for (node, root) in words.enumerated() {
             if let segment = segmentByRoot[root] {
                 components[segment].append(node)
             } else {
@@ -280,28 +287,6 @@ public struct HashGraphTable: Sendable {
             }
         }
         return components
-    }
-
-    /// 并查集查找：路径减半（迭代实现，无递归；深树不会爆栈）。
-    @inline(__always)
-    private static func findRoot(_ node: Int, _ parent: inout [Int]) -> Int {
-        var current = node
-        while parent[current] != current {
-            parent[current] = parent[parent[current]]
-            current = parent[current]
-        }
-        return current
-    }
-
-    /// 并查集合并：按大小把小树挂到大树上（find 保持近似 O(α)）。
-    @inline(__always)
-    private static func union(_ a: Int, _ b: Int, _ parent: inout [Int], _ sizes: inout [Int]) {
-        var rootA = findRoot(a, &parent)
-        var rootB = findRoot(b, &parent)
-        guard rootA != rootB else { return }
-        if sizes[rootA] < sizes[rootB] { swap(&rootA, &rootB) }
-        parent[rootB] = rootA
-        sizes[rootA] += sizes[rootB]
     }
 
     private static func hexValue(_ value: UInt8) throws -> UInt8 {

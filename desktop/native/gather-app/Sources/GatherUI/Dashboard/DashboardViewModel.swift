@@ -15,6 +15,7 @@
 // +Polling / +Derived。跨文件 extension 需要写回的属性 setter 由 private(set)
 // 放宽为 internal setter，声明、默认值与文案逐字未动。
 import Foundation
+import Observation
 import GatherProtocol
 
 /// 数据访问抽象：ViewModel 依赖协议，测试可注入 stub（错误态）或
@@ -221,13 +222,14 @@ package final class DashboardViewModel {
     /// WP4b：唯一数据入口是 async provider 端口；不再持 SessionAPI/JobAPI 双路径，
     /// 也不再对具体 Live 实现下转（生产实现已移到 GatherHost）。
     let provider: DashboardDataProvider
-    var autoRefreshTask: Task<Void, Never>?
-    var lastFullRefreshAt = Date.distantPast
-    var lastSessionsRefreshAt = Date.distantPast
-    /// 页面可见性（RootView 驱动，审计 4 的可见性钩子）：opacity 常驻方案
-    /// 下 onAppear/onDisappear 不触发，由导航切换显式置位；隐藏期间
-    /// startAutoRefresh 拒绝启动轮询（DashboardView 的 .task 初次必执行，
-    /// 需以此兜底启动即隐藏的深链场景）。
+    @ObservationIgnored var autoRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var terminalRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var fullRead = 0
+    @ObservationIgnored var sessionRead = 0
+    @ObservationIgnored var jobRead: JobRead?
+    @ObservationIgnored var lastFullRefreshAt = Date.distantPast
+    @ObservationIgnored var lastSessionsRefreshAt = Date.distantPast
+    /// 外壳持有模型，工作台视图按目的地挂载。隐藏期间保留侧栏，停掉轮询。
     package var isVisible = true
 
     var phase: LoadPhase = .loading

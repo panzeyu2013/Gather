@@ -1,6 +1,4 @@
 // desktop/native/gather-core/Sources/GatherAnalysis/Similarity/ClusterGraph+DegreeGatedBFS.swift
-// 自 ClusterGraph.swift（Cut 5）纯移动：DegreeGatedBFS（分量 / 度门控分组唯一实现），
-// 算法与提前退出逐字未改；private impl 仅在本类型内使用，未放宽访问级。
 
 import Foundation
 import GatherProtocol
@@ -92,7 +90,6 @@ public enum DegreeGatedBFS {
         guard count > 0 else { return [] }
 
         var inGroup = [Bool](repeating: false, count: count)
-        var nextMark = [Bool](repeating: false, count: count)
         var groupedCount = 0
         var result: [[Int]] = []
 
@@ -102,44 +99,27 @@ public enum DegreeGatedBFS {
 
             var group: [Int] = [seed]
             inGroup[seed] = true
-            groupedCount += 1
 
-            var frontier: [Int] = []
-            graph.forEachNeighbor(of: seed) { neighbor in frontier.append(neighbor) }
-
-            while !frontier.isEmpty {
-                // 若本波 frontier 已覆盖全部未入组节点，采纳后即整组完成，
-                // 无需再对每个稠密节点做邻域并集（稠密图的关键提前退出）。
-                var frontierUngrouped = 0
-                for node in frontier where !inGroup[node] { frontierUngrouped += 1 }
-                let adoptAll = frontierUngrouped == count - groupedCount
-
-                var next: [Int] = []
-                next.reserveCapacity(frontier.count)
-
-                for node in frontier {
-                    if inGroup[node] { continue }
-                    inGroup[node] = true
-                    groupedCount += 1
-                    group.append(node)
-
-                    if adoptAll { continue }
-                    if graph.degree(of: node) + 1 < minGroupSize { continue }
-
+            // group 同时是分波队列。发现即标记，下一波内的重复邻居与本波中
+            // 尚未展开的节点都不会再次入队。只排序新波，保留种子和既有波次。
+            var start = 0
+            while start < group.count && groupedCount + group.count < count {
+                let end = group.count
+                for index in start..<end {
+                    let node = group[index]
+                    if index > 0, graph.degree(of: node) + 1 < minGroupSize { continue }
                     graph.forEachNeighbor(of: node) { neighbor in
-                        guard !inGroup[neighbor] && !nextMark[neighbor] else { return }
-                        nextMark[neighbor] = true
-                        next.append(neighbor)
+                        guard !inGroup[neighbor] else { return }
+                        inGroup[neighbor] = true
+                        group.append(neighbor)
                     }
+                    if groupedCount + group.count == count { break }
                 }
-
-                if !next.isEmpty {
-                    for node in next { nextMark[node] = false }
-                    next.sort()
-                }
-                frontier = adoptAll ? [] : next
+                // 首波是单个种子的升序邻居，无需重排。
+                if start > 0, group.count - end > 1 { group[end...].sort() }
+                start = end
             }
-
+            groupedCount += group.count
             result.append(group)
             if groupedCount == count { break }
         }

@@ -1,8 +1,4 @@
-// desktop/native/gather-core/Sources/GatherMetadataIO/SidecarXMPProvider+Patching.swift
-// WP5 纯移动：XMP 写入管线（四字段补丁 / 命名空间 / 标签扫描 / 原子落盘），
-// 自 SidecarXMPProvider.swift:285-799 原样搬移（方法体、错误码、调用顺序零改动）。
-// 跨文件访问级仅 4 处 private → internal：patchDocument / verify /
-// assertNamespacePrefixes / writeAtomic；其余常量与助手仍 private（同文件内使用）。
+// XMP 补丁、命名空间与字段校验。原子替换由 SidecarXMPProvider 统一执行。
 import Foundation
 import GatherProtocol
 
@@ -19,7 +15,7 @@ extension SidecarXMPProvider {
     private static let photoshopNamespace = "http://ns.adobe.com/photoshop/1.0/"
     /// Wave5（batch5）：拍摄时间/GPS 的 EXIF 命名空间（与读侧 SidecarXMLDelegate 的
     /// exif:DateTimeOriginal / exif:GPSLatitude / exif:GPSLongitude 逐字对称）。
-    private static let exifNamespace = "http://ns.adobe.com/exif/1.0/"
+    static let exifNamespace = "http://ns.adobe.com/exif/1.0/"
     private static let rdfNamespace = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 
     /// 写后校验：目标字段必须与期望一致（label 的 "" 与 nil 等价）。
@@ -176,7 +172,7 @@ extension SidecarXMPProvider {
         // 前缀归一化：外部工具把已知命名空间绑到别名前缀时，下面的"按 qname 查找/替换"
         // 会找不到既有元素并插入第二个同属性元素（XMP 重复属性）。先统一成规范前缀；
         // 归一化会引入原文档没有声明的规范前缀，一并交给 injectNamespaces 补上。
-        let normalized = Self.normalizeKnownPrefixes(xml)
+        let normalized = try Self.normalizeKnownPrefixes(xml, xmpPath: xmpPath)
         var parts = try splitDescription(normalized.text, xmpPath: xmpPath)
         var insertions: [String] = []
         var prefixes: [(String, String)] = normalized.introduced
@@ -940,32 +936,6 @@ extension SidecarXMPProvider {
         let rendered = children.map { childIndent + $0 }.joined(separator: newline)
         if body.isEmpty { return newline + rendered + newline + closeIndent }
         return body + newline + rendered + newline + closeIndent
-    }
-
-    // MARK: - 原子落盘
-
-    static func writeAtomic(xmpPath: String, content: String) throws {
-        let tempPath = xmpPath + ".tmp-\(ProcessInfo.processInfo.processIdentifier)-"
-            + UUID().uuidString.lowercased()
-        do {
-            try content.write(toFile: tempPath, atomically: false, encoding: .utf8)
-            try install(tempPath: tempPath, at: xmpPath)
-        } catch {
-            try? FileManager.default.removeItem(atPath: tempPath)
-            throw SidecarXMPError.writeFailed(xmpPath: xmpPath, reason: String(describing: error))
-        }
-    }
-
-    /// 目标存在 → 原子替换；目标不存在 → move（旧实现无条件 replaceItemAt 会抛）。
-    static func install(tempPath: String, at xmpPath: String) throws {
-        if FileManager.default.fileExists(atPath: xmpPath) {
-            _ = try FileManager.default.replaceItemAt(
-                URL(fileURLWithPath: xmpPath),
-                withItemAt: URL(fileURLWithPath: tempPath)
-            )
-        } else {
-            try FileManager.default.moveItem(atPath: tempPath, toPath: xmpPath)
-        }
     }
 
     /// TS xmp-utils INVALID_XML_TEXT 过滤 + XML 转义。

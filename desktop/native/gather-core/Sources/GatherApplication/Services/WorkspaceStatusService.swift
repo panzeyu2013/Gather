@@ -4,17 +4,7 @@
 // 不引入新的权威数据源，全部从现有 SQLite 表（photos / analysis_jobs /
 // analysis_runs / deliveries + delivery_items）派生。唯一允许的写入是
 // offlinePhotos 的内存 TTL 缓存。
-// 写回软标记（culled）与 xmp 待处理计数都读统一交付模型：计数用
-// DeliverySummaryQuery.metadataSummary 的旧摘要投影，按交付去重后只统计
-// culling / face-keyword / similarity 三个写回模块（见 summaryCounts）。
-//
-// 与 TS 的差异：TS 注入 MetadataSyncCoordinator 取 getSummary()；Swift 侧不再
-// 依赖协调器/旧 outbox，直接从 deliveries 的计数投影派生，语义按「一交付一行」
-// 对齐（S5c-2b-3b-2b-1）。
-//
-// 已知过渡缺口：手动 rating/label 仍由 MetadataMutationService 写旧
-// metadata_outbox（2b-2 才迁入交付），因此这些尚未产生交付行的手动变更暂时
-// 不计入 xmp.pending；2b-2 完成后本缺口消失。
+// 交付状态按会话且仅按三个写回模块计数；共享 XMP 路径只计一次。
 import Foundation
 import GatherPersistence
 import GatherProtocol
@@ -60,10 +50,9 @@ public final class WorkspaceStatusService {
 
     /// 聚合整个工作区状态；session 不存在时返回 nil（IPC 层转 err）。
     public func getStatus(sessionId: String) throws -> WorkspaceStatus? {
-        guard let session = try sessionRepo.get(id: sessionId) else { return nil }
-
-        // P1：工作区总数只算仍在工作区的照片（归档件不参与阶段判定/展示）。
-        let photoCount = try photoRepo.countVisibleBySession(sessionId: sessionId)
+        guard let (indexSeq, hasPhotos) = try sessionRepo.workspaceStageInputs(sessionId, photos: photoRepo) else {
+            return nil
+        }
         let scanJob = try latestScanJob(sessionId)
         // 索引 job 按 dedupeKey `metadata.scan:<sessionId>` 创建且终态行会被
         // 复用为 retry，因此同一 session 至多一条 metadata.scan 行；"最近一次
@@ -78,7 +67,6 @@ public final class WorkspaceStatusService {
         let indexingActive = scanJob != nil && Self.activeJobStatuses.contains(scanJob!.status)
         let scanFailed = scanJob?.status == "failed"
 
-        let indexSeq = session.indexSeq
         let similarityRun = try latestOkRun(sessionId, kind: .similarity)
         let faceRun = try latestOkRun(sessionId, kind: .face)
 
@@ -110,7 +98,8 @@ public final class WorkspaceStatusService {
             status: indexingStatus
         )
 
-        let (pending, failed, conflict) = try summaryCounts(sessionId)
+        let xmp = try deliverySummary.xmpCounts(
+            sessionId: sessionId, modules: [.culling, .faceKeyword, .similarity])
         let softFlags = WorkspaceSoftFlags(
             culled: try hasWrittenBackCulling(sessionId),
             exported: try hasSuccessfulExport(sessionId)
@@ -119,18 +108,18 @@ public final class WorkspaceStatusService {
 
         return WorkspaceStatus(
             sessionId: sessionId,
-            stage: deriveStage(photoCount: photoCount, indexed: indexed, similarityRun: similarityRun, indexSeq: indexSeq),
+            stage: deriveStage(hasPhotos: hasPhotos, indexed: indexed, similarityRun: similarityRun, indexSeq: indexSeq),
             softFlags: softFlags,
             indexing: indexing,
             staleAnalyses: staleAnalyses,
             // 1.4.3 xmp_pending 动作定义覆盖 pending/failed 两态，故 pending 并入 failed。
-            xmp: WorkspaceXmpCounts(pending: pending + failed, conflict: conflict),
+            xmp: xmp,
             offlinePhotos: try getOfflinePhotosCount(sessionId),
             failedJobs: failedJobs,
             recommendedNext: deriveRecommendedNext(
                 indexingActive: indexingActive,
                 scanStatus: scanJob?.status,
-                conflictCount: conflict,
+                conflictCount: xmp.conflict,
                 staleCount: staleAnalyses.count,
                 failedCount: failedJobs.count,
                 softFlags: softFlags
@@ -142,14 +131,14 @@ public final class WorkspaceStatusService {
     /// TS: deriveStage —— 三硬阶段取"已满足的最高阶段"。analyzed 要求相似度
     /// run 未过期（1.4.2）。
     private func deriveStage(
-        photoCount: Int,
+        hasPhotos: Bool,
         indexed: Bool,
         similarityRun: AnalysisRunRecord?,
         indexSeq: Int
     ) -> WorkspaceStage {
         if let similarityRun, similarityRun.indexSeq >= indexSeq { return .analyzed }
         if indexed { return .indexed }
-        if photoCount > 0 { return .imported }
+        if hasPhotos { return .imported }
         // 一跳化导入先建 session 行后跑索引 job，此时 0 张照片连 imported 都未
         // 达成；docs 的联合类型补一个前置的 created 阶段表达这一窗口。
         return .created
@@ -251,56 +240,5 @@ public final class WorkspaceStatusService {
         offlinePhotosCache[sessionId] = (count, now)
         cacheLock.unlock()
         return count
-    }
-
-    /// 交付摘要投影：`DeliverySummaryQuery.metadataSummary` 把本会话的交付聚合成
-    /// 旧 MetadataSyncSummary（一交付一行）。只统计 culling / face-keyword /
-    /// similarity 三个写回模块；同一共享 sidecar 可能同时命中多个模块的摘要，按
-    /// xmpPath 合并并取最高严重度，避免重复计数（计数单位仍是 sidecar 交付，不是 item）。
-    ///
-    /// 与旧 outbox 计数的差异：手动队列（MetadataMutationService）在 2b-2 之前仍写
-    /// 旧表，这些尚未产生交付行的手动变更不再进入工作区 xmp 计数（过渡缺口，见文件头）。
-    private func summaryCounts(_ sessionId: String) throws -> (pending: Int, failed: Int, conflict: Int) {
-        var statusByPath: [String: MetadataSyncStatus] = [:]
-        for module in [DeliveryModule.culling, .faceKeyword, .similarity] {
-            let summary = try deliverySummary.metadataSummary(sessionId: sessionId, module: module)
-            for item in summary.items {
-                statusByPath[item.xmpPath] = Self.mergedStatus(
-                    statusByPath[item.xmpPath], item.status)
-            }
-        }
-        var pending = 0
-        var failed = 0
-        var conflict = 0
-        for status in statusByPath.values {
-            switch status {
-            case .pending: pending += 1
-            case .failed: failed += 1
-            case .conflict: conflict += 1
-            default: break
-            }
-        }
-        return (pending, failed, conflict)
-    }
-
-    /// 多模块命中同一交付时取最严重状态（conflict > failed > pending > writing >
-    /// written > synced/clean/cleaned），与 DeliverySessionSummary.state 同一套优先级。
-    private static func mergedStatus(
-        _ existing: MetadataSyncStatus?,
-        _ incoming: MetadataSyncStatus
-    ) -> MetadataSyncStatus {
-        guard let existing else { return incoming }
-        return severity(existing) >= severity(incoming) ? existing : incoming
-    }
-
-    private static func severity(_ status: MetadataSyncStatus) -> Int {
-        switch status {
-        case .conflict: 5
-        case .failed: 4
-        case .pending: 3
-        case .writing: 2
-        case .written: 1
-        case .synced, .cleaned, .clean: 0
-        }
     }
 }

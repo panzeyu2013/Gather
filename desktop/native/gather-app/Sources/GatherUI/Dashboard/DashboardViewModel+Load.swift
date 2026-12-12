@@ -1,6 +1,4 @@
 // desktop/native/gather-app/Sources/GatherUI/Dashboard/DashboardViewModel+Load.swift
-// Cut 4 / 4c-2i：DashboardViewModel 的加载分区（自 DashboardViewModel.swift 原样移出）。
-// 行为不变：加载/刷新、相位收敛与 metadata.scan 快照种子。
 
 import Foundation
 import GatherProtocol
@@ -13,33 +11,52 @@ extension DashboardViewModel {
         await refreshAll()
     }
 
-    /// 侧栏“最近工作区”：只拉会话列表，不加载 workspace status / jobs。
-    ///
-    /// 失败时保留上一份列表——侧栏是辅助导航，不能在临时查询失败时闪成空；
-    /// 页面级错误仍由工作台的 refreshAll 负责展示。
-    func refreshSidebarSessions() async {
-        do {
-            sessions = try await listSessions()
-        } catch {
-            // 保留旧列表；不设置 phase / actionError，避免侧栏吞掉页面级错误语义。
-        }
+    /// 隐藏期的侧栏变更只更新列表，切回工作台时再补一次详情和任务。
+    func refreshForDisplay() async {
+        if phase == .loading || fullRefreshDue { await refreshAll() }
     }
 
-    func refreshSessions() async {
-        lastSessionsRefreshAt = Date()
+    func refreshSidebarSessions() async {
+        await refreshSessions(includeStatuses: false)
+    }
+
+    func refreshSessions(includeStatuses: Bool = true) async {
+        guard !Task.isCancelled else { return }
+        sessionRead &+= 1
+        let request = sessionRead
+        if includeStatuses {
+            lastSessionsRefreshAt = Date()
+        } else {
+            lastFullRefreshAt = .distantPast
+        }
         do {
             let sessions = try await listSessions()
-            self.sessions = sessions
+            guard request == sessionRead, !Task.isCancelled else { return }
+            guard includeStatuses else {
+                self.sessions = sessions
+                let ids = Set(sessions.map(\.id))
+                if !self.statuses.keys.allSatisfy(ids.contains) {
+                    self.statuses = self.statuses.filter { ids.contains($0.key) }
+                }
+                return
+            }
+            // 首载还没有历史画面，提前填充侧栏，避免切走取消详情时列表留空。
+            let initialList = phase == .loading && self.sessions.isEmpty
+            if initialList { self.sessions = sessions }
             // workspace.status：单 session 失败跳过，不影响整体刷新。
             var statuses: [String: WorkspaceStatus] = [:]
             for session in sessions {
-                if let status = await workspaceStatus(sessionId: session.id) {
-                    statuses[session.id] = status
-                }
+                let status = await workspaceStatus(sessionId: session.id)
+                guard request == sessionRead, !Task.isCancelled else { return }
+                statuses[session.id] = status
             }
+            // 等同一轮的详情就绪再发布列表，避免中途取消时显示新列表和旧统计。
+            if !initialList { self.sessions = sessions }
             self.statuses = statuses
             settlePhase()
         } catch {
+            // 侧栏失败保留旧列表，不改变工作台的错误态。
+            guard includeStatuses, request == sessionRead, !Task.isCancelled else { return }
             if sessions.isEmpty {
                 // 4a-3b-2a：首屏失败只存错误载体，文案在渲染期解析。
                 phase = .failed(CommandError(error))
@@ -49,15 +66,41 @@ extension DashboardViewModel {
         }
     }
 
+    /// 一次列表查询挂起期间，同一行只保留最后一帧。新查询自动取代旧查询。
+    final class JobRead {
+        var updates: [String: AnalysisJobData] = [:]
+    }
+
+    static func acceptsJobUpdate(_ update: AnalysisJobData, over current: AnalysisJobData) -> Bool {
+        if update.attemptCount != current.attemptCount { return update.attemptCount > current.attemptCount }
+        if update.updatedAt != current.updatedAt { return update.updatedAt > current.updatedAt }
+        // 进度与收尾可能在同一毫秒写入，晚到的进度不能复活已结束的任务。
+        return update.status.isTerminal || !current.status.isTerminal
+    }
+
     func refreshJobs() async {
+        guard !Task.isCancelled else { return }
+        let request = JobRead()
+        jobRead = request
+        defer { if jobRead === request { jobRead = nil } }
         do {
             // 2s 轮询只用状态/进度（B-4/D-1）。
-            let jobs = try await listJobs(includeCheckpoint: false)
+            var jobs = try await listJobs(includeCheckpoint: false)
+            guard request === jobRead, !Task.isCancelled else { return }
+            // 行的增删以查询为准，避免另一任务的终态帧抵消清理结果。
+            if !request.updates.isEmpty {
+                for index in jobs.indices {
+                    if let update = request.updates[jobs[index].id], Self.acceptsJobUpdate(update, over: jobs[index]) {
+                        jobs[index] = update
+                    }
+                }
+            }
             self.jobs = jobs
             self.scanJobs = Self.seedScanJobs(from: jobs)
             self.jobsError = nil
             settlePhase()
         } catch {
+            guard request === jobRead, !Task.isCancelled else { return }
             if sessions.isEmpty {
                 phase = .failed(CommandError(error))
             } else {
@@ -71,20 +114,19 @@ extension DashboardViewModel {
         if phase == .loading { phase = .loaded }
     }
 
-    /// TS: Dashboard/index.tsx:96-116 scanJobs 种子逻辑：jobs.list 中
-    /// type == 'metadata.scan' 按 scopeId 取 updatedAt 最新者。
+    /// 同一会话可以排队多个扫描。对齐 latestScanJob，先显示正在执行的扫描，再看队列和历史。
     static func seedScanJobs(from jobs: [AnalysisJobData]) -> [String: DashboardScanJob] {
-        var latest: [String: (snapshot: DashboardScanJob, updatedAt: String)] = [:]
+        var latest: [String: (snapshot: DashboardScanJob, order: (Int, String))] = [:]
         for job in jobs where job.type == .metadataScan {
+            let rank = job.status.isTerminal ? 0 : job.status == .queued ? 1 : 2
+            let order = (rank, job.updatedAt)
+            if let previous = latest[job.scopeId], order <= previous.order { continue }
             let snapshot = DashboardScanJob(
                 status: job.status.rawValue,
                 current: job.progressCurrent,
                 total: job.progressTotal
             )
-            if let previous = latest[job.scopeId], job.updatedAt <= previous.updatedAt {
-                continue
-            }
-            latest[job.scopeId] = (snapshot, job.updatedAt)
+            latest[job.scopeId] = (snapshot, order)
         }
         return latest.mapValues { $0.snapshot }
     }

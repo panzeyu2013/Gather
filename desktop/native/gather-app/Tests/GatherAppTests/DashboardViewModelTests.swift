@@ -23,6 +23,9 @@ private final class StubDashboardProvider: DashboardDataProvider, @unchecked Sen
     var jobs: [AnalysisJobData] = []
     var listError: String?
     var jobListError: String?
+    var afterListSnapshot: (@MainActor @Sendable () async -> Void)?
+    var afterJobSnapshot: (@MainActor @Sendable () async -> Void)?
+    var onStatusRead: (@MainActor @Sendable (String) -> Void)?
     var createError: String?
     private(set) var createdNames: [String] = []
     private(set) var deletedIds: [String] = []
@@ -42,7 +45,12 @@ private final class StubDashboardProvider: DashboardDataProvider, @unchecked Sen
         if let listError {
             throw NSError(domain: "stub", code: 1, userInfo: [NSLocalizedDescriptionKey: listError])
         }
-        return sessions
+        let snapshot = sessions
+        if let afterListSnapshot {
+            self.afterListSnapshot = nil
+            await afterListSnapshot()
+        }
+        return snapshot
     }
 
     func createSession(name: String, source: String, sourcePath: String) async throws -> SessionData {
@@ -68,14 +76,20 @@ private final class StubDashboardProvider: DashboardDataProvider, @unchecked Sen
     }
 
     func workspaceStatus(sessionId: String) async throws -> WorkspaceStatus? {
-        statuses[sessionId]
+        await onStatusRead?(sessionId)
+        return statuses[sessionId]
     }
 
     func listJobs(includeCheckpoint: Bool) async throws -> [AnalysisJobData] {
         if let jobListError {
             throw NSError(domain: "stub", code: 1, userInfo: [NSLocalizedDescriptionKey: jobListError])
         }
-        return jobs
+        let snapshot = jobs
+        if let afterJobSnapshot {
+            self.afterJobSnapshot = nil
+            await afterJobSnapshot()
+        }
+        return snapshot
     }
 
     func cancelJob(_ jobId: String) async throws -> Bool {
@@ -250,6 +264,7 @@ struct DashboardViewModelTests {
         #expect(viewModel.phase == .loaded)
         #expect(viewModel.sessions.count == 2)
         #expect(viewModel.sessions.map(\.name) == ["乙", "甲"], "更近活动的会话排在前面")
+        #expect(viewModel.sessions.map(\.writebackStatus) == [.idle, .partial])
         let summary = viewModel.summary()
         #expect(summary.sessionCount == 2)
         #expect(summary.photoCount == 3)
@@ -258,6 +273,46 @@ struct DashboardViewModelTests {
         // workspace status 按 session 落表。
         #expect(viewModel.statuses["s1"]?.sessionId == "s1")
         #expect(viewModel.statuses["s1"]?.stage == .imported)
+
+        // 离开工作台后照片数变化，侧栏仍要及时更新。状态和任务在返回时一次补齐。
+        try insertPhotoRow(db, id: "p4", sessionId: "s1", status: "pending")
+        _ = try db.prepare("UPDATE sessions SET photo_count = 3 WHERE id = 's1'").run([])
+        try insertDeliveryRow(db, sessionId: "s1", xmpPath: "c.xmp", status: "pending")
+        try insertJob(db, id: "scan", type: "metadata.scan", scopeId: "s1", status: "running",
+                      updatedAt: "2026-01-03T00:00:00.000Z")
+        await viewModel.refreshSessions(includeStatuses: false)
+        #expect(viewModel.summary().photoCount == 4)
+        #expect(viewModel.summary().pendingXmp == 1)
+        #expect(viewModel.jobs.isEmpty)
+        await viewModel.refreshForDisplay()
+        #expect(viewModel.summary().pendingXmp == 2)
+        #expect(viewModel.scanJobs["s1"]?.status == "running")
+
+        _ = try db.prepare("DELETE FROM sessions WHERE id = 's1'").run()
+        await viewModel.refreshSidebarSessions()
+        #expect(viewModel.statuses["s1"] == nil)
+        #expect(viewModel.summary().pendingXmp == 0)
+    }
+
+    @Test("刷新详情时保持上次完整画面，取消后不发布半套会话")
+    func cancelledStatusReadPreservesDisplayedSessions() async {
+        let (model, stub) = makeStubVM()
+        stub.sessions = [StubDashboardProvider.session(id: "old")]
+        stub.onStatusRead = { _ in withUnsafeCurrentTask { $0?.cancel() } }
+        await Task { await model.loadAll() }.value
+        #expect(model.sessions.map(\.id) == ["old"], "首屏被打断时，侧栏仍有可切换的会话")
+        stub.onStatusRead = nil
+        await model.loadAll()
+        stub.sessions = [StubDashboardProvider.session(id: "new")]
+        stub.onStatusRead = { _ in
+            #expect(model.sessions.map(\.id) == ["old"])
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        await Task { await model.refreshSessions() }.value
+        #expect(model.sessions.map(\.id) == ["old"])
+        stub.onStatusRead = nil
+        await model.refreshSessions()
+        #expect(model.sessions.map(\.id) == ["new"])
     }
     // 侧栏轻量加载：只更新 sessions，不加载 workspace status / jobs。
     @Test func refreshSidebarSessionsLoadsListWithoutStatuses() async {
@@ -285,6 +340,91 @@ struct DashboardViewModelTests {
         #expect(viewModel.sessions.map(\.id) == ["s1"])
     }
 
+    @Test("迟到的侧栏列表不能覆写工作台已加载的新会话")
+    func lateSidebarResultDoesNotRestoreDeletedSession() async {
+        let (model, stub) = makeStubVM()
+        stub.sessions = [StubDashboardProvider.session(id: "deleted")]
+        // 将第二次加载嵌进第一次读完与返回之间，确定性重现乱序完成。
+        stub.afterListSnapshot = {
+            stub.sessions = [StubDashboardProvider.session(id: "current")]
+            await model.loadAll()
+        }
+        await model.refreshSidebarSessions()
+        #expect(model.sessions.map(\.id) == ["current"])
+        #expect(model.phase == .loaded)
+    }
+
+    @Test("索引结束后丢弃迟到的轮询结果，连续终态只补查一次")
+    func terminalBurstSupersedesPoll() async {
+        let (model, stub) = makeStubVM()
+        var reads: [String] = []
+        stub.onStatusRead = { reads.append($0) }
+        stub.sessions = [StubDashboardProvider.session(id: "s1")]
+        stub.jobs = [StubDashboardProvider.job(id: "scan", type: .metadataScan, status: .running)]
+        let done = StubDashboardProvider.job(id: "scan", type: .metadataScan, status: .succeeded)
+        stub.afterJobSnapshot = {
+            stub.jobs = [done]
+            for _ in 0..<5 {
+                model.applyJobEvent(GatherJobEvent(job: done, update: JobProgressUpdate()))
+            }
+            await model.terminalRefreshTask?.value
+        }
+        await model.refreshJobs()
+        #expect(reads == ["s1"])
+        #expect(model.jobs == [done])
+        #expect(model.scanJobs["s1"]?.status == "succeeded")
+
+        // 切页发生在下一次补查启动前，返回工作台时再读，不能丢掉这次更新。
+        model.applyJobEvent(GatherJobEvent(job: done, update: JobProgressUpdate()))
+        let pending = model.terminalRefreshTask
+        model.stopAutoRefresh()
+        await pending?.value
+        #expect(reads == ["s1"])
+        await model.refreshForDisplay()
+        #expect(reads == ["s1", "s1"])
+    }
+
+    @Test("清理任务期间，无论列表还是事件携带终态，都要保留清理结果和终态", arguments: [false, true])
+    func concurrentCompletionPreservesClearResult(terminalInList: Bool) async {
+        let (model, stub) = makeStubVM()
+        let running = StubDashboardProvider.job(id: "active", status: .running)
+        let done = StubDashboardProvider.job(id: "active", status: .succeeded)
+        var retry = StubDashboardProvider.job(id: "retry", scopeId: "s2", status: .running)
+        retry.attemptCount = 2
+        var finished = retry
+        finished.status = .succeeded
+        let finishedRetry = finished
+        model.jobs = [StubDashboardProvider.job(id: "cleared", status: .succeeded), running]
+        stub.jobs = [terminalInList ? done : running, retry]
+        stub.afterJobSnapshot = {
+            var frame = terminalInList ? running : done
+            frame.checkpoint["payload"] = .string("unused")
+            model.applyJobEvent(GatherJobEvent(job: frame, update: JobProgressUpdate()))
+            // 当前列表还没有 retry。新一轮终态和上一轮迟到的错误都在查询期间到达。
+            model.applyJobEvent(GatherJobEvent(job: finishedRetry, update: JobProgressUpdate()))
+            let failed = StubDashboardProvider.job(id: "retry", scopeId: "s2", status: .failed)
+            model.applyJobEvent(GatherJobEvent(job: failed, update: JobProgressUpdate()))
+        }
+        await model.clearCompletedJobs()
+        #expect(model.jobs == [done, finishedRetry])
+    }
+
+    @Test("旧索引补查被取消后迟到，不能让新补查立即过期")
+    func cancelledTerminalRefreshCannotExpireNewerRefresh() async {
+        let (model, stub) = makeStubVM()
+        let done = StubDashboardProvider.job(id: "scan", type: .metadataScan, status: .succeeded)
+        let event = GatherJobEvent(job: done, update: JobProgressUpdate())
+        stub.jobs = [done]
+        stub.afterListSnapshot = {
+            model.applyJobEvent(event)
+            await model.terminalRefreshTask?.value
+        }
+        model.applyJobEvent(event)
+        await model.terminalRefreshTask?.value
+        #expect(model.jobs == [done])
+        #expect(!model.fullRefreshDue)
+    }
+
     // 排序语义：会话活动取「最近一次分析 job 活动 vs 会话自身 updated_at」的较大者，
     // 分析更近的会话必须排到最前（analysis_status 删列后不能再靠写 updated_at 副作用）。
     @Test func newerAnalysisActivityOrdersSessionFirst() async throws {
@@ -296,6 +436,11 @@ struct DashboardViewModelTests {
         let viewModel = DashboardViewModel(provider: provider)
         await viewModel.loadAll()
         #expect(viewModel.sessions.map(\.name) == ["甲", "乙"], "更近分析活动把会话顶到最前")
+        try insertJob(db, id: "j2", type: "metadata.scan", scopeId: "s2", status: "succeeded",
+                      updatedAt: "2026-01-01T00:00:00.000Z")
+        _ = try db.prepare("UPDATE sessions SET updated_at = '2026-01-04T00:00:00.000Z' WHERE id = 's2'").run()
+        await viewModel.refreshSidebarSessions()
+        #expect(viewModel.sessions.map(\.name) == ["乙", "甲"], "旧任务不能盖过后来更新的会话")
     }
 
     // 平手契约：活动时间完全相同 → rowid DESC 兜底，次序仍确定（不留未定义顺序）。
@@ -303,6 +448,7 @@ struct DashboardViewModelTests {
         let (provider, db) = try makeLiveProvider()
         try insertSessionRow(db, "s1", name: "甲")
         try insertSessionRow(db, "s2", name: "乙")
+        try insertJob(db, id: "j", type: "metadata.scan", scopeId: "s2", status: "succeeded", updatedAt: "")
         let viewModel = DashboardViewModel(provider: provider)
         await viewModel.loadAll()
         #expect(viewModel.sessions.map(\.name) == ["乙", "甲"], "同刻按 rowid DESC 定序")
@@ -328,7 +474,7 @@ struct DashboardViewModelTests {
         #expect(deriveCardIndexKind(viewModel.scanJobs["s1"]) == .active)
     }
 
-    // scanJobs 种子：同 session 多行取 updatedAt 最新；终态行失败态保留。
+    // 活跃扫描优先，同状态组取 updatedAt 最新；终态行失败态保留。
     @Test func scanJobsSeedPicksLatestPerSession() throws {
         let jobs = [
             StubDashboardProvider.job(
@@ -342,6 +488,10 @@ struct DashboardViewModelTests {
             StubDashboardProvider.job(
                 id: "b1", type: .metadataScan, scopeId: "s2", status: .running,
                 current: 5, total: 20, updatedAt: "2026-01-01T00:00:03.000Z"
+            ),
+            StubDashboardProvider.job(
+                id: "b2", type: .metadataScan, scopeId: "s2", status: .queued,
+                updatedAt: "2026-01-01T00:00:04.000Z"
             ),
             StubDashboardProvider.job(id: "c1", type: .thumbnailBuild, scopeId: "s2", status: .queued),
         ]

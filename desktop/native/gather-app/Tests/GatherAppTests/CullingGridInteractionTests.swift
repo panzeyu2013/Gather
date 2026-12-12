@@ -2,6 +2,7 @@
 // P0 / G0：网格交互的纯逻辑测试（键盘映射 + 选择模型），不依赖 NSView。
 import AppKit
 import Foundation
+import Observation
 import Testing
 import GatherProtocol
 @testable import GatherUI
@@ -16,6 +17,51 @@ private func makeCullingVMWithStub() -> (vm: CullingViewModel, api: B8CullingAPI
 @MainActor
 @Suite("G0 网格交互")
 struct CullingGridInteractionTests {
+    @Test("网格行缓存按实际间距、容器宽度和行高更新")
+    func layoutCacheUsesExactMetrics() {
+        let vm = makeCullingTestModel()
+        let assets = (1...7).map { b8CullingAsset("p\($0)") }
+        vm.page = b8CullingPage(assets)
+        let cache = CullingGridLayoutCache()
+        let source = Array(repeating: GalleryAspectItem(width: 100, height: 100), count: assets.count)
+        for (width, height, gap) in [(500.0, 200.0, 8.0), (500, 200, 16), (500.5, 200, 16), (500.5, 200.5, 16)] {
+            let rows = cache.rows(
+                geometry: vm.gridGeometry, containerWidth: width, targetRowHeight: height, gap: gap)
+            let expected = layoutJustifiedRows(
+                source: source, containerWidth: width, targetRowHeight: height, gap: gap)
+            #expect(rows.map(\.height) == expected.map(\.height))
+            #expect(rows.map(\.items) == expected.map(\.items))
+        }
+    }
+
+    @Test("打分沿用网格尺寸，换序和人物筛选使用新页的尺寸")
+    func gridGeometryFollowsVisibleWindow() async {
+        let vm = makeCullingTestModel()
+        var wide = b8CullingAsset("wide", people: ["Ann"])
+        wide.photo.width = 300
+        var tall = b8CullingAsset("tall")
+        tall.photo.width = 0
+        vm.page = b8CullingPage([wide, tall])
+        let original = vm.gridGeometry
+        #expect(original.items.map(\.width) == [300, 1])
+        vm.applyDecisionStates([b8CullingState("wide", revision: 2, rating: 5)])
+        #expect(vm.gridGeometry === original)
+        #expect(vm.currentAsset?.state.rating == 5)
+        let changed = LockedFlag()
+        withObservationTracking {
+            _ = vm.gridGeometry
+        } onChange: {
+            changed.set()
+        }
+        vm.page?.assets.reverse()
+        #expect(changed.isSet, "命中缓存后仍需观察下一次换页")
+        #expect(vm.gridGeometry.items.map(\.width) == [1, 300])
+        await vm.setPersonFilter("Ann")
+        #expect(vm.gridGeometry.items.map(\.width) == [300])
+        await vm.clearPersonFilter()
+        #expect(vm.gridGeometry.items.map(\.width) == [1, 300])
+    }
+
     @Test("Semantic jump makes one anchored request, then continues with the returned cursor")
     func semanticJumpUsesAnchoredPageAndContinuesForward() async {
         let (vm, api) = makeCullingVMWithStub()

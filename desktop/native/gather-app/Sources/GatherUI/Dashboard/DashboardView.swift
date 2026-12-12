@@ -96,9 +96,7 @@ package struct DashboardView: View {
             selectedIds.formIntersection(Set(ids))
         }
         .task {
-            if viewModel.phase == .loading {
-                await viewModel.loadAll()
-            }
+            await viewModel.refreshForDisplay()
             viewModel.startAutoRefresh()
         }
         .onReceive(GatherEventChannel.jobProgress.publisher) { event in

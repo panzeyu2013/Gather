@@ -7,10 +7,6 @@ import sys
 import time
 
 
-def interrupted(signum, _frame):
-    raise SystemExit(128 + signum)
-
-
 def stop_group(process):
     # Keep the leader unreaped until both signals have been sent. Its PID cannot
     # be reused while we still need it to address the process group.
@@ -24,19 +20,34 @@ def stop_group(process):
 
 
 def main(seconds, command):
+    # Record interrupts during launch. Once cleanup starts, another Ctrl-C
+    # must not interrupt the grace period and leave TERM-resistant writers.
+    status = 0
+    waiting = False
+
+    def interrupted(signum, _frame):
+        nonlocal status
+        if not status:
+            status = 128 + signum
+            if waiting:
+                raise SystemExit(status)
+
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(signum, interrupted)
+
     try:
         child = subprocess.Popen(command, start_new_session=True)
     except OSError as exc:
         sys.exit(f"error: exec {command[0]}: {exc}")
 
     try:
-        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-            signal.signal(signum, interrupted)
-        return child.wait(timeout=seconds)
+        waiting = True
+        return status or child.wait(timeout=seconds)
     except subprocess.TimeoutExpired:
         print(f"error: test timeout after {seconds}s", file=sys.stderr)
         return 124
     finally:
+        waiting = False
         if child.returncode is None:
             stop_group(child)
 

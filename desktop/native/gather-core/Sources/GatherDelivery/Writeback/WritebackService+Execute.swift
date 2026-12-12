@@ -388,15 +388,15 @@ extension WritebackService {
             }
 
             do {
-                // 写盘目标按 execute 时的资产状态解析：preview 与 execute 之间
-                // 可能已完成 relink（asset_read_mode='asset'），用 preview 快照
-                // 会写到旧路径/旧 sidecar。
-                let resolvedTarget = resolvedByPhoto[entry.item.photoId]
-                let writePhotoPath = resolvedTarget?.filepath ?? photoPath
-                // P1 下一波（plan §3.2）：内嵌目标优先走"一次打开"会话——写前指纹、
-                // 备份、读属性、写盘、写后校验全部复用同一次顺序遍历。会话返回 nil
-                // （非内嵌/不支持/读取回退）时落回下面的旧路径，语义逐字节不变。
-                if let session = await openRewriteSession(photoPath: writePhotoPath) {
+                // 重试不能在原始备份已丢失时继续覆盖文件。
+                if !claim.backupPath.isEmpty, !xmp.fileExists(claim.backupPath) {
+                    throw DeliveryCoordinatorError.backupMissing(xmpPath: xmpPath)
+                }
+                // 重新解析 relink 后的资产，但只向当前交付持有租约和文件锁的路径写入。
+                let writePhotoPath = resolvedByPhoto[entry.item.photoId]?.filepath ?? photoPath
+                let lockedPath = TSPath.normalize(xmpPath)
+                if TSPath.normalize(writePhotoPath) == lockedPath,
+                   let session = await openRewriteSession(photoPath: writePhotoPath) {
                     try await writeWithSession(
                         session: session,
                         entry: entry,
@@ -411,22 +411,18 @@ extension WritebackService {
                         rewriteReports: rewriteReports)
                     continue
                 }
+                let targetXmp = target.path(writePhotoPath)
+                guard TSPath.normalize(targetXmp) == lockedPath else {
+                    throw WritebackConflictError(path: xmpPath)
+                }
                 // P1：写前基线校验。plan/入队到真正写盘之间外部可能改过 sidecar；
                 // 有 base_fingerprint 时先比对，避免 keepExternal 计划被静默覆盖。
                 if (entry.item.typedModule == .metadata
                         || entry.item.typedModule == .template),
                    !entry.delivery.baseFingerprint.isEmpty {
-                    let targetXmp = target.path(writePhotoPath)
+                    let current: String
                     do {
-                        let current = try await MetadataFingerprint.contentFingerprint(targetXmp)
-                        if current != entry.delivery.baseFingerprint {
-                            let message = "XMP_EXTERNAL_EDIT_CONFLICT"
-                            persistItemFailure(itemId: Int64(itemId), message: message, owner: leaseOwner)
-                            phaseOne.recordPathError(path: xmpPath, message: message)
-                            phaseOne.recordFailure(
-                                message: "\(photoPath): \(message)", item: persistedItem)
-                            continue
-                        }
+                        current = try await MetadataFingerprint.contentFingerprint(targetXmp)
                     } catch {
                         let message = "XMP_FINGERPRINT_FAILED: \(error)"
                         persistItemFailure(itemId: Int64(itemId), message: message, owner: leaseOwner)
@@ -434,6 +430,9 @@ extension WritebackService {
                         phaseOne.recordFailure(
                             message: "\(photoPath): \(message)", item: persistedItem)
                         continue
+                    }
+                    guard current == entry.delivery.baseFingerprint else {
+                        throw WritebackConflictError(path: xmpPath)
                     }
                 }
                 if !hasBackupEvidence {

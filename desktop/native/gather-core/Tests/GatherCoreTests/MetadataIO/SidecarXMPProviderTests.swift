@@ -6,9 +6,6 @@
 import Foundation
 import Testing
 import GatherProtocol
-import GatherPersistence
-import GatherAnalysis
-import GatherApplication
 import GatherTestSupport
 @testable import GatherMetadataIO
 
@@ -230,11 +227,47 @@ struct SidecarXMPProviderTests {
         #expect(try await provider.readAttributes(photoPath: photo).rating == 2)
     }
 
-    @Test("写后校验失败：抛类型化错误码并携带 xmpPath 与字段名")
-    func verificationFailureIsTyped() async throws {
+    @Test("写入失败只清理自己的临时文件", arguments: [false, true])
+    func failedStageCleanup(replaced: Bool) throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let path = dir + "/temporary"
+        #expect(throws: CocoaError.self) {
+            _ = try MetadataFileSnapshot(temporary: path) { _ in
+                if replaced { try writeText(path, "external") }
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+        #expect(FileManager.default.fileExists(atPath: path) == replaced)
+        if replaced { #expect(try readText(path) == "external") }
+    }
+
+    @Test("生成补丁期间外部新建或替换侧车时，保留外部版本并清理临时文件", arguments: [false, true])
+    func sidecarChangedDuringWrite(existed: Bool) async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let path = dir + "/photo.xmp"
+        if existed { try writeText(path, bareDescriptionDoc) }
+        let provider = SidecarXMPProvider(writeTransform: { document in
+            do {
+                try "external".write(toFile: path, atomically: true, encoding: .utf8)
+            } catch { Issue.record(error) }
+            return document
+        })
+        await #expect(throws: MetadataWriteRouterError.externalConflict(path)) {
+            try await provider.writeAttributes(photoPath: dir + "/photo.cr3", attributes: .init(rating: 4))
+        }
+        #expect(try readText(path) == "external")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir) == ["photo.xmp"])
+    }
+
+    @Test("写入校验失败时保留原侧车，错误携带目标路径与字段名", arguments: [false, true])
+    func verificationFailureIsTyped(existed: Bool) async throws {
         let dir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(atPath: dir) }
         let photo = dir + "/photo.cr3"
+        let path = dir + "/photo.xmp"
+        if existed { try writeText(path, bareDescriptionDoc) }
         // 故障注入：写盘前把刚插入的 Rating 元素删掉，模拟盘上没生效的写入器。
         let provider = SidecarXMPProvider(writeTransform: { document in
             document.replacingOccurrences(of: "<xmp:Rating>5</xmp:Rating>", with: "")
@@ -255,6 +288,9 @@ struct SidecarXMPProviderTests {
             #expect(expected == "5.0")
             #expect(actual == "nil")
         }
+        let entries = try FileManager.default.contentsOfDirectory(atPath: dir)
+        #expect(entries == (existed ? ["photo.xmp"] : []))
+        if existed { #expect(try readText(path) == bareDescriptionDoc) }
     }
 
     @Test("损坏 sidecar：写入抛类型化 documentCorrupt，读取按空属性处理")
@@ -262,7 +298,12 @@ struct SidecarXMPProviderTests {
         let dir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(atPath: dir) }
         let photo = dir + "/photo.cr3"
-        try writeText(TSPath.xmpSidecarPath(photo), "<x:xmpmeta><unclosed>")
+        let damaged = """
+        <x:xmpmeta xmlns:x="adobe:ns:meta/" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+            <xmp:Rating>5</xmp:Rating><unclosed>
+        """
+        let path = TSPath.xmpSidecarPath(photo)
+        try writeText(path, damaged)
         let provider = SidecarXMPProvider()
 
         do {
@@ -272,6 +313,7 @@ struct SidecarXMPProviderTests {
             #expect(error.code == "XMP_DOCUMENT_CORRUPT")
         }
 
+        #expect(try String(contentsOfFile: path, encoding: .utf8) == damaged)
         let attributes = try await provider.readAttributes(photoPath: photo)
         #expect(attributes.rating == nil)
         #expect(attributes.keywords == nil)

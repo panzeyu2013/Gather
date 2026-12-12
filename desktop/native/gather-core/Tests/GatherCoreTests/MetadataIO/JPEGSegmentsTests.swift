@@ -5,38 +5,8 @@
 
 import Foundation
 import Testing
-import CoreGraphics
-import ImageIO
-import UniformTypeIdentifiers
 import GatherProtocol
 @testable import GatherMetadataIO
-
-private func makeJPEG(width: Int = 32, height: Int = 32, iptc: [String: Any]? = nil) throws -> Data {
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
-    let context = try #require(CGContext(
-        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-        space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
-    for y in 0..<height {
-        for x in 0..<width {
-            context.setFillColor(
-                red: CGFloat(x) / CGFloat(width), green: CGFloat(y) / CGFloat(height),
-                blue: 0.25, alpha: 1)
-            context.fill(CGRect(x: x, y: y, width: 1, height: 1))
-        }
-    }
-    let image = try #require(context.makeImage())
-    let data = NSMutableData()
-    let destination = try #require(CGImageDestinationCreateWithData(
-        data, UTType.jpeg.identifier as CFString, 1, nil))
-    var properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.9]
-    if let iptc {
-        properties[kCGImagePropertyIPTCDictionary] = iptc
-    }
-    CGImageDestinationAddImage(destination, image, properties as CFDictionary)
-    let finalized = CGImageDestinationFinalize(destination)
-    #expect(finalized)
-    return data as Data
-}
 
 private func sampleIPTC() -> [String: Any] {
     [
@@ -61,10 +31,22 @@ private func sampleXMPPacket(_ text: String) -> Data {
 
 @Suite("JPEG 段表（内嵌写盘底座）")
 struct JPEGSegmentsTests {
+    @Test("多个标准 XMP 包可无损保留，修改时拒绝丢弃其他包")
+    func duplicateXMP() throws {
+        let document = try JPEGDocument(data: metadataFixtureJPEG())
+        let segments = document.segments.filter { !$0.isXMP } + ["A", "B"].map {
+            JPEGSegment(marker: 0xE1, payload: JPEGSegment.xmpIdentifier + sampleXMPPacket($0))
+        }
+        let data = try JPEGHeaderWriter.rebuild(segments: segments) + document.scan
+        #expect(try JPEGDocument(data: data).segments == segments)
+        #expect(throws: EmbeddedJPEGError.self) {
+            _ = try JPEGHeaderWriter.rebuild(segments: segments, xmp: .replace(sampleXMPPacket("新")))
+        }
+    }
 
     @Test("解析后原样重建必须字节级相等")
     func rebuildWithoutEditsIsIdentity() throws {
-        let original = try makeJPEG(iptc: sampleIPTC())
+        let original = try metadataFixtureJPEG(iptc: sampleIPTC())
         let document = try JPEGDocument(data: original)
         let hasPhotoshopSegment = document.segments.contains { $0.isPhotoshop }
         #expect(hasPhotoshopSegment, "夹具必须带 APP13")
@@ -73,7 +55,7 @@ struct JPEGSegmentsTests {
 
     @Test("替换 XMP：包体落位、scan 哈希不变、其它段逐字节保留")
     func replacingXMDPreservesScan() throws {
-        let original = try makeJPEG(iptc: sampleIPTC())
+        let original = try metadataFixtureJPEG(iptc: sampleIPTC())
         let document = try JPEGDocument(data: original)
         let packet = sampleXMPPacket("新标题")
         let rebuilt = try document.rebuilding(xmp: .replace(packet))
@@ -86,7 +68,7 @@ struct JPEGSegmentsTests {
 
     @Test("无 XMP 时插入到 Exif/APP0 之后；再解析能读回")
     func insertsXMPWhenAbsent() throws {
-        let original = try makeJPEG()
+        let original = try metadataFixtureJPEG()
         let document = try JPEGDocument(data: original)
         #expect(document.xmpPacket == nil, "夹具不应带 XMP")
         let packet = sampleXMPPacket("新增标题")
@@ -99,7 +81,7 @@ struct JPEGSegmentsTests {
 
     @Test("清空 XMP 与 IPTC：两个段都消失，scan 不变")
     func removesBothSegments() throws {
-        let original = try makeJPEG(iptc: sampleIPTC())
+        let original = try metadataFixtureJPEG(iptc: sampleIPTC())
         let seeded = try JPEGDocument(data: original)
             .rebuilding(xmp: .replace(sampleXMPPacket("待清空")))
         let seededDocument = try JPEGDocument(data: seeded)
@@ -113,8 +95,9 @@ struct JPEGSegmentsTests {
 
     @Test("截断文件显式失败，不返回半解析结果")
     func truncatedFileThrows() throws {
-        let original = try makeJPEG(iptc: sampleIPTC())
-        let truncated = original.prefix(original.count / 2)
+        let original = try metadataFixtureJPEG(iptc: sampleIPTC())
+        let document = try JPEGDocument(data: original)
+        let truncated = original.prefix(Int(document.scanOffset) - 1)
         #expect(throws: EmbeddedJPEGError.self) {
             _ = try JPEGDocument(data: Data(truncated))
         }
@@ -122,7 +105,7 @@ struct JPEGSegmentsTests {
 
     @Test("多个 APP13：keep 原样保留、replace 合并全部 IRB（不得丢弃后续段）")
     func multiAPP13IsMergedAndPreserved() throws {
-        let base = try makeJPEG(iptc: sampleIPTC())
+        let base = try metadataFixtureJPEG(iptc: sampleIPTC())
         let extra = makeAPP13([
             (0x0425, Data(repeating: 0xAA, count: 32)),
             (0x0409, Data([0x01, 0x02, 0x03])),
@@ -152,7 +135,7 @@ struct JPEGSegmentsTests {
 
     @Test("多个 0x0404 IIM：写回显式失败，不静默只改首段")
     func multipleIIMResourcesFailClosed() throws {
-        let base = try makeJPEG(iptc: sampleIPTC())
+        let base = try metadataFixtureJPEG(iptc: sampleIPTC())
         let document = try JPEGDocument(data: base)
         let baseResources = try PhotoshopIRBList.parse(try #require(document.photoshopIRB))
         let iim = try #require(baseResources.first { $0.resourceID == PhotoshopIRB.iptcNAA }?.data)
@@ -180,7 +163,7 @@ struct JPEGSegmentsTests {
 
     @Test("资源区超 64KB：按资源边界拆成多个 APP13，回读资源一个不少")
     func oversizeIRBSplitsAcrossSegments() throws {
-        let document = try JPEGDocument(data: makeJPEG())
+        let document = try JPEGDocument(data: metadataFixtureJPEG())
         let big = (0..<6).map { index in
             PhotoshopIRB(resourceID: UInt16(0x0500 + index), name: Data(), data: Data(repeating: 0x5A, count: 20_000))
         }
@@ -204,61 +187,10 @@ struct JPEGSegmentsTests {
 
     @Test("段超限（> 65533 载荷）显式失败，不静默截断")
     func oversizeSegmentThrows() throws {
-        let document = try JPEGDocument(data: makeJPEG())
+        let document = try JPEGDocument(data: metadataFixtureJPEG())
         let huge = Data(repeating: 0x20, count: 70_000)
         #expect(throws: EmbeddedJPEGError.self) {
             _ = try document.rebuilding(xmp: .replace(huge))
         }
     }
-}
-
-// MARK: - 多 APP13 夹具
-
-/// 构造一个 APP13（Photoshop IRB）段：调用方给出 (resourceID, data) 列表。
-private func makeAPP13(_ resources: [(UInt16, Data)]) -> Data {
-    var payload = Data("Photoshop 3.0\0".utf8)
-    for (id, data) in resources {
-        payload.append(contentsOf: [0x38, 0x42, 0x49, 0x4D])  // 8BIM
-        payload.append(UInt8((id >> 8) & 0xFF))
-        payload.append(UInt8(id & 0xFF))
-        payload.append(0)  // Pascal 名长度 0
-        payload.append(0)  // 奇数补齐
-        let size = data.count
-        payload.append(contentsOf: [
-            UInt8((size >> 24) & 0xFF), UInt8((size >> 16) & 0xFF),
-            UInt8((size >> 8) & 0xFF), UInt8(size & 0xFF),
-        ])
-        payload.append(data)
-        if size % 2 == 1 { payload.append(0) }
-    }
-    var segment = Data([0xFF, 0xED])
-    let length = payload.count + 2
-    segment.append(UInt8((length >> 8) & 0xFF))
-    segment.append(UInt8(length & 0xFF))
-    segment.append(payload)
-    return segment
-}
-
-/// 把 `segment` 插到第一个 APP13 之后（没有 APP13 时插到 SOI 之后）。
-private func injectAPP13(_ segment: Data, into data: Data) throws -> Data {
-    let bytes = [UInt8](data)
-    var index = 2
-    while index + 3 < bytes.count {
-        guard bytes[index] == 0xFF else { break }
-        let marker = bytes[index + 1]
-        if marker == 0xDA { break }
-        let length = Int(bytes[index + 2]) << 8 | Int(bytes[index + 3])
-        let end = index + 2 + length
-        if marker == 0xED {
-            var out = Data(bytes[0..<end])
-            out.append(segment)
-            out.append(contentsOf: bytes[end...])
-            return out
-        }
-        index = end
-    }
-    var out = Data(bytes[0..<2])
-    out.append(segment)
-    out.append(contentsOf: bytes[2...])
-    return out
 }

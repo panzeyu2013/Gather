@@ -64,8 +64,20 @@ docs/                                # 当前文档（历史快照已清理，�
 ./scripts/test.sh core --filter 'ReadPoolTests|LoggerTests'
 ./scripts/test.sh app --filter 'CullingNavigationViewTests|CullingPageRefreshTests|LibraryViewModelTests'
 
+# Linux 或 macOS 上本地验证 dHash 与相似聚类，需要 Swift 6.2 和 Python 3
+./scripts/test-similarity.py
+GATHER_TEST_MATRIX_STEPS=200 ./scripts/test-similarity.py -c release
+
 # 测量 2 万资产的排序分页，以及已有 5 千条人工决策时的建议摘要和筛选计数
 GATHER_CULLING_PERF=1 ./scripts/test.sh core --filter CullingPagingPerfTests
+# 单独验收 10 万资产，日常测试不加载大库
+GATHER_CULLING_PERF=100k ./scripts/test.sh core --filter CullingPagingPerfTests
+
+# 用 Python 3.10+ 和 Pillow 10+ 生成并核验 100 张 JPEG，在 macOS 上进行文件写回验收
+matrix=.build/validation/fixtures-matrix
+python3 scripts/validation/fixtures.py generate --matrix --out "$matrix"
+python3 scripts/validation/fixtures.py verify --matrix --dir "$matrix"
+./scripts/validation/run-v1-fixtures.sh "$matrix"
 
 # 排障/串行：--no-parallel；超时与日志：TEST_TIMEOUT / TEST_LOG
 ./scripts/test.sh core --no-parallel
@@ -74,6 +86,9 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
 ./scripts/test.sh --clean-temp
 ```
 
+- `scripts/test-similarity.py` 将聚类源码、协议、Similarity 测试和两组对账夹具链接到
+  `.build/similarity-tests`，由 SwiftPM 增量编译。可传 `--filter` 等 `swift test` 参数。
+  该入口不下载依赖，也不运行持久化、应用服务和界面测试。完整验证仍在 macOS 运行 `scripts/test.sh all`。
 - `scripts/test.sh all` 默认同时运行 core 和 app，各包使用独立的构建目录和进程临时目录。
   `GATHER_TEST_SERIAL_PACKAGES=1` 可让两包依次执行。core 会自动扫描改动进程级日志或
   慢事务阈值的套件，单独放到第二批串行跑（`--skip-build`）。
@@ -83,6 +98,21 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
   在 Linux 或 macOS 上运行 `./scripts/validation/test-runner.py` 可自测分批和参数，无需 Swift。
 - 本地预检与 CI 用 100 张合成照片运行一次 `scripts/perf-sqlite-bench.py`，验证建库、结构计数和热点查询。
   此项检查不限定耗时。运行 `python3 scripts/perf-sqlite-bench.py --rows 5000 --compare` 可查看性能对照。
+- `CullingPagingPerfTests` 验证拍摄时间降序、评分降序、分诊置信度升序。每种排序连续读取 10 页，
+  每页 200 个资产，计时后核对全部 ID 和游标。p95 用最近秩法，10 页取最慢的一页。
+  2 万档另测交付冲突筛选，单页门槛为 300 毫秒。10 万档门槛为 1 秒。计时仅覆盖 SQL 查询和行解码。
+- `V1FixtureRoundTripTests` 在普通 Core 测试中用 ImageIO 生成小样本，另测并发备份和损坏的 APP13。
+  `run-v1-fixtures.sh` 通过 `scripts/test.sh` 运行同一套件，使用独立临时副本，最多同时处理 4 张。
+  90 张验证写回、XMP 与 IPTC-IIM 独立回读、选择性清空、像素扫描段和无关段保留、原片逐字节恢复。
+  10 张拆分 IIM 必须拒绝双写并保持原片不变。日志保存在 `.build/validation/logs/v1-fixtures-roundtrip.log`。
+  脚本还检查整组完成后输出的 `GATHER_V1_MATRIX files=100`，防止过滤掉矩阵测试后误报通过。
+  生成与核验应使用单独的目录，多余的 JPEG、缺失文件、重复清单项或分类不符都会导致核验失败。
+- 写回相关改动可用 `./scripts/test.sh core --filter 'EmbeddedRewriteSessionTests|EmbeddedMetadataWriterTests|MetadataWriteRouterTests|SidecarXMPProviderTests|WritebackServiceTests'`。
+  这些用例检查预览后目标变化、备份丢失、临时文件被替换时的中止与清理，也验证正常提交的读取量和恢复结果。
+  JPEG 兼容路径会完整回读临时文件并用 ImageIO 校验，快速路径复核头部并在拷贝时计算扫描段摘要。
+  两条路径都在校验通过后替换目标。12 MiB 读取量上限针对快速路径。
+- 调度改动可用 `./scripts/test.sh core --filter 'JobServiceTests|AnalysisJobRepoTests'`。
+  其中取消与停机用例通过 SQLite 触发器注入终态写入失败，覆盖重试窗口内取消和重启的先后顺序。
 - **一次性测试文件默认使用内存卷**。本地和 CI 的 Swift 测试入口复用 `scripts/lib/test_ram.py`。
   它在 macOS 上创建 256 MiB 的 APFS RAM 卷并隐藏挂载，向子进程传递
   `TMPDIR`、`TMP`、`TEMP` 和 `GATHER_TEMP_ROOT`。嵌套入口复用当前卷。
@@ -113,7 +143,8 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
   `--clean-temp --apply` 只回收归当前用户所有、带有效归属标记、超过 24 小时且进程已退出的目录。
   未标记的旧目录以及指定的日志、事件流路径都会保留。
 - 本地与 CI 共用 `scripts/run-swift-tests.sh` 的批次执行逻辑。`TEST_TIMEOUT` 为每批的正整数秒数。
-  指定 `TEST_LOG` 时每份日志首批覆盖旧内容，后续批次追加。
+  指定 `TEST_LOG` 时每份日志首批覆盖旧内容，后续批次追加。本地设置 `GATHER_FULL_TESTS=1`
+  会逐批检查是否有跳过或缺少成功汇总，零测试也会失败。各类性能和模型测试仍需单独开启。
   CI 每批限时 20 分钟。超时后 Python 3 看门狗终止本批进程组，失败时打印摘要。
   推送到独立的 `codex/ci/**` 分支可运行全套检查，不触发发布。该入口要求零跳过，
   启用模型推理、2 GB 备份、挑片分页和界面性能用例，将随机对照扩展到 200 步。
