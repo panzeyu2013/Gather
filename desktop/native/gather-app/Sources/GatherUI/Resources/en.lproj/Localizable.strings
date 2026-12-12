@@ -173,7 +173,6 @@
 "取消选择" = "Deselect";
 "立即写入 XMP" = "Write XMP Now";
 "在 Capture One 中加载元数据" = "Load Metadata in Capture One";
-"已在 Capture One 加载" = "Loaded in Capture One";
 "重试失败项" = "Retry Failed Items";
 "保留 XMP 并结束" = "Keep XMP & Finish";
 "恢复原 XMP" = "Restore Original XMP";
@@ -402,7 +401,6 @@
 "照片已不可用" = "Photo Unavailable";
 /* Sources/GatherUI/Similarity/SimilarityView.swift */
 "当前参数未找到相似分组。" = "No similar groups found with the current parameters.";
-"确认同步 Capture One？" = "Confirm sync with Capture One?";
 "确认清理 XMP 临时变更？" = "Clean up temporary XMP changes?";
 "分析控制" = "Analysis Controls";
 "分组范围" = "Grouping Scope";
@@ -436,7 +434,6 @@
 "请选择至少一个相似度分组" = "Select at least one similar group";
 "请输入要写回的关键字" = "Enter the keywords to write back";
 "已在 Capture One 中加载元数据，返回后请确认同步" = "Metadata loaded in Capture One; confirm the sync when you return";
-"已确认 Capture One 完成「加载元数据」，现在可以安全清理临时 XMP 变更。" = "Capture One confirmed “Load Metadata”; it is now safe to clean up temporary XMP changes.";
 "同步中：Gather 正在写入 XMP…" = "Syncing: Gather is writing XMP…";
 "Gather 已写入，等待 C1 读取" = "Gather has written; waiting for Capture One to read";
 "C1 已读取，可安全清理" = "Capture One has read; safe to clean up";
@@ -1130,12 +1127,9 @@
 "重试失败写入项" = "Retry failed write items";
 "将 %lld 个相似组、%lld 张照片的关键词「%@」合并写入 XMP（共 %lld 个文件，新建或更新），不修改原图。" = "Write the keyword of %lld similar groups and %lld photos (“%@”) into XMP (%lld files, created or updated) without modifying the originals.";
 "取消不会写入任何文件。" = "Cancelling writes nothing.";
-"将恢复或移除本次相似度写回生成的 %lld 个临时 XMP 附属文件；只应在 Capture One 已加载元数据并确认同步后执行。取消不会改动任何文件。" = "Restore or remove the %lld temporary XMP sidecar files created by this similarity writeback; only run this after Capture One has loaded the metadata and you have confirmed sync. Cancelling changes nothing.";
-"确认后 Gather 认为 Capture One 已读取 XMP 临时变更，之后才可执行清理。若尚未在 Capture One 中执行「加载元数据」，请取消。" = "After confirming, Gather treats Capture One as having read the temporary XMP changes, which is what unlocks cleanup. If you have not run Load Metadata in Capture One yet, cancel.";
 "确认写入 XMP？" = "Write to XMP?";
 "确认重试失败项？" = "Retry the failed items?";
 "清理 XMP 临时变更" = "Clean up temporary XMP changes";
-"确认同步 Capture One" = "Confirm Capture One sync";
 "未确认，已取消解除绑定" = "Not confirmed; unbinding was cancelled";
 "未确认，已取消写回" = "Not confirmed; writeback was cancelled";
 "将 %lld 个已绑定簇、%lld 张受影响照片写入 XMP，共 %lld 个文件（新建或更新）。" = "Write %lld bound clusters and %lld affected photos to XMP — %lld files in total (created or updated).";
@@ -1145,7 +1139,6 @@
 "确认后 Gather 认为 Capture One 已完成「加载元数据」，之后才会开放清理备份。若尚未在 Capture One 中加载，请取消。" = "After confirming, Gather treats Capture One as having finished Load Metadata, which is what unlocks backup cleanup. If you have not loaded metadata in Capture One yet, cancel.";
 "将把「%@」（%@）从簇 #%lld「%@」中移除；照片本身不会删除，但该成员不再参与这个簇的写回。" = "Remove “%@” (%@) from cluster #%lld “%@”; the photo itself is not deleted, but this member no longer takes part in this cluster's writeback.";
 "将把簇 #%lld「%@」（%lld 张）合并进簇 #%lld「%@」（%lld 张）；源簇随即消失，界面暂不提供撤销入口。" = "Merge cluster #%lld “%@” (%lld photos) into cluster #%lld “%@” (%lld photos); the source cluster disappears and the UI does not offer undo yet.";
-"将恢复或移除本次人脸写回生成的 %lld 个备份附属文件；只应在 Capture One 已重新加载并确认同步后执行。取消不会改动任何文件。" = "Restore or remove the %lld backup sidecar files created by this face writeback; only run this after Capture One has reloaded and you have confirmed sync. Cancelling changes nothing.";
 "写回人脸关键字" = "Write back face keywords";
 "确认重试失败的写回项？" = "Retry the failed writeback items?";
 "确认解除人脸绑定？" = "Unbind this face cluster?";
@@ -1355,7 +1348,6 @@
 "网格尺寸" = "Grid size";
 "自定义" = "Custom";
 "角色筛选" = "Role filter";
-"让 Capture One 重新读取已写入的元数据" = "Make Capture One re-read the written metadata";
 "设置当前照片的颜色标签" = "Set the color label for the current photo";
 "请先完成人脸分析，再进入后续步骤。" = "Finish the face analysis before moving to the next steps.";
 "载入挑片工作台失败" = "Failed to load the culling workbench";

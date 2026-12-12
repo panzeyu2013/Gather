@@ -58,6 +58,30 @@ private struct MoveFixture {
 
 @Suite("磁盘搬迁日志与重启恢复")
 struct PhotoMoveJournalTests {
+    @Test("库目录别名可恢复，但不能跟随日志文件自身的符号链接")
+    func acceptsParentAliasOnly() throws {
+        let fixture = try MoveFixture()
+        defer { fixture.cleanup() }
+        try fixture.interrupt(after: 2)
+        let fm = FileManager.default
+        let alias = fixture.root + "/via"
+        try fm.createSymbolicLink(atPath: alias, withDestinationPath: ".")
+        let db = try DBConnection(path: alias + "/library.sqlite")
+        defer { db.close() }
+        let repo = PhotoRepo(connection: db)
+        let saved = fixture.journal.appendingPathExtension("saved")
+        try fm.moveItem(at: fixture.journal, to: saved)
+        try fm.createSymbolicLink(at: fixture.journal, withDestinationURL: saved)
+        #expect(PhotoFileOpsService.recoverMoves(photoRepo: repo) != nil)
+        #expect(!fm.fileExists(atPath: fixture.source))
+        #expect(fm.fileExists(atPath: saved.path))
+        try fm.removeItem(at: fixture.journal)
+        try fm.moveItem(at: saved, to: fixture.journal)
+        #expect(PhotoFileOpsService.recoverMoves(photoRepo: repo) == nil)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: fixture.source)) == Data("source".utf8))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: fixture.target)) == Data("old".utf8))
+    }
+
     @Test("每个步骤中断后按库内提交状态恢复，反复启动结果不变", arguments: 0...4)
     func restarts(step: Int) throws {
         let fixture = try MoveFixture()

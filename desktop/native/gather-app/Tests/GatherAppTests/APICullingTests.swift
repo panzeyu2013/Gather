@@ -416,7 +416,7 @@ struct APICullingTests {
         #expect(try fixture.decision(ids[2]) == "reject")
     }
 
-    @Test("破坏性入口只接受 Confirmed<T>：reset/cleanup 的 confirmed 由实现固定为 true")
+    @Test("重置和清理需要显式确认，清理还必须携带当前交付批次")
     func destructiveEntriesRequireConfirmed() async throws {
         let fixture = try CullingAPIFixture()
         let ids = try fixture.addPhotos(["a.jpg"])
@@ -437,12 +437,23 @@ struct APICullingTests {
         #expect(reset)
         #expect(try fixture.decision(photoId) == nil)
 
-        // S5c-2a：culling cleanup 已切 DeliveryCoordinator（module=.culling），
-        // 不再合并旧 writeback.cleanup 的结果。本库没有 deliveries → 0；
-        // 若实现仍合并旧端口（或忽略 confirmed=false），断言会失败。
+        // 即使没有待清理的交付，也不能把缺少快照当作空批次授权。
+        do {
+            _ = try await fixture.api.cleanup(
+                Confirmed(SessionReference(sessionId: fixture.sessionId), source: .test)
+            )
+            Issue.record("缺少批次的清理请求应被拒绝")
+        } catch let error as GatherError {
+            #expect(error.code == .INVALID_PARAM)
+            #expect(error.params["field"] == "batch")
+        }
+
+        // 使用当前快照清理空库，结果只来自 DeliveryCoordinator。
+        let status = try await fixture.api.syncStatus(fixture.sessionId)
+        let batch = try #require(status.batch)
         fixture.writeback.cleanupResult = CleanupResult(deletedCount: 2, errors: [])
         let cleanup = try await fixture.api.cleanup(
-            Confirmed(SessionReference(sessionId: fixture.sessionId), source: .test)
+            Confirmed(SessionReference(sessionId: fixture.sessionId, batch: batch), source: .test)
         )
         #expect(cleanup.deletedCount == 0)
         #expect(cleanup.errors.isEmpty)

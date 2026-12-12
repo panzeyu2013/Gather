@@ -80,8 +80,12 @@ enum MoveJournal {
         path == root || path.hasPrefix(root == "/" ? root : root + "/")
     }
 
-    /// Never unlink the lock file. Another process may already have opened it.
-    static func acquire(at url: URL, files: FileManager) throws -> Int32 {
+    /// macOS 上 Foundation 可把 /private/var 简写为 /var。父目录统一用 realpath，
+    /// 日志本身仍须拒绝符号链接。锁文件不能删除，其他进程可能已经打开它。
+    static func acquire(at requested: URL, files: FileManager) throws -> (url: URL, fd: Int32) {
+        let parent = try canonicalPath(requested.deletingLastPathComponent().path)
+        let url = URL(fileURLWithPath: parent, isDirectory: true)
+            .appendingPathComponent(requested.lastPathComponent, isDirectory: false)
         let lock = url.appendingPathExtension("lock").path
         try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
                                   attributes: [.posixPermissions: 0o700])
@@ -94,7 +98,7 @@ enum MoveJournal {
             _ = close(fd)
             throw MoveRecoveryError("This move is already running in another process.")
         }
-        return fd
+        return (url, fd)
     }
 
     static func save(_ manifest: some Encodable, at url: URL) throws {

@@ -115,15 +115,12 @@ struct PhotoMoveJournal: Codable {
     }
 
     static func location(_ storage: String) -> URL {
-        let db = URL(fileURLWithPath: storage)
-        return db.deletingLastPathComponent().resolvingSymlinksInPath()
-            .appendingPathComponent(db.lastPathComponent + ".photo-move.json")
+        URL(fileURLWithPath: storage + ".photo-move.json", isDirectory: false)
     }
 
     private static func locked<T>(_ storage: String?, _ body: (URL?) throws -> T) throws -> T {
         guard let storage else { return try body(nil) }
-        let url = location(storage)
-        let fd = try MoveJournal.acquire(at: url, files: .default)
+        let (url, fd) = try MoveJournal.acquire(at: location(storage), files: .default)
         defer { _ = close(fd) }
         return try body(url)
     }

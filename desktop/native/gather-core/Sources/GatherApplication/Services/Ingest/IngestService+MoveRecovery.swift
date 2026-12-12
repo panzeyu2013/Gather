@@ -32,10 +32,7 @@ extension IngestService {
         guard options.moveInsteadOfCopy, !options.previewOnly, journalURL.isFileURL else {
             throw MoveRecoveryError("A move requires a durable local journal and move options.")
         }
-        let parent = try MoveJournal.canonicalPath(journalURL.deletingLastPathComponent().path)
-        let url = URL(fileURLWithPath: parent, isDirectory: true)
-            .appendingPathComponent(journalURL.lastPathComponent)
-        let lock = try MoveJournal.acquire(at: url, files: fileManager)
+        let (url, lock) = try MoveJournal.acquire(at: journalURL, files: fileManager)
         defer { _ = close(lock) }
         let runner = MoveImport(ingest: self, event: onTransition)
         let manifest: MoveManifest
