@@ -26,8 +26,9 @@ public struct FaceKeywordingView: View {
     @State var pendingWriteback: PendingFaceWriteback?
     @State var pendingRetry: PendingFaceRetry?
     @State var pendingUnbind: PendingFaceUnbind?
-    @State var pendingCleanup: PendingFaceCleanup?
-    @State var pendingConfirmSync: PendingFaceConfirmSync?
+    @State var deliveryRevision = 0
+    @State var pendingCleanup: PendingKeywordDelivery?
+    @State var pendingConfirmSync: PendingKeywordDelivery?
     @State var pendingMerge: PendingFaceMerge?
     @State var pendingRecluster: PendingFaceRecluster?
     // P0 / F0：拆分所选成员 / 复核成员移除

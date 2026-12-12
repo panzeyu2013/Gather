@@ -97,7 +97,7 @@ private func makeWave1Bridge(
     scriptOutput: @escaping @Sendable (String) throws -> String
 ) -> CaptureOneBridge {
     CaptureOneBridge(
-        reloadSettleDelay: .zero, prepareReload: { sessionId in
+        reloadSettleDelay: .zero, prepareReload: { sessionId, _ in
             CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
         },
         appleScriptRunner: { script in
@@ -129,7 +129,7 @@ struct C1BridgeWave1ReloadTests {
         let ack = LockedBox(Wave1AckStamp())
         let bridge = CaptureOneBridge(
             reloadSettleDelay: .milliseconds(80),
-            prepareReload: { _ in
+            prepareReload: { _, _ in
                 CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.at = Date() } }
             },
             appleScriptRunner: { script in
@@ -268,6 +268,7 @@ private final class Wave1WritebackPort: CullingWritebackPort {
 }
 
 private struct Wave1CullingFixture {
+    let db: DBConnection
     let sessionRepo: SessionRepo
     let sessionId: String
     let api: LiveCullingAPI
@@ -291,6 +292,7 @@ private struct Wave1CullingFixture {
             decisions: decisionRepo,
             history: CullingHistoryRepo(connection: db),
             transactions: db)
+        self.db = db
         self.sessionRepo = sessionRepo
         self.sessionId = session.id
         self.api = LiveCullingAPI(
@@ -318,7 +320,17 @@ struct C1BridgeWave1ManualAckAPITests {
         let before = try await fixture.api.syncStatus(fixture.sessionId)
         #expect(before.reloadAckedAt == nil)
 
-        #expect(try await fixture.api.acknowledgeManualReload(fixture.sessionId))
+        _ = try fixture.db.prepare("""
+            INSERT INTO deliveries (xmp_path, photo_path, status, created_at, updated_at)
+            VALUES ('/shoot/a.xmp', '/shoot/a.cr2', 'written', 'now', 'now')
+            """).run([])
+        _ = try DeliveryRepo(connection: fixture.db).linkSession(
+            xmpPath: "/shoot/a.xmp", sessionId: fixture.sessionId)
+        await #expect(throws: GatherError.self) {
+            try await fixture.api.acknowledgeManualReload(fixture.sessionId, batch: before.batch)
+        }
+        let current = try await fixture.api.syncStatus(fixture.sessionId)
+        #expect(try await fixture.api.acknowledgeManualReload(fixture.sessionId, batch: current.batch))
 
         #expect(try fixture.sessionRepo.get(id: fixture.sessionId)?.reloadAckedAt != nil)
         let after = try await fixture.api.syncStatus(fixture.sessionId)
@@ -366,8 +378,11 @@ private final class Wave1FakeC1RoundTrip: C1RoundTripReloading, C1RoundTripExten
         if let reloadError { throw reloadError }
     }
 
-    var autoReloadRequests: [String] = []
-    func noteDeliveryStateChanged(sessionId: String) { autoReloadRequests.append(sessionId) }
+    var reloadBatch: DeliveryBatch?
+    func reloadMetadata(sessionId: String, batch: DeliveryBatch?) async throws {
+        reloadBatch = batch
+        try await reloadMetadata(sessionId: sessionId)
+    }
 
     func currentAutoReloadFailure() -> C1AutoReloadFailure? { autoReloadFailure }
 
@@ -435,7 +450,7 @@ struct C1BridgeWave1ViewModelTests {
         #expect(!viewModel.needsReloadAck)
         #expect(!viewModel.canLoadMetadata)
         #expect(viewModel.canConfirmSync)
-        #expect(fake.autoReloadRequests.isEmpty)
+        #expect(fake.reloadCalls.isEmpty)
         #expect(culling.acknowledgeManualReloadCalls.isEmpty)
 
         culling.syncStatusResult = CullingSyncStatus(summary: b8SyncSummary(pending: 1, written: 2))
@@ -446,7 +461,7 @@ struct C1BridgeWave1ViewModelTests {
         await viewModel.refreshSyncStatus()
         #expect(viewModel.needsReloadAck)
         #expect(!viewModel.canConfirmSync)
-        #expect(fake.autoReloadRequests == ["s1"])
+        #expect(fake.reloadCalls.isEmpty)
     }
 
     @Test("回执读取失败撤回上一批的确认入口")
@@ -462,20 +477,110 @@ struct C1BridgeWave1ViewModelTests {
         #expect(viewModel.lastSyncError != nil)
     }
 
-    @Test("重载回执刷新不会重复入队，下一批同样数量的照片仍触发重载")
-    func acknowledgementStopsTheNotificationLoop() async {
+    @Test("显式文件夹目标覆盖主机判定，手动回执、确认和清理都使用用户看到的修订")
+    func commandsCarryDisplayedRevision() async throws {
         let fake = Wave1FakeC1RoundTrip()
         let (viewModel, culling) = makeWave1CullingStack(captureOne: fake)
-        let unacknowledged = CullingSyncStatus(summary: wave1AckedSyncStatus().summary)
-        culling.syncStatusResult = unacknowledged
+        let first = DeliveryBatch(sessionId: "s1", target: .captureOne,
+                                  requiresReload: true, revisions: [5: 1], reloadable: true)
+        let next = DeliveryBatch(sessionId: "s1", target: .folder,
+                                 requiresReload: false, revisions: [5: 2], reloadable: true)
+        culling.syncStatusResult = CullingSyncStatus(summary: b8SyncSummary(written: 1), batch: first)
         await viewModel.refreshSyncStatus()
-        culling.syncStatusResult = wave1AckedSyncStatus()
-        await viewModel.refreshSyncStatus()
-        await viewModel.refreshSyncStatus()
-        #expect(fake.autoReloadRequests == ["s1"])
-        culling.syncStatusResult = unacknowledged
-        await viewModel.refreshSyncStatus()
-        #expect(fake.autoReloadRequests == ["s1", "s1"])
+        let displayed = try #require(viewModel.deliveryBatch)
+        culling.syncStatusResult = CullingSyncStatus(summary: b8SyncSummary(written: 1), batch: next)
+        await viewModel.setDeliveryTarget(.folder)
+        #expect(viewModel.deliveryBatch == next)
+        #expect(viewModel.canConfirmSync)
+        #expect(!viewModel.canLoadMetadata)
+        await viewModel.reloadCaptureOne(batch: displayed)
+        await viewModel.acknowledgeManualReload(batch: displayed)
+        await viewModel.confirmSync(batch: displayed)
+        await viewModel.finalizeSync(confirmed: true, batch: displayed)
+        await viewModel.cleanup(confirmed: true, l10n: L10n(language: .zhCN), batch: displayed)
+        #expect(fake.reloadBatch == first)
+        let actions = culling.deliveryActions
+        try #require(actions.count == 3)
+        guard case .setTarget(.folder) = actions[0],
+              case .manualReload(first) = actions[1], case .confirm(first) = actions[2] else {
+            Issue.record("交付命令丢失原始批次")
+            return
+        }
+        #expect(culling.finalizeInputs.first?.value.batch == first)
+        #expect(culling.cleanupInputs.first?.value.batch == first)
+    }
+
+    @Test("人脸关键词写回只在需要重载的工作区提示 Capture One")
+    func faceWritebackHintFollowsDeliveryTarget() {
+        let dialog = PendingFaceWriteback(clusterCount: 1, affectedPhotos: 2, itemCount: 2, samplePath: nil)
+        let l10n = L10n(language: .zhCN)
+        #expect(dialog.scopeText(with: l10n, requiresReload: true).contains("Capture One"))
+        #expect(!dialog.scopeText(with: l10n, requiresReload: false).contains("Capture One"))
+    }
+
+    @Test("关键词交付使用持久回执，换目标与同量换批不会改写已打开的确认")
+    func keywordDeliveryUsesDisplayedRevision() async throws {
+        let capture = Wave1FakeC1RoundTrip()
+        let status = B8CullingAPIStub()
+        let faceAPI = B8FaceAPIStub()
+        let similarityAPI = B8SimilarityAPIStub()
+        let face = FaceKeywordingViewModel(sessionId: "s1", face: faceAPI, jobs: B5bJobAPIStub(),
+                                           captureOne: capture, deliveryAPI: status)
+        let similarity = SimilarityViewModel(sessionId: "s1", similarity: similarityAPI, jobs: B5bJobAPIStub(),
+                                             captureOne: capture, deliveryAPI: status)
+        let first = DeliveryBatch(sessionId: "s1", target: .captureOne, requiresReload: true,
+                                  revisions: [7: 1], reloadable: true)
+        let next = DeliveryBatch(sessionId: "s1", target: .folder, requiresReload: false, revisions: [7: 2])
+        let summary = b8SyncSummary(written: 1)
+        status.syncStatusResult = CullingSyncStatus(summary: summary, batch: first)
+        similarityAPI.writebackItemsValue = [b8SimilarityWritebackItem(status: "written")]
+        await similarity.reloadSyncState()
+        #expect(!similarity.syncControls.canConfirmSync)
+        #expect(similarity.syncControls.canLoadMetadata)
+        status.syncStatusResult = CullingSyncStatus(summary: summary, reloadAckedAt: "ack", batch: first)
+        await face.refreshDelivery()
+        await similarity.reloadSyncState()
+        #expect(similarity.syncControls.canConfirmSync)
+        let faceDialog = PendingKeywordDelivery(batch: try #require(face.delivery?.batch))
+        let simDialog = PendingKeywordDelivery(batch: try #require(similarity.delivery?.batch))
+        await face.confirmSync(batch: faceDialog.batch)
+        #expect(face.isSyncConfirmed)
+        status.syncStatusResult = CullingSyncStatus(summary: summary, batch: next)
+        await face.refreshDelivery()
+        await similarity.reloadSyncState()
+        #expect(!face.isSyncConfirmed)
+        #expect(similarity.syncControls.canConfirmSync)
+        #expect(!similarity.syncControls.canLoadMetadata)
+        await similarity.loadMetadataInCaptureOne(batch: simDialog.batch)
+        #expect(capture.reloadBatch == first)
+        await face.reloadCaptureOne(batch: faceDialog.batch)
+        #expect(capture.reloadBatch == first)
+        await face.reloadCaptureOne(batch: faceDialog.batch, acknowledgeOnly: true)
+        await similarity.loadMetadataInCaptureOne(batch: simDialog.batch, acknowledgeOnly: true)
+        #expect(status.deliveryActions.count == 2)
+        for action in status.deliveryActions {
+            guard case .manualReload(first) = action else {
+                Issue.record("关键词手动回执沿用了当前批次")
+                return
+            }
+        }
+        faceAPI.confirmSyncError = GatherError(code: .INVALID_PARAM)
+        similarityAPI.confirmError = GatherError(code: .INVALID_PARAM)
+        await face.confirmSync(batch: faceDialog.batch)
+        await similarity.confirmSync(batch: simDialog.batch)
+        #expect(!face.isSyncConfirmed)
+        #expect(faceAPI.confirmBatches == [first, first])
+        #expect(similarityAPI.confirmBatches == [first])
+        await face.cleanup(confirmed: true, batch: faceDialog.batch)
+        await similarity.cleanupKeywordWriteback(confirmed: true, batch: simDialog.batch)
+        #expect(faceAPI.cleanupInputs.first?.value.batch == first)
+        #expect(similarityAPI.cleanupInputs.first?.value.batch == first)
+        status.syncStatusError = GatherError(code: .SESSION_NOT_FOUND)
+        await face.refreshDelivery()
+        await similarity.reloadSyncState()
+        #expect(face.delivery == nil)
+        #expect(similarity.delivery == nil)
+        #expect(!similarity.syncControls.canConfirmSync)
     }
 
     @Test("acknowledgeManualReload：写 ack、置 reloadAcked、可确认同步")

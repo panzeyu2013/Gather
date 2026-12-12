@@ -695,14 +695,25 @@ struct APISimilarityTests {
         _ = try await fixture.similarityAPI.retryFailedWriteback(
             Confirmed(SessionReference(sessionId: fixture.sessionId), source: .test)
         )
-        let cleanup = try await fixture.similarityAPI.cleanup(
-            Confirmed(SessionReference(sessionId: fixture.sessionId), source: .test)
-        )
+        let id = fixture.sessionId
+        let batch = try SessionRepo(connection: fixture.db).reloads.read(sessionId: id, automatic: true) { batch, _ in batch }
+        let input = try Confirmed(SessionReference(sessionId: id, batch: batch), source: .test)
+        let cleanup = try await fixture.similarityAPI.cleanup(input)
         #expect(cleanup.deletedCount == 0)
         #expect(cleanup.errors.isEmpty)
-
-        let confirmed = try await fixture.similarityAPI.confirmSync(fixture.sessionId)
+        let confirmed = try await fixture.similarityAPI.confirmSync(id, batch: batch)
         #expect(confirmed)
+        let faceConfirmed = try await fixture.faceAPI.confirmSync(id, batch: batch)
+        #expect(faceConfirmed)
+
+        let missing = try Confirmed(SessionReference(sessionId: id), source: .test)
+        await #expect(throws: GatherError.self) { try await fixture.similarityAPI.cleanup(missing) }
+        await #expect(throws: GatherError.self) { try await fixture.faceAPI.cleanup(missing) }
+        _ = try fixture.seedPendingWritebackItem()
+        await #expect(throws: GatherError.self) { try await fixture.similarityAPI.cleanup(input) }
+        await #expect(throws: GatherError.self) { try await fixture.faceAPI.cleanup(input) }
+        await #expect(throws: GatherError.self) { try await fixture.similarityAPI.confirmSync(id, batch: batch) }
+        await #expect(throws: GatherError.self) { try await fixture.faceAPI.confirmSync(id, batch: batch) }
     }
 
     @Test("错误路径：SIM_PREVIEW_REQUIRED / STALE / THRESHOLD_NO_RESULTS / INVALID_PARAM")

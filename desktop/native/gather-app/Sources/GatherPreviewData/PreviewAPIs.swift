@@ -217,7 +217,7 @@ struct PreviewCullingAPI: CullingAPI {
         throw PreviewAPIError.unavailable("culling.finalize_sync")
     }
 
-    func confirmSync(_ sessionId: String) async throws -> Bool {
+    func updateDelivery(_ sessionId: String, action: DeliveryBatch.Action) async throws -> Bool {
         throw PreviewAPIError.unavailable("culling.confirm_sync")
     }
 }
@@ -348,7 +348,7 @@ struct PreviewFaceAPI: FaceAPI {
         PreviewData.faceWritebackResult
     }
 
-    func confirmSync(_ sessionId: String) async throws -> Bool { true }
+    func confirmSync(_ sessionId: String, batch: DeliveryBatch) async throws -> Bool { true }
 
     func cleanup(_ input: Confirmed<SessionReference>) async throws -> CleanupResult {
         CleanupResult(deletedCount: 0, errors: [])
@@ -412,7 +412,7 @@ struct PreviewSimilarityAPI: SimilarityAPI {
         throw PreviewAPIError.unavailable("sim.writeback")
     }
 
-    func confirmSync(_ sessionId: String) async throws -> Bool {
+    func confirmSync(_ sessionId: String, batch: DeliveryBatch) async throws -> Bool {
         throw PreviewAPIError.unavailable("sim.confirm_sync")
     }
 

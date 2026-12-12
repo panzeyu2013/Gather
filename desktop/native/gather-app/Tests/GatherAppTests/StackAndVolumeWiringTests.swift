@@ -17,6 +17,7 @@ import GatherTestSupport
 /// AlbumAPI 替身：记录堆栈写命令；堆栈/折叠列表由测试预置。
 private struct StackTestAlbumAPI: AlbumAPI {
     struct State {
+        var collections: [String: [CollectionMember]] = [:]
         var stacks: [StackSummary] = []
         var folds: [StackFold] = []
         var updates: [StackUpdateInput] = []
@@ -40,6 +41,17 @@ private struct StackTestAlbumAPI: AlbumAPI {
 
     func photos(_ query: AlbumPhotosQuery) async throws -> GlobalPhotoPage {
         throw GatherError(code: .INVALID_PARAM)
+    }
+
+    func collectionItems(_ collectionId: String) async throws -> [CollectionMember] {
+        box.lock.withLock { box.collections[collectionId] ?? [] }
+    }
+
+    func removeCollectionItems(_ input: CollectionItemsInput) async throws -> Int {
+        box.lock.withLock {
+            box.collections[input.collectionId]?.removeAll { input.photoIds.contains($0.photoId) }
+        }
+        return input.photoIds.count
     }
 
     // 堆栈
@@ -131,6 +143,26 @@ private func makeStackFixtures() -> (GalleryViewModel, StackTestAlbumAPI) {
 @MainActor
 @Suite("Wave1 堆栈管理接线（task-9）")
 struct StackWiringTests {
+
+    @Test("集合切换按工作区与集合标识隔离，移除只影响当前集合")
+    func collectionSelectionIdentity() async throws {
+        let member = CollectionMember(photoId: "shared", position: 1)
+        let album = StackTestAlbumAPI(box: LockedBox(StackTestAlbumAPI.State(
+            collections: ["a": [member], "b": [member]])))
+        let a = CollectionSummary(id: "a", sessionId: "s", name: "A")
+        let b = CollectionSummary(id: "b", sessionId: "s", name: "B")
+        let model = CollectionViewModel(album: album, collection: a)
+        await model.load()
+        #expect(model.matches(a))
+        #expect(!model.matches(CollectionSummary(id: "a", sessionId: "other", name: "A")))
+        #expect(!model.matches(b))
+        let current = model.matches(b) ? model : CollectionViewModel(album: album, collection: b)
+        await current.load()
+        await current.remove(photoId: member.photoId)
+        #expect(current.items.isEmpty)
+        #expect(try await album.collectionItems("a") == [member])
+        #expect(try await album.collectionItems("b").isEmpty)
+    }
 
     @Test func refreshLoadsStacksAndFolds() async {
         let (viewModel, _) = makeStackFixtures()

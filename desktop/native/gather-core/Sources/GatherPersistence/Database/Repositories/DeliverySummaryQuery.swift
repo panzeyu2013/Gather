@@ -211,24 +211,7 @@ public struct DeliverySummaryQuery: Sendable {
         return try rows.map { try DeliveryRow(columns: DeliveryRow.columnNames, row: $0) }
     }
 
-    /// 旧名保留（S4 的调用点/测试只关心「cleanup 候选」；实现已上移为 syncedCandidates）。
-    public func cleanupCandidates(sessionId: String, module: DeliveryModule) throws -> [DeliveryRow] {
-        try syncedCandidates(sessionId: sessionId, module: module)
-    }
-
-    // MARK: - 旧 MetadataSyncSummary 投影（S5c-2b-1）
-
-    /// 把本会话（可再按 module 收窄）的交付聚合映射成旧 `MetadataSyncSummary`。
-    ///
-    /// 口径（与旧 outbox 摘要对齐，每交付一行 = 每个 sidecar 一行）：
-    /// 1. 计数按**交付**去重，绝不把 delivery 与 delivery_items 的数量相加
-    ///    （同一张照片的 rating/label 与 keyword 可能落在不同 item，相加会虚高）；
-    /// 2. item 的未完成态（pending/failed）会把交付的展示态升级：交付已 written
-    ///    但仍有失败 item 时，`failed > 0`，UI/confirm 门禁都能看见；
-    /// 3. 严重度顺序 conflict > failed > writing > pending > written > synced
-    ///    （与 DeliverySessionSummary.state 同一套优先级）；
-    /// 4. `items` 一行一交付，revision/attemptCount/updatedAt 直接取交付行
-    ///    （`persisted_revision` 的语义在 V1 就是当前 revision，draft §5.3 偏离 4）。
+    /// 交付按模块与会话筛选，展示态还要考虑同一物理文件的其它写入项。
     public func metadataSummary(
         sessionId: String,
         module: DeliveryModule? = nil

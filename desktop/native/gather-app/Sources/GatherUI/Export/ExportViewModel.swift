@@ -170,34 +170,24 @@ public final class ExportViewModel: SessionPageModel {
         guard !isShutdown else { return }
         isShutdown = true
         isVisible = false
+        clearTransientSelectedScope()
     }
 
-    /// 应用一次入口意图（N05 / V2 审计 P1）。
-    ///
-    /// 语义是「事件」而不是「一次性播种」：外壳在每次入口点击时把意图交给页面，
-    /// 页面应用后立刻通知外壳清空。这样
-    ///   · 先前经过页签进过导出页，不会让之后的「去导出」失效；
-    ///   · 后续从页签进入（意图为 nil）不会重复套用上一次的意图；
-    ///   · 用户手动改过范围后再点「去导出」，仍然按这次点击的意图走。
-    /// P1：从页签直接进入导出页时，上一次“导出所选”的范围不能跨次残留。
+    /// 选择只属于一次入口。普通页签保留手动选择的常规范围，丢弃上次带入的照片。
     public func clearTransientSelectedScope() {
-        guard scope == .selected else { return }
         selectedPhotoIds = []
-        scope = .session
+        if scope == .selected { scope = .session }
     }
 
     public func applyRangeIntent(_ intent: ExportRangeIntent?) {
-        switch intent {
-        case .picks:
-            scope = .filtered
-        case .allPhotos:
-            scope = .session
-        case .selected(let ids):
+        if case .selected(let ids) = intent {
             selectedPhotoIds = ids
             scope = ids.isEmpty ? .session : .selected
-        case nil:
             return
         }
+        clearTransientSelectedScope()
+        if intent == .picks { scope = .filtered }
+        if intent == .allPhotos { scope = .session }
     }
 
     public var destinationIsEmpty: Bool {

@@ -85,6 +85,8 @@ public final class CullingService {
     public func resetCommand(sessionId: String, groupId: String? = nil, confirmed: Bool) throws {
         try self.decision.resetCommand(sessionId: sessionId, groupId: groupId, confirmed: confirmed)
     }
+    public var reloadAckGateEnabled: Bool { sync.delivery.engine.reloadAckGateEnabled }
+
     public func syncStatus(sessionId: String) throws -> MetadataSyncSummary {
         try self.sync.syncStatus(sessionId: sessionId)
     }
@@ -94,8 +96,8 @@ public final class CullingService {
     public func retrySync(sessionId: String) async throws -> MetadataSyncSummary {
         try await self.sync.retrySync(sessionId: sessionId)
     }
-    public func finalizeSync(sessionId: String, confirmed: Bool) async throws -> MetadataSyncSummary {
-        try await self.sync.finalizeSync(sessionId: sessionId, confirmed: confirmed)
+    public func finalizeSync(sessionId: String, confirmed: Bool, batch: DeliveryBatch? = nil) async throws -> MetadataSyncSummary {
+        try await self.sync.finalizeSync(sessionId: sessionId, confirmed: confirmed, batch: batch)
     }
     public func writeback(
         sessionId: String,
@@ -107,11 +109,11 @@ public final class CullingService {
     public func retryFailedWriteback(sessionId: String, confirmed: Bool) async throws -> WritebackResult {
         try await self.sync.retryFailedWriteback(sessionId: sessionId, confirmed: confirmed)
     }
-    public func confirmSync(sessionId: String) async throws {
-        try await self.sync.confirmSync(sessionId: sessionId)
+    public func confirmSync(sessionId: String, batch: DeliveryBatch? = nil) async throws {
+        try await self.sync.confirmSync(sessionId: sessionId, batch: batch)
     }
-    public func cleanup(sessionId: String, confirmed: Bool) async throws -> CleanupResult {
-        try await self.sync.cleanup(sessionId: sessionId, confirmed: confirmed)
+    public func cleanup(sessionId: String, confirmed: Bool, batch: DeliveryBatch? = nil) async throws -> CleanupResult {
+        try await self.sync.cleanup(sessionId: sessionId, confirmed: confirmed, batch: batch)
     }
     public func listPage(_ query: CullingPageQuery) throws -> CullingPage {
         try self.decision.listPage(query)

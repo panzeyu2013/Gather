@@ -19,7 +19,7 @@ struct PendingFaceWriteback: Identifiable {
 
     /// Cut 4 / 4b-2b：三段在渲染期组合（单句模板 + 可选示例 + 固定指引），
     /// 不再用 `+=` 拼接已本地化的字符串。
-    func scopeText(with l10n: L10n) -> String {
+    func scopeText(with l10n: L10n, requiresReload: Bool) -> String {
         var parts = [
             l10n.format(
                 "将 %lld 个已绑定簇、%lld 张受影响照片写入 XMP，共 %lld 个文件（新建或更新）。",
@@ -29,7 +29,9 @@ struct PendingFaceWriteback: Identifiable {
         if let samplePath, !samplePath.isEmpty {
             parts.append(l10n.format("例如：%@。", samplePath))
         }
-        parts.append(l10n("写入后必须重新加载 Capture One 再确认同步；取消不会写入任何文件。"))
+        parts.append(requiresReload
+            ? l10n("写入后必须重新加载 Capture One 再确认同步；取消不会写入任何文件。")
+            : l10n("取消不会写入任何文件。"))
         return parts.joined()
     }
 }
@@ -63,15 +65,6 @@ struct PendingFaceUnbind: Identifiable {
             "将解除簇 #%lld「%@」的绑定（%lld 名成员），并撤销已写入该角色的人脸关键词；此操作不可撤销。",
             cluster.id, role, cluster.size
         )
-    }
-}
-
-/// 确认同步（fkw.confirm_sync）：与 sim.confirm_sync 对称，结清后不可回退。
-struct PendingFaceConfirmSync: Identifiable {
-    var id: String { "face-confirm-sync" }
-
-    func scopeText(with l10n: L10n) -> String {
-        l10n("确认后 Gather 认为 Capture One 已完成「加载元数据」，之后才会开放清理备份。若尚未在 Capture One 中加载，请取消。")
     }
 }
 
@@ -125,20 +118,6 @@ struct PendingFaceMerge: Identifiable {
     }
 }
 
-/// 清理备份确认：范围 = 已写入项数。
-struct PendingFaceCleanup: Identifiable {
-    let writtenCount: Int
-
-    var id: String { "cleanup-\(writtenCount)" }
-
-    func scopeText(with l10n: L10n) -> String {
-        l10n.format(
-            "将恢复或移除本次人脸写回生成的 %lld 个备份附属文件；只应在 Capture One 已重新加载并确认同步后执行。取消不会改动任何文件。",
-            writtenCount
-        )
-    }
-}
-
 /// 重新聚类确认：范围 = 现有簇数与其中已绑定人物/角色的簇数。
 /// 全量重聚类会重建簇行，人工绑定与合并随之还原（增量分析不会）——命令面无 confirmed
 /// 门控，所以必须在 UI 侧拦住；文案要给出"只想处理新照片"的正确入口。
@@ -164,7 +143,7 @@ extension FaceKeywordingView {
             pending: $pendingWriteback,
             title: l10n("确认写回人脸关键字？"),
             confirmLabel: { _ in l10n("确认写回") },
-            message: { $0.scopeText(with: l10n) },
+            message: { $0.scopeText(with: l10n, requiresReload: viewModel.delivery?.batch.requiresReload == true) },
             onConfirm: { _ in Task { await viewModel.writeback(confirmed: true) } },
             onCancel: { _ in viewModel.reportCancellation(LocalizedText("写回人脸关键字")) }
         )
@@ -191,7 +170,7 @@ extension FaceKeywordingView {
             title: l10n("确认清理人脸写回备份？"),
             confirmLabel: { _ in l10n("清理") },
             message: { $0.scopeText(with: l10n) },
-            onConfirm: { _ in Task { await viewModel.cleanup(confirmed: true) } },
+            onConfirm: { job in Task { await viewModel.cleanup(confirmed: true, batch: job.batch) } },
             onCancel: { _ in viewModel.reportCancellation(LocalizedText("清理人脸写回备份")) }
         )
         // 确认同步：与 sim.confirm_sync 对称的结清不可回退动作。
@@ -200,7 +179,7 @@ extension FaceKeywordingView {
             title: l10n("确认人脸关键字同步？"),
             confirmLabel: { _ in l10n("确认同步") },
             message: { $0.scopeText(with: l10n) },
-            onConfirm: { _ in Task { await viewModel.confirmSync() } },
+            onConfirm: { job in Task { await viewModel.confirmSync(batch: job.batch) } },
             onCancel: { _ in viewModel.reportCancellation(LocalizedText("确认人脸关键字同步")) }
         )
         // 重新聚类：全量重建会还原人工绑定/合并（命令面无 confirmed 门控）。

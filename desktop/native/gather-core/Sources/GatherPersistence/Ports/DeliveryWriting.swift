@@ -55,7 +55,7 @@ public protocol DeliveryWriting: Sendable {
         leaseOwner: String?
     ) throws -> DeliveryItemRow?
     func deleteItems(
-        xmpPath: String, module: DeliveryModule?, statuses: Set<DeliveryItemStatus>
+        xmpPath: String, module: DeliveryModule?, statuses: Set<DeliveryItemStatus>, expected: DeliveryRow?
     ) throws -> Int
     func updateItemAttributes(
         _ updates: [(itemId: Int64, attributes: [String: JSONValue])]

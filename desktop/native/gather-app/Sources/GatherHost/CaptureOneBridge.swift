@@ -106,7 +106,7 @@ public final class CaptureOneBridge: CaptureOneBridging, @unchecked Sendable {
     }
 
     let reloadSettleDelay: Duration
-    let prepareReload: (String) throws -> CaptureOneReloadPlan
+    let prepareReload: (String, DeliveryBatch?) throws -> CaptureOneReloadPlan
     /// AppleScript 执行接缝（nil = 真跑 osascript）。
     ///
     /// 为什么需要：脚本契约（对象归属/直接参数类型）与错误语义（无选中不盲发、
@@ -120,14 +120,14 @@ public final class CaptureOneBridge: CaptureOneBridging, @unchecked Sendable {
         appleScriptRunner: (@Sendable (String) async throws -> String)? = nil,
         isC1Installed: (() -> Bool)? = nil
     ) {
-        self.init(reloadSettleDelay: reloadSettleDelay, prepareReload: { _ in
+        self.init(reloadSettleDelay: reloadSettleDelay, prepareReload: { _, _ in
             CaptureOneReloadPlan(targets: [], acknowledge: {})
         }, appleScriptRunner: appleScriptRunner, isC1Installed: isC1Installed)
     }
 
     init(
         reloadSettleDelay: Duration = .milliseconds(500),
-        prepareReload: @escaping (String) throws -> CaptureOneReloadPlan,
+        prepareReload: @escaping (String, DeliveryBatch?) throws -> CaptureOneReloadPlan,
         appleScriptRunner: (@Sendable (String) async throws -> String)? = nil,
         isC1Installed: (() -> Bool)? = nil
     ) {

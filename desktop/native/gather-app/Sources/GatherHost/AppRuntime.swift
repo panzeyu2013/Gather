@@ -1,27 +1,5 @@
-// desktop/native/gather-app/Sources/GatherHost/AppRuntime.swift
-// 宿主运行时生命周期（注册工作流、启动调度和回放、优雅停机）。
-//
-// 本文件只承接“运行时”职责，**不构造任何业务服务**：db / jobService /
-// executorDeps 全部由组合根（AppComposition.make）构造后复用同一批实例，
-// 禁止在此 new 第二份（JobService 的执行器、DB 连接都只能有一份）。
-//
-// S5c-2b-3b-2b-3：启动回放（draft §5.5）。start() 在 jobService.start() 之后
-// 调度一次 DeliveryCoordinator.replayPendingDeliveries()：
-//   · 成功：applied/skipped/failed 计数与逐条错误进日志（warn）；
-//   · 失败：错误既进日志（error），也保留在 `deliveryReplayFailure` 供宿主/测试读取；
-//   · 策略：**不阻塞启动**（回放是后台 Task，UI 不被文件阶段拖住），但失败绝不静默；
-//   · shutdown 会先 await 这次回放再关库，避免「回放写库撞上 close」。
-//
-// B8.4 后字符串命令面已删除，本类型的接口保持不变。
-//
-// 线程安全（@unchecked Sendable 的依据）：
-// 1) 依赖（db / database / jobService / delivery / executorDeps）均为不可变 let，
-//    由组合根构造后只读共享；
-// 2) 可变状态 lifecycle / shutdownTask / registeredTypes / replayTask / replayFailure
-//    只在 lock 临界区内读写，且所有临界区都是同步辅助函数（不在 async 上下文直接
-//    拿 NSLock）；
-// 3) shutdown 最多执行一次：并发/重复调用等待同一个停机 Task，不会二次
-//    stop / shutdown / close。
+// 运行时复用组合根的连接与服务。依赖构造后不变，生命周期、任务句柄与回放结果
+// 均由 lock 保护。重复退出请求等待同一次停机，取消和等待都在锁外执行。
 import Foundation
 import GatherProtocol
 import GatherPersistence
@@ -55,6 +33,7 @@ public final class AppRuntime: @unchecked Sendable {
     private var registeredTypes: [AnalysisJobType] = []
     /// 启动回放（start 后至多一次；测试可 await）。
     private var replayTask: Task<Void, Never>?
+    private var maintenanceTask: Task<Void, Never>?
     /// 最近一次启动回放的失败描述（nil = 未执行 / 成功）。
     private var replayFailure: String?
 
@@ -100,8 +79,8 @@ public final class AppRuntime: @unchecked Sendable {
             jobService.start()
             registeredTypes = types
             lifecycle = .running
+            scheduleDeliveryReplayLocked()
             lock.unlock()
-            scheduleDeliveryReplay()
             return types
         }
     }
@@ -127,17 +106,8 @@ public final class AppRuntime: @unchecked Sendable {
         return replayTask
     }
 
-    /// 调度启动回放（幂等：每个 runtime 至多一次）。
-    ///
-    /// 失败策略：单条 intent 的失败已由 replay() 收敛进 summary.errors；这里再兜底
-    /// 捕获「读 backlog 失败」等整体错误，写 replayFailure + error 日志，不抛出、
-    /// 不阻塞 start()。未完成 intent 保留在库中，下次启动或 flush/retry 会再试。
-    private func scheduleDeliveryReplay() {
-        lock.lock()
-        guard replayTask == nil, lifecycle == .running else {
-            lock.unlock()
-            return
-        }
+    /// 在启动临界区内发布回放句柄，保证并发 start 返回时可以等待它。
+    private func scheduleDeliveryReplayLocked() {
         let delivery = self.delivery
         let task = Task { [weak self] in
             do {
@@ -156,7 +126,6 @@ public final class AppRuntime: @unchecked Sendable {
             }
         }
         replayTask = task
-        lock.unlock()
     }
 
     private func recordDeliveryReplayFailure(_ error: Error) {
@@ -165,14 +134,27 @@ public final class AppRuntime: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// 优雅停机（ADR-023）：等启动回放收尾 → 停任务调度器 → 关闭数据库。
-    ///
-    /// S5c-2b-3b-2b-3：回放是后台 Task，先 await 再关库，避免「回放写库撞上
-    /// SQLite close」；旧 MetadataSyncCoordinator 的计时器/写盘已随旧栈删除，
-    /// 不再需要 shutdown 排空。
-    ///
-    /// 幂等：重复/并发调用等待首次停机完成，不会二次 stop/close。
-    /// 从未 start 的 runtime 也可以 shutdown（用于 bootstrap 中途失败的清理）。
+    /// 回放结束后同时执行两项维护。结构化子任务共享取消，父任务等待二者收尾。
+    @discardableResult
+    func startMaintenance(
+        retention: @escaping @Sendable () async -> Void,
+        keywordBackfill: @escaping @Sendable () async -> Void
+    ) -> Bool {
+        lock.withLock {
+            guard lifecycle == .running, maintenanceTask == nil else { return false }
+            let replay = replayTask
+            maintenanceTask = Task.detached(priority: .utility) {
+                await replay?.value
+                guard !Task.isCancelled else { return }
+                async let cleanup: Void = retention()
+                async let backfill: Void = keywordBackfill()
+                _ = await (cleanup, backfill)
+            }
+            return true
+        }
+    }
+
+    /// 退出先取消并等待维护与回放，再停调度器、关库。
     public func shutdown() async {
         let task = beginShutdown()
         await task?.value
@@ -200,9 +182,13 @@ public final class AppRuntime: @unchecked Sendable {
         // Task 反向持有 runtime（成环）。
         let jobService = self.jobService
         let replay = replayTask
+        let maintenance = maintenanceTask
+        maintenanceTask = nil
         let ownedDatabase = self.ownedDatabase
         let db = self.db
         let task = Task {
+            maintenance?.cancel()
+            await maintenance?.value
             await replay?.value
             await jobService.stop()
             if let ownedDatabase {

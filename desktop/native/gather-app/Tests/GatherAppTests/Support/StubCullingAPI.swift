@@ -178,6 +178,7 @@ struct B8CullingState {
     /// Wave1 / G2：手动 reload ack 的调用记录与可注入错误。
     /// Wave1 / G2：手动 reload ack 的调用记录。
     var acknowledgeManualReloadCalls: [String] = []
+    var deliveryActions: [DeliveryBatch.Action] = []
     var acknowledgeManualReloadError: (any Error)?
     /// 请求在锁内记录入参并快照结果，锁外等待测试放行。
     var pageGate: AsyncGate?
@@ -405,6 +406,15 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
         }
         if let error { throw error }
         return result
+    }
+
+    func updateDelivery(_ sessionId: String, action: DeliveryBatch.Action) async throws -> Bool {
+        box.lock.withLock { box.deliveryActions.append(action) }
+        switch action {
+        case .confirm: return try await confirmSync(sessionId)
+        case .manualReload: return try await acknowledgeManualReload(sessionId)
+        case .setTarget: return true
+        }
     }
 
     func confirmSync(_ sessionId: String) async throws -> Bool {

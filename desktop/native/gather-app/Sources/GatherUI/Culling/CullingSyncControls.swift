@@ -1,9 +1,3 @@
-// desktop/native/gather-app/Sources/GatherUI/Culling/CullingSyncControls.swift
-// P1-9：同步/写回/重置的唯一动作入口。
-//
-// 旧实现把这些动作只放在 CullingInfoBar；切到网格布局时 infoBar 不渲染，
-// 用户就无法写回 XMP / 确认同步 / 重置挑片。这里抽成布局无关的组件，
-// 只由 toolbar（三种布局共用）挂载，动作只有一个实现。
 import SwiftUI
 import GatherProtocol
 
@@ -22,7 +16,15 @@ struct CullingSyncControls: View {
     private var l10n: L10n { languageStore?.l10n ?? L10n(language: .zhCN) }
 
     var body: some View {
+        let batch = viewModel.deliveryBatch
         Menu {
+            if let batch {
+                DeliveryTargetPicker(batch: batch) { target in
+                    await viewModel.setDeliveryTarget(target)
+                }
+                .disabled(isBusy || viewModel.changingDeliveryTarget)
+                Divider()
+            }
             Button(l10n("立即写入 XMP")) { Task { await viewModel.flush() } }
                 .disabled(isBusy)
             Menu {
@@ -63,18 +65,22 @@ struct CullingSyncControls: View {
             .help(hasRejectedPhotos
                   ? l10n("把这些淘汰照片在 C1 里的色标改为红色（覆盖原色标）；不写星级、关键词与 pick")
                   : l10n(C1RejectedColorTagCopy.emptyHint))
-            if (viewModel.syncStatus?.written ?? 0) > 0 {
-                if viewModel.needsReloadAck {
-                    Button(l10n("在 Capture One 中加载元数据")) { Task { await viewModel.reloadCaptureOne() } }
-                        .disabled(!viewModel.canLoadMetadata || isBusy)
-                        .help(syncLoadHint)
-                    Button(l10n("我已在 Capture One 手动加载元数据")) {
-                        Task { await viewModel.acknowledgeManualReload() }
+            if viewModel.needsReloadAck, (viewModel.syncStatus?.written ?? 0) + (viewModel.syncStatus?.synced ?? 0) > 0 {
+                if batch?.reloadable != false {
+                    Button(l10n("在 Capture One 中加载元数据")) {
+                        Task { await viewModel.reloadCaptureOne(batch: batch) }
                     }
-                    .disabled(isBusy)
-                    .help(l10n("在 Capture One 手动执行 Load Metadata 后点击；记录重载确认，解除确认/结束同步的门禁"))
+                    .disabled(!viewModel.canLoadMetadata || isBusy)
+                    .help(syncLoadHint)
                 }
-                Button(viewModel.reloadAcked ? l10n("已在 Capture One 加载") : l10n("确认同步")) { Task { await viewModel.confirmSync() } }
+                Button(l10n("我已在 Capture One 手动加载元数据")) {
+                    Task { await viewModel.acknowledgeManualReload(batch: batch) }
+                }
+                .disabled(isBusy)
+                .help(l10n("在 Capture One 手动执行 Load Metadata 后点击；记录重载确认，解除确认/结束同步的门禁"))
+            }
+            if (viewModel.syncStatus?.written ?? 0) > 0 {
+                Button(l10n("确认同步")) { Task { await viewModel.confirmSync(batch: batch) } }
                     .disabled(!viewModel.canConfirmSync || isBusy)
                     .help(syncConfirmHint)
             }
@@ -83,10 +89,10 @@ struct CullingSyncControls: View {
                     .disabled(isBusy)
             }
             if (viewModel.syncStatus?.synced ?? 0) > 0 {
-                Button(l10n("保留 XMP 并结束")) { pendingAction = .finalizeSync }
-                    .disabled(isBusy)
-                Button(l10n("恢复原 XMP"), role: .destructive) { pendingAction = .cleanup }
-                    .disabled(!viewModel.canCleanup)
+                Button(l10n("保留 XMP 并结束")) { pendingAction = .finalizeSync(batch) }
+                    .disabled(isBusy || viewModel.needsReloadAck)
+                Button(l10n("恢复原 XMP"), role: .destructive) { pendingAction = .cleanup(batch) }
+                    .disabled(isBusy || !viewModel.canCleanup || viewModel.needsReloadAck)
                     .help(syncCleanupHint)
             }
             Divider()

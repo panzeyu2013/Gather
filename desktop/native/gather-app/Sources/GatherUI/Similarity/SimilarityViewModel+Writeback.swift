@@ -185,55 +185,53 @@ extension SimilarityViewModel {
     }
 
     /// 第一步：Capture One 加载元数据（成功才写入持久 ack；绝不自动确认）。
-    public func loadMetadataInCaptureOne() async {
-        isSyncBusy = true
-        do {
-            try await captureOne.reloadMetadata(sessionId: sessionId)
-            reloadAcked = true
-            notice = SimilarityNotice("已在 Capture One 中加载元数据，返回后请确认同步")
-            actionError = nil
-        } catch {
-            actionError = CommandError(error)
-            notice = nil
+    public func loadMetadataInCaptureOne(batch: DeliveryBatch, acknowledgeOnly: Bool = false) async {
+        await performDelivery {
+            try await KeywordDelivery.reload(sessionId, batch: batch, using: captureOne,
+                                             acknowledgeOnly: acknowledgeOnly, api: deliveryAPI)
+            return SimilarityNotice("已在 Capture One 中加载元数据，返回后请确认同步")
         }
-        isSyncBusy = false
-        await reloadSyncState()
     }
 
     /// 第二步：确认同步（服务端 requireReloadAck 兜底）。
-    public func confirmSync() async {
-        do {
-            _ = try await similarity.confirmSync(sessionId)
+    public func confirmSync(batch: DeliveryBatch) async {
+        await performDelivery {
+            _ = try await similarity.confirmSync(sessionId, batch: batch)
             publishMetadataChange()
-            notice = SimilarityNotice("已确认 Capture One 完成「加载元数据」，现在可以安全清理临时 XMP 变更。")
-            actionError = nil
-        } catch {
-            actionError = CommandError(error)
-            notice = nil
+            return SimilarityNotice("已确认同步")
         }
-        await reloadSyncState()
     }
 
     /// 清理临时 XMP 变更（sim.cleanup 同为 confirmed 门控）。
-    public func cleanupKeywordWriteback(confirmed: Bool) async {
+    public func cleanupKeywordWriteback(confirmed: Bool, batch: DeliveryBatch? = nil) async {
         guard confirmed else {
             notice = SimilarityNotice("未确认，已取消清理")
             return
         }
-        do {
-            let reference = try SessionReference(sessionId: sessionId)
+        await performDelivery {
+            let reference = try SessionReference(sessionId: sessionId, batch: batch)
             let cleanup = try await similarity.cleanup(Confirmed(reference, source: .userDialog))
             publishMetadataChange()
+            try KeywordDelivery.checkCleanup(cleanup)
             writebackResult = nil
             writebackPreview = nil
-            notice = SimilarityNotice(
+            return SimilarityNotice(
                 "清理完成：已恢复或移除 %lld 个附属文件。",
                 params: ["\(cleanup.deletedCount)"]
             )
+        }
+    }
+
+    private func performDelivery(_ command: @MainActor () async throws -> SimilarityNotice) async {
+        guard !isShutdown, !isSyncBusy else { return }
+        isSyncBusy = true
+        defer { isSyncBusy = false }
+        do {
+            notice = try await command()
             actionError = nil
         } catch {
-            actionError = CommandError(error)
             notice = nil
+            actionError = CommandError(error)
         }
         await reloadSyncState()
     }

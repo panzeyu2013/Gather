@@ -69,6 +69,7 @@ struct B8FaceState {
     var previewInputs: [FacePreviewInput] = []
     var writebackInputs: [Confirmed<FaceWritebackInput>] = []
     var confirmSyncCalls: [String] = []
+    var confirmBatches: [DeliveryBatch] = []
     var cleanupInputs: [Confirmed<SessionReference>] = []
     var splitInputs: [Confirmed<FaceSplitInput>] = []
     var reviewInputs: [FaceReviewInput] = []
@@ -187,10 +188,11 @@ final class B8FaceAPIStub: FaceAPI, @unchecked Sendable {
         return result
     }
 
-    func confirmSync(_ sessionId: String) async throws -> Bool {
+    func confirmSync(_ sessionId: String, batch: DeliveryBatch) async throws -> Bool {
         try await delayIfNeeded()
         let (error, result): ((any Error)?, Bool) = box.lock.withLock {
             box.confirmSyncCalls.append(sessionId)
+            box.confirmBatches.append(batch)
             return (box.confirmSyncError, box.confirmSyncResult)
         }
         if let error { throw error }

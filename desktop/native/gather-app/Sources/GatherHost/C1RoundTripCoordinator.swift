@@ -1,18 +1,4 @@
-// desktop/native/gather-app/Sources/GatherHost/C1RoundTripCoordinator.swift
-// P1 下一波 / §3.10.1：Capture One 自动 reload 协调器。
-//
-// 职责（唯一职责）：把"交付状态变了"收敛成"最多一次、按批次一次"的 C1 reload。
-//   · 只在批次**收敛**（pending/writing 归零、无冲突）且有 ≥1 条成功写回时动作；
-//   · debounce 1.5s（同一批多次状态事件合并成一个定时器）；
-//   · 串行：任何时刻最多一个 reload 在飞，后来的请求排队而不是并发（手动/自动共用队列）；
-//   · 失败不风暴：同一批失败后抑制后续自动尝试，直到出现新的批次或用户手动重试；
-//   · 失败可见：写入 lastFailure + 发 c1AutoReloadFailed 通知（UI 非阻塞提示 + 重试按钮）。
-//
-// 边界：
-//   · 绝不在 delivery/execute 事务内调用（本类只由事件回调/用户按钮驱动）；
-//   · 不写库：durable ack 由 CaptureOneBridge.reloadMetadata 内部写（既有语义）；
-//   · 同时作为 UI 的 `any CaptureOneBridging`（纯委托），这样手动 reload 按钮与自动
-//     reload 共用同一条串行队列，不会互相打架。
+// 宿主按工作区合并交付通知。手动和自动重载共用串行队列，脚本准备和回执均核对批次。
 import Foundation
 import GatherProtocol
 import GatherUI
@@ -87,16 +73,10 @@ public enum C1RoundTripOutcome: Equatable, Sendable {
     case failed(code: String, message: String)
 }
 
-// C1RoundTripError 已上移到 GatherProtocol/Protocol/C1.swift（Wave1 / task-6）：
-// UI 的 CullingViewModel 要按码上屏，但 GatherUI 不得 import GatherHost
-//（build.sh 的分层检查），所以这个错误类型必须待在两端都能依赖的协议层。
+protocol C1BatchReloadingBridge: CaptureOneBridging {
+    func reloadMetadata(sessionId: String, batch: DeliveryBatch?) async throws
+}
 
-// MARK: - 协调器
-
-/// 选中 / 调整提示的实现入口（生产：CaptureOneBridge 的两个方法）。
-///
-/// 用 Sendable 闭包而不是协议一致性：桥是 nonisolated 的 Sendable class，
-/// 协调器是 @MainActor 状态机；闭包让两个隔离域各自保持原样，也便于测试注入。
 public struct C1RoundTripExtras: Sendable {
     public let select: @Sendable ([String]) async throws -> C1SelectionOutcome
     public let hints: @Sendable ([String]) -> [C1AdjustmentHint]
@@ -120,10 +100,13 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
     /// 再晚就交给下一次状态事件或手动 reload，不允许无限自旋。
     public static let maxSettleRetries = 5
 
-    /// C4：重试计数带着"首次重试时的 written 计数"来区分批次：
-    /// written 变了就是新批次，上限必须重新计（否则上一批用尽后新批永不再自动 reload）。
+    private enum BatchKey: Equatable {
+        case delivery(DeliveryBatch)
+        case legacyCount(Int)
+    }
+
     private struct SettleRetry {
-        let written: Int
+        let batch: BatchKey
         var attempts: Int
     }
 
@@ -139,12 +122,11 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
     private var debounceTask: Task<Void, Never>?
     /// 串行队列尾（手动/自动共用：任何时刻最多一个 reload 在飞）。
     private var lastOperation: Task<Void, Never>?
-    private var operationGeneration = 0
+    private var isClosed = false
+    private var deliveryObserver: NSObjectProtocol?
     /// 待 reload 的会话（合并同一批的多次事件；同一会话只排一次）。
     private var pendingSessions: [String] = []
-    /// 失败抑制：sessionId → 失败时的 written 计数（同批不重试）。
-    private var suppressed: [String: Int] = [:]
-    /// C4：notSettled 的自动重试计数（sessionId → 该批 written + 已重试次数）。
+    private var suppressed: [String: BatchKey] = [:]
     private var settleRetries: [String: SettleRetry] = [:]
 
     /// 最近一次自动 reload 失败（nil = 没有未处理的失败）。
@@ -172,12 +154,16 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
         self.extras = extras
     }
 
-    // MARK: 事件入口
+    /// 订阅者属于应用运行时，页面离开或未创建时仍能处理交付。
+    func observeDeliveries(_ channel: TypedEventChannel<String> = GatherEventChannel.c1SyncStatus) {
+        guard deliveryObserver == nil, !isClosed else { return }
+        deliveryObserver = channel.observe(queue: nil) { [weak self] id in
+            Task { @MainActor [weak self] in self?.noteDeliveryStateChanged(sessionId: id) }
+        }
+    }
 
-    /// 交付状态变化（组合根在 DeliveryCoordinator.eventSink 里调用）。
-    /// 只排一个 debounce 定时器；同一会话的多次事件合并。
-    public func noteDeliveryStateChanged(sessionId: String) {
-        guard !sessionId.isEmpty else { return }
+    func noteDeliveryStateChanged(sessionId: String) {
+        guard !isClosed, !sessionId.isEmpty else { return }
         guard isC1Installed() else {
             // 报原因时优先反映用户设置：显式关掉自动 reload 时"没装 C1"不是重点。
             publish(
@@ -185,39 +171,28 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
                 outcome: .skipped(settings().enabled ? .c1Unavailable : .autoReloadDisabled))
             return
         }
-        // 事件会把同一批的合并窗口重置：取消上一个定时器再重排。
-        debounceTask?.cancel()
         scheduleAutoReload(
             sessionId: sessionId, delayMilliseconds: settings().debounceMilliseconds)
     }
 
-    /// 排一次 debounce 定时器（同一批只保留最后一个；C4 的重试复用同一条路径）。
-    ///
-    /// 这里**不**取消既有定时器：C4 的重试是从正在 drain 的那次定时器内部调过来的，
-    /// 取消自己会连带丢掉这次重试（取消别人由 noteDeliveryStateChanged 负责）。
     private func scheduleAutoReload(sessionId: String, delayMilliseconds: Int) {
+        guard !isClosed else { return }
+        debounceTask?.cancel()
         if !pendingSessions.contains(sessionId) { pendingSessions.append(sessionId) }
         debounceTask = Task { @MainActor [weak self] in
             if delayMilliseconds > 0 {
                 do { try await Task.sleep(for: .milliseconds(delayMilliseconds)) } catch { return }
             }
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
+            // 新通知只替换尚未启动的定时器，不取消已进入串行队列的脚本。
+            self.debounceTask = nil
             await self.drainAutoReloads()
         }
     }
 
-    /// C4：notSettled 时自排一次延迟重试。
-    ///
-    /// 为什么需要：唯一事件源（CullingViewModel.refreshSyncStatus）只在 written 变化
-    /// 时通知协调器。批次以失败收敛（written 不增、pending/writing 归零）时不会再有
-    /// 事件，原实现就永久停在 notSettled —— 既不 reload（C1 里一直是旧元数据），
-    /// 也没有任何提示。这里复用同一个 debounce 定时器再读一次状态（不新增线程/定时器），
-    /// 并设上限避免无限自旋；超过上限只记一次可读日志（这不是写回失败，所以不写
-    /// lastFailure、不发失败通知、也不新增错误码）。
-    private func scheduleSettleRetry(sessionId: String, written: Int) {
-        var retry = settleRetries[sessionId] ?? SettleRetry(written: written, attempts: 0)
-        // written 变了 = 新批次：上一批用尽的上限不能连累新批次。
-        if retry.written != written { retry = SettleRetry(written: written, attempts: 0) }
+    private func scheduleSettleRetry(sessionId: String, batch: BatchKey) {
+        var retry = settleRetries[sessionId] ?? SettleRetry(batch: batch, attempts: 0)
+        if retry.batch != batch { retry = SettleRetry(batch: batch, attempts: 0) }
         guard retry.attempts < Self.maxSettleRetries else {
             // attempts 先自增到"上限 + 1"作为已记账标记：同一批后续的 notSettled
             // 事件不再排重试、也不再重复刷日志。
@@ -248,7 +223,11 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
 
     /// 手动 reload（按钮）：与自动 reload 共用串行队列，失败抛错。
     public func reloadMetadata(sessionId: String) async throws {
-        let outcome = await enqueue { await self.performManualReload(sessionId: sessionId) }
+        try await reloadMetadata(sessionId: sessionId, batch: nil)
+    }
+
+    public func reloadMetadata(sessionId: String, batch: DeliveryBatch?) async throws {
+        let outcome = await enqueue { await self.performManualReload(sessionId: sessionId, batch: batch) }
         publish(sessionId: sessionId, outcome: outcome)
         switch outcome {
         case .reloaded:
@@ -277,7 +256,14 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
         debounceTask = nil
         pendingSessions.removeAll()
         settleRetries.removeAll()
-        operationGeneration += 1
+        isClosed = true
+        if let deliveryObserver { NotificationCenter.default.removeObserver(deliveryObserver) }
+        deliveryObserver = nil
+    }
+
+    func stopAndDrain() async {
+        shutdown()
+        await lastOperation?.value
     }
 
     // MARK: 自动路径
@@ -312,21 +298,26 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
             return .skipped(.alreadyAcknowledged)
         }
         let signal = Self.signal(from: status, sessionId: sessionId)
-        guard signal.hasWork else { return .skipped(.noWrittenRows) }
+        if let batch = status.batch {
+            guard batch.sessionId == sessionId, batch.requiresReload, batch.reloadable else {
+                suppressed[sessionId] = nil
+                settleRetries[sessionId] = nil
+                return .skipped(.noWrittenRows)
+            }
+        } else if !signal.hasWork { return .skipped(.noWrittenRows) }
+        let key = status.batch.map(BatchKey.delivery) ?? .legacyCount(signal.written)
         guard signal.isSettled else {
-            // C4：不能只等下一次事件 —— 失败收敛的批次 written 不增，事件源不会
-            // 再通知（见 scheduleSettleRetry 的类型说明）。
-            scheduleSettleRetry(sessionId: sessionId, written: signal.written)
+            scheduleSettleRetry(sessionId: sessionId, batch: key)
             return .skipped(.notSettled)
         }
-        if suppressed[sessionId] == signal.written { return .skipped(.suppressedAfterFailure) }
+        if suppressed[sessionId] == key { return .skipped(.suppressedAfterFailure) }
         let statusPreflight = await bridge.preflight()
         guard statusPreflight.reachable, statusPreflight.appRunning,
               statusPreflight.automationAuthorized, statusPreflight.documentOpen else {
             return .skipped(.preflightUnavailable)
         }
         do {
-            try await bridge.reloadMetadata(sessionId: sessionId)
+            try await runReload(sessionId: sessionId, batch: status.batch)
             reloadCount += 1
             suppressed.removeValue(forKey: sessionId)
             settleRetries.removeValue(forKey: sessionId)
@@ -335,7 +326,7 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
         } catch {
             let failure = Self.failure(
                 sessionId: sessionId, error: error, attemptedAt: clock())
-            suppressed[sessionId] = signal.written
+            suppressed[sessionId] = key
             lastFailure = failure
             NotificationCenter.default.post(
                 name: GatherEventCenter.c1AutoReloadFailed, object: sessionId)
@@ -345,13 +336,27 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
 
     // MARK: 手动路径
 
-    private func performManualReload(sessionId: String) async -> C1RoundTripOutcome {
+    private func runReload(sessionId: String, batch: DeliveryBatch?) async throws {
+        try Task.checkCancellation()
+        guard !isClosed else { throw CancellationError() }
+        if let batch {
+            guard sessionId == batch.sessionId, batch.requiresReload, batch.reloadable,
+                  let bridge = bridge as? any C1BatchReloadingBridge else {
+                throw CaptureOneBridgeError.scriptFailed("Reload the current delivery batch.")
+            }
+            try await bridge.reloadMetadata(sessionId: sessionId, batch: batch)
+        } else {
+            try await bridge.reloadMetadata(sessionId: sessionId)
+        }
+    }
+
+    private func performManualReload(sessionId: String, batch: DeliveryBatch?) async -> C1RoundTripOutcome {
         let status = await bridge.preflight()
         guard status.reachable, status.appRunning, status.documentOpen else {
             return .skipped(.preflightUnavailable)
         }
         do {
-            try await bridge.reloadMetadata(sessionId: sessionId)
+            try await runReload(sessionId: sessionId, batch: batch)
             reloadCount += 1
             suppressed.removeValue(forKey: sessionId)
             settleRetries.removeValue(forKey: sessionId)
@@ -378,11 +383,11 @@ public final class C1RoundTripCoordinator: C1RoundTripReloading {
     ) async throws -> Value {
         try Task.checkCancellation()
         let previous = lastOperation
-        let generation = operationGeneration
+        guard !isClosed else { throw CancellationError() }
         let task = Task<Value, Error> { @MainActor in
             await previous?.value
             try Task.checkCancellation()
-            guard generation == self.operationGeneration else { throw CancellationError() }
+            guard !self.isClosed else { throw CancellationError() }
             return try await operation()
         }
         lastOperation = Task { @MainActor in _ = await task.result }

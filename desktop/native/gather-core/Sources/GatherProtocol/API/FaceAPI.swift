@@ -29,7 +29,7 @@ public protocol FaceAPI: Sendable {
     func unbind(_ input: Confirmed<FaceUnbindInput>) async throws -> FkwUnbindResult
     func preview(_ input: FacePreviewInput) async throws -> WritebackPreview
     func writeback(_ input: Confirmed<FaceWritebackInput>) async throws -> WritebackResult
-    func confirmSync(_ sessionId: String) async throws -> Bool
+    func confirmSync(_ sessionId: String, batch: DeliveryBatch) async throws -> Bool
     func cleanup(_ input: Confirmed<SessionReference>) async throws -> CleanupResult
     func modelsStatus() async throws -> FaceModelsStatus
 

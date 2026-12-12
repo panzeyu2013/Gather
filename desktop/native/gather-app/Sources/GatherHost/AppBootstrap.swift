@@ -1,18 +1,3 @@
-// desktop/native/gather-app/Sources/GatherHost/AppBootstrap.swift
-// Cut 3 / 3b-1：宿主启动装配（从 GatherApp.swift 抽出）。
-//
-// 职责边界（只做装配与生命周期，不含页面/业务逻辑）：
-// - 应用数据目录与库文件权限 → Database.open（SchemaCurrent）→ AppComposition.make；
-// - AppServices.live 十六域装配；AppRuntime.start() / shutdown() 生命周期；
-// - 冷启动语言、jobs:progress 事件总线、原生 embedding 一次性迁移；
-// - 页面 provider、CaptureOneBridge 与 AppDelegate 回调接线；
-// - 把窗口/场景渲染所需状态一次性发布为 `scene`，SwiftUI 只读、不持有服务。
-//
-// 不改变 AppComposition/AppRuntime 的 API：组合根仍唯一由 AppComposition.make
-// 构造，运行时仍是 composition.runtime，不存在第二套 db/JobService/executor。
-//
-// 可测入口：`startup(delegate:applicationSupportDirectory:)` / `shutdown()` 均为
-// internal，且 `applicationSupportDirectory` 可指向临时目录（nil = 生产路径）。
 import Dispatch
 import Foundation
 import GatherProtocol
@@ -88,6 +73,7 @@ package final class AppBootstrap {
         /// Cut 3 / 3b-3（E-17）：宿主 Settings 场景显式注入 C1 桥（协议面），
         /// 页面不再自建 CaptureOneBridge。
         package let captureOneBridge: any CaptureOneBridging
+        let c1RoundTrip: C1RoundTripCoordinator
         /// Cut 4 / 4a-2a-1 装配、4a-2a-2 起使用：壳层依赖包（§4.6）。
         /// GatherApp 以 `RootView(deps: scene.rootDeps, …)` 注入，RootView 不再
         /// 持有 AppServices/provider。
@@ -101,6 +87,7 @@ package final class AppBootstrap {
         package let languageStore: LanguageStore
         package let commandCenter: AppCommandCenter
         /// B0：取消尚未 swap 的恢复（设置页“待完成恢复”区）。
+        let pendingMove: String?
         package let cancelPendingRestore: () async -> Bool
     }
 
@@ -113,12 +100,12 @@ package final class AppBootstrap {
 
     /// 场景状态；nil = 未就绪（初始化中或失败）。
     package private(set) var scene: SceneState?
-    /// 关闭一次性提示（目前只有「旧库已归档」）。
+    /// 关闭一次性提示。
     package func dismissNotice() { noticeMessage = nil }
 
     /// 失败态文案（经 APIErrorPresentation 统一转换）；nil = 未失败。
     package private(set) var errorMessage: String?
-    /// 一次性提示（非错误）：目前只有「旧库已归档并重建」。可关闭，不阻断使用。
+    /// 旧库归档及待核对搬迁提示。
     package private(set) var noticeMessage: String?
 
     /// 启动重入保护（不参与场景刷新）。
@@ -177,6 +164,11 @@ package final class AppBootstrap {
                     archived.backup,
                     archived.previousVersion.map(String.init) ?? "?")
             }
+            if let pending = state.pendingMove {
+                let warning = languageStore.l10n.format(
+                    "照片搬迁未完成，已暂停新的搬迁和后台清理。请连接原磁盘并重启。若仍有提示，请核对记录 %@ 和原始文件。", pending)
+                noticeMessage = [noticeMessage, warning].compactMap { $0 }.joined(separator: "\n")
+            }
             // B0：按 backup_auto 启停调度器（off 时 startScheduler 自身 no-op）。
             await maintenance.startScheduler()
             // ADR-023 + B0：退出前优雅停机 —— 停自动备份调度器、等备份收尾、排空写回、关库。
@@ -225,6 +217,7 @@ package final class AppBootstrap {
     /// 启动未完成/失败时为 no-op（与拆分前「Delegate 回调未挂载」语义一致）。
     package func shutdown() async {
         // Wave4c / task-48：先停 pending 重放（避免停机后仍尝试写库），再清 UI 计数。
+        await scene?.c1RoundTrip.stopAndDrain()
         await c1PendingReplay?.shutdown()
         c1PendingReplay = nil
         C1PendingJudgementStore.shared.onRetry = nil
@@ -273,6 +266,10 @@ package final class AppBootstrap {
 
         let dbOpenStartedAt = startupTicks()
         let database = try await makeDatabase(dbURL: env.dbURL, didRestore: restored.didRestore)
+        // 扫描、写回和清理启动前，先用当前数据库确认上次搬迁的提交方向。
+        let pendingMove = await Task.detached(priority: .userInitiated) {
+            PhotoFileOpsService.recoverMoves(photoRepo: PhotoRepo(connection: database.connection))
+        }.value
         phaseTimings.record(StartupPhase.dbOpen.rawValue, since: dbOpenStartedAt)
 
         let compositionStartedAt = startupTicks()
@@ -293,7 +290,7 @@ package final class AppBootstrap {
         _ = try await runtimeStartTask.value
         phaseTimings.record(StartupPhase.runtimeStart.rawValue, since: runtimeStartStartedAt)
         // P1：后台维护（元数据备份 GC + 关键词回填），不阻塞启动。
-        scheduleBackgroundMaintenance(composition: composition)
+        if pendingMove == nil { scheduleBackgroundMaintenance(composition: composition) }
         // UI 对齐（§十一 11.9-1）：jobs:progress 事件总线接线。
         GatherEventCenter.shared.wire(jobEvents: runtime.jobService)
         // 一次性 migration（每个 DB 只跑一次；marker 命中时立即返回，≈0ms）。
@@ -361,10 +358,12 @@ package final class AppBootstrap {
             SceneState(
                 appServices: appServices,
                 captureOneBridge: captureOneBridge,
+                c1RoundTrip: wiring.c1RoundTrip,
                 rootDeps: rootDeps,
                 sessionStore: sessionStore,
                 languageStore: languageStore,
                 commandCenter: commandCenter,
+                pendingMove: pendingMove,
                 cancelPendingRestore: {
                     do {
                         try await composition.maintenanceService.cancelPendingRestore()

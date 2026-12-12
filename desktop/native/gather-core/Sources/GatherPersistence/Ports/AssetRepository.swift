@@ -11,8 +11,8 @@ public protocol AssetRepository {
         fileMtimeMs: Double,
         fileIdentity: String
     ) throws -> RelinkMovedFileResult?
-    /// SessionService：删除会话后，把无会话引用的资产标 orphan。
-    func markOrphanedAssets() throws
+    /// 显式导入在事务外取得文件信息，返回的闭包只写数据库。
+    func prepareBackfill(filepaths: [String], existingSession: String?) throws -> (String) throws -> Void
     /// metadata.scan（#3）：会话导入后复核 RAW/JPEG 配对候选，返回配对成对数。
     /// 返回 Int64 与仓储一致（relink 计数口径）。
     @discardableResult

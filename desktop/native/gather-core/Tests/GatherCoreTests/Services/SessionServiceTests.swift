@@ -394,3 +394,185 @@ struct SessionServiceErrorCodeTests {
         #expect(try sessionRepo.getIndexSeq(id: session.id) == 1)
     }
 }
+
+@Suite("显式导入事务与扫描恢复")
+struct SessionImportTransactionTests {
+    private func service(
+        _ db: DBConnection,
+        dimensions: @escaping (String) throws -> (Int, Int) = { _ in (100, 80) }
+    ) -> SessionService {
+        SessionService(
+            sessionRepo: SessionRepo(connection: db), photoRepo: PhotoRepo(connection: db),
+            faceRepo: FaceRepo(connection: db), connection: db, dimensionsProvider: dimensions,
+            assetRepo: AssetRepo(connection: db))
+    }
+
+    @Test("任一落库阶段失败都不留下会话、资产、索引游标或任务", arguments: [
+        "INSERT ON photos", "INSERT ON asset_files", "INSERT ON sidecar_binding_files",
+        "UPDATE OF photo_count ON sessions", "UPDATE OF index_seq ON sessions",
+        "UPDATE OF status ON sessions", "INSERT ON analysis_jobs",
+    ])
+    func createRollsBack(stage: String) throws {
+        let db = try makeTestDB()
+        try db.exec("""
+            CREATE TRIGGER reject_import BEFORE \(stage)
+            BEGIN SELECT RAISE(ABORT, 'forced import failure'); END;
+            """)
+        let request = try SessionCreateInput(name: "shoot", filepaths: ["/tmp/import/a.jpg"])
+        let scheduler = JobService(repo: AnalysisJobRepo(connection: db))
+        do {
+            _ = try service(db).createWorkspace(request, scheduler: scheduler)
+            Issue.record("应在指定阶段失败")
+        } catch DBError.message(let message) {
+            #expect(message.contains("forced import failure"))
+        }
+        for table in ["sessions", "photos", "asset_files", "assets", "asset_backfill_state",
+                      "asset_members", "session_assets", "sidecar_bindings", "analysis_jobs"] {
+            #expect(try rowCount(db, "SELECT COUNT(*) FROM \(table)") == 0, "残留数据表 \(table)")
+        }
+    }
+
+    @Test("追加失败保留原有照片、资产和分析版本")
+    func appendRollsBack() throws {
+        let db = try makeTestDB()
+        let service = service(db)
+        let session = try service.createSession(name: "shoot", source: "manual")
+        _ = try service.addPhotos(sessionId: session.id, filepaths: ["/tmp/a.jpg"], source: "manual")
+        let sessions = SessionRepo(connection: db)
+        let before = try sessions.get(id: session.id)
+        try db.exec("""
+            CREATE TRIGGER reject_seq BEFORE UPDATE OF index_seq ON sessions
+            BEGIN SELECT RAISE(ABORT, 'index failure'); END;
+            """)
+        #expect(throws: DBError.self) {
+            _ = try service.addPhotos(sessionId: session.id, filepaths: ["/tmp/b.jpg"], source: "manual")
+        }
+        #expect(try sessions.get(id: session.id) == before)
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM photos") == 1)
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM asset_files") == 1)
+        #expect(try rowCount(db, "SELECT migrated_photos FROM asset_backfill_state") == 1)
+    }
+
+    @Test("探测时可独立开事务，取消探测不建空工作区")
+    func cancellableProbe() throws {
+        let db = try makeTestDB()
+        let service = service(db) { _ in
+            try db.exec("BEGIN IMMEDIATE; ROLLBACK;")
+            #expect(try rowCount(db, "SELECT COUNT(*) FROM sessions") == 0)
+            throw CancellationError()
+        }
+        let request = try SessionCreateInput(name: "shoot", filepaths: ["/tmp/a.jpg"])
+        let scheduler = JobService(repo: AnalysisJobRepo(connection: db))
+        #expect(throws: CancellationError.self) {
+            _ = try service.createWorkspace(request, scheduler: scheduler)
+        }
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM sessions") == 0)
+        #expect(try scheduler.list().isEmpty)
+    }
+
+    @Test("文件移位后，另一工作区的重连跟随本次导入一起提交或回滚")
+    func relinkOnlyCommitsWithImport() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let db = try makeTestDB()
+        let service = service(db)
+        let jobs = JobService(repo: AnalysisJobRepo(connection: db))
+        let old = try writeTempFile(in: dir, name: "before.jpg")
+        let first = try service.createWorkspace(
+            SessionCreateInput(name: "first", filepaths: [old]), scheduler: jobs)
+        let moved = dir + "/after.jpg"
+        try FileManager.default.moveItem(atPath: old, toPath: moved)
+        let request = try SessionCreateInput(name: "second", filepaths: [moved])
+        func originalLink() throws -> String? {
+            try db.prepare("SELECT filepath FROM photos WHERE session_id = ?")
+                .get([.text(first.session.id)])?[0].textValue
+        }
+        try db.exec("""
+            CREATE TRIGGER reject_scan BEFORE INSERT ON analysis_jobs
+            BEGIN SELECT RAISE(ABORT, 'queue failure'); END;
+            """)
+        #expect(throws: DBError.self) { _ = try service.createWorkspace(request, scheduler: jobs) }
+        #expect(try originalLink() == ScanPath.canonical(old))
+        #expect(try jobs.list().count == 1)
+        try db.exec("DROP TRIGGER reject_scan")
+        _ = try service.createWorkspace(request, scheduler: jobs)
+        #expect(try originalLink() == ScanPath.canonical(moved))
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM asset_files") == 1)
+        #expect(try jobs.list().count == 2)
+    }
+
+    @Test("已启动调度器只看到完整的会话和扫描范围")
+    func liveSchedulerReadsCommittedImport() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let path = dir + "/catalog.db"
+        let db = try DBConnection(path: path)
+        defer { db.close() }
+        try db.exec(SchemaCurrent.ddl)
+        let jobs = JobService(repo: AnalysisJobRepo(connection: db))
+        let file = try writeTempFile(in: dir, name: "IMG.jpg")
+        jobs.registerExecutor(type: .metadataScan) { job, _ async throws in
+            let reader = try DBConnection(path: path, readOnly: true)
+            defer { reader.close() }
+            #expect(try MetadataScanScope(checkpoint: job.checkpoint) == .paths([ScanPath.canonical(file)]))
+            return try rowCount(reader, """
+                SELECT COUNT(*) FROM sessions s JOIN photos p ON p.session_id = s.id
+                WHERE s.id = ? AND s.photo_count = 1 AND s.index_seq = 1 AND p.asset_file_id IS NOT NULL
+                """, [.text(job.scopeId)])
+        }
+        jobs.start()
+        do {
+            _ = try service(db).createWorkspace(
+                SessionCreateInput(name: "live", filepaths: [file]), scheduler: jobs)
+            let job = try #require(try jobs.list().first)
+            let count: Int? = try await jobs.waitForResult(jobId: job.id, timeoutMs: 5000)
+            #expect(count == 1)
+        } catch {
+            await jobs.stop()
+            throw error
+        }
+        await jobs.stop()
+    }
+
+    @Test("重启后仅恢复一次已提交的窄扫描，保留原始范围", arguments: [false, true])
+    func resumesCommittedImport(interrupted: Bool) async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let path = dir + "/catalog.db"
+        let db = try DBConnection(path: path)
+        try db.exec(SchemaCurrent.ddl)
+        let file = try writeTempFile(in: dir, name: "IMG.CR3")
+        let request = try SessionCreateInput(name: "shoot", filepaths: [file, dir + "/./IMG.CR3"])
+        let repo = AnalysisJobRepo(connection: db)
+        let created = try service(db).createWorkspace(request, scheduler: JobService(repo: repo))
+        #expect(created.added == 1)
+        #expect(created.session.photoCount == 1)
+        #expect(created.session.sourcePath.isEmpty)
+        let queued = try #require(try repo.list().first)
+        #expect(queued.status == .queued)
+        if interrupted {
+            #expect(try repo.claim(id: queued.id, leaseOwner: "previous"))
+            #expect(try repo.interrupt(id: queued.id, leaseOwner: "previous"))
+        }
+        db.close()
+
+        let restored = try DBConnection(path: path, readPoolSize: 1)
+        defer { restored.close() }
+        let jobs = JobService(repo: AnalysisJobRepo(connection: restored))
+        jobs.registerExecutor(type: .metadataScan) { job, _ async throws in
+            #expect(job.id == queued.id)
+            #expect(job.scopeId == created.session.id)
+            #expect(try MetadataScanScope(checkpoint: job.checkpoint) == .paths([ScanPath.canonical(file)]))
+            #expect(try rowCount(restored, "SELECT COUNT(*) FROM photos WHERE asset_file_id IS NOT NULL") == 1)
+            return job.scopeId
+        }
+        jobs.start()
+        let finished = try await waitUntilCondition {
+            try jobs.jobSnapshot(id: queued.id)?.status.isTerminal == true
+        }
+        await jobs.stop()
+        #expect(finished)
+        #expect(try jobs.list().map(\.status) == [.succeeded])
+        #expect(try SessionRepo(connection: restored).getIndexSeq(id: created.session.id) == 1)
+    }
+}

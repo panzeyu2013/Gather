@@ -123,7 +123,8 @@ public final class KeywordIndexSync: Sendable {
         }
         var indexed = 0
         for row in batch {
-            // try Task.checkCancellation 由调用方（后台 job）在批间做；这里逐张事务。
+            // 每张照片独立提交，取消后下次启动只处理剩下的行。
+            try Task.checkCancellation()
             let summary = try sync(
                 photoId: row.photoId,
                 keywords: Self.parseKeywords(row.keywordsJSON),

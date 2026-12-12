@@ -131,10 +131,16 @@ public struct MetadataDeliveryService: Sendable {
     /// 同一交付上时只算一次，绝不把 delivery 与 item 相加。
     public func state(sessionId: String) throws -> MetadataDeliveryState {
         let id = try requireSession(sessionId)
-        var state = MetadataDeliveryState()
-        // 读取失败时保持门禁未知，不能把没有读到的回执当作已经确认。
-        state.requiresReloadAck = try coordinator.isAwaitingReloadAck(sessionId: id)
-        for row in try deliveryRows(sessionId: id) {
+        // 交付版本、回执和行投影同取一个快照。文件属性在释放数据库连接后读取，每个路径只查一次。
+        let (batch, ack, rows, backups) = try coordinator.reloads.read(
+            sessionId: id, automatic: coordinator.reloadAckGateEnabled
+        ) { batch, ack in
+            try (batch, ack, deliveryRows(sessionId: id), lifecycle.backupPaths(sessionId: id))
+        }
+        var state = MetadataDeliveryState(
+            requiresReloadAck: batch.requiresReload && ack?.isEmpty != false, batch: batch)
+        let sizes = Dictionary(uniqueKeysWithValues: Set(backups).map { ($0, Self.fileSize($0)) })
+        for row in rows {
             switch row.status {
             case .pending: state.pending += 1
             case .writing, .clean:
@@ -153,25 +159,22 @@ public struct MetadataDeliveryService: Sendable {
                 xmpPath: row.xmpPath,
                 status: row.status.rawValue,
                 modules: row.modules,
-                backupBytes: Int(Self.fileSize(row.backupPath)),
+                backupBytes: Int(sizes[row.backupPath] ?? Self.fileSize(row.backupPath)),
                 updatedAt: row.updatedAt
             ))
         }
-        let backups = try backupTotals(sessionId: id)
         state.backupCount = backups.count
-        state.backupBytes = backups.bytes
+        state.backupBytes = backups.reduce(0) { $0 + (sizes[$1] ?? 0) }
         return state
     }
 
     // MARK: - 确认
 
-    /// 确认同步（.metadata + .template 各一次；第二次幂等）。
-    public func confirmSync(sessionId: String) throws -> MetadataDeliveryState {
+    /// 同一事务确认 .metadata 和 .template。
+    public func confirmSync(sessionId: String, batch: DeliveryBatch? = nil) throws -> MetadataDeliveryState {
         let id = try requireSession(sessionId)
         do {
-            for module in Self.modules {
-                _ = try coordinator.confirm(sessionId: id, module: module)
-            }
+            _ = try coordinator.confirm(sessionId: id, modules: Self.modules, batch: batch)
         } catch let error as DeliveryCoordinatorError {
             throw Self.mapGate(error)
         }
@@ -179,12 +182,12 @@ public struct MetadataDeliveryService: Sendable {
     }
 
     /// 确认同步；若 metadata_sync_auto_finalize=1，再走一次 module finalize。
-    public func confirmAndMaybeFinalize(sessionId: String) async throws -> MetadataDeliveryState {
-        _ = try confirmSync(sessionId: sessionId)
-        if settings.bool(.metadataSyncAutoFinalize) {
-            _ = try await finalizeSync(sessionId: sessionId)
-        }
-        return try state(sessionId: try requireSession(sessionId))
+    public func confirmAndMaybeFinalize(
+        sessionId: String, batch: DeliveryBatch? = nil
+    ) async throws -> MetadataDeliveryState {
+        let confirmed = try confirmSync(sessionId: sessionId, batch: batch)
+        guard settings.bool(.metadataSyncAutoFinalize) else { return confirmed }
+        return try await finalizeSync(sessionId: sessionId, batch: batch ?? confirmed.batch).state
     }
 
     /// 写盘成功后的自动确认（§3.1.2）。
@@ -216,35 +219,19 @@ public struct MetadataDeliveryService: Sendable {
             // C1 还显示旧值：保持 written，reload 成功后的下一次同步动作再确认。
             return .deferredToReloadAck
         }
-        var links = 0
-        var deliveries = 0
-        var items = 0
-        for module in modules {
-            do {
-                let summary = try coordinator.confirm(sessionId: id, module: module)
-                links += summary.confirmedLinks
-                deliveries += summary.deliveriesSynced
-                items += summary.itemsSynced
-            } catch let error as DeliveryCoordinatorError {
-                // 未确认的项（failed/conflict）或并发状态变化：写盘结果不变，
-                // 只是这一轮没能推进到 synced。逐条进日志，返回值让调用方可见。
-                GatherLogger.log(
-                    "metadata auto-confirm skipped module=\(module.rawValue) "
-                        + "session=\(Self.sessionToken(id)) reason=\(error.code)",
-                    level: .warn)
-                return .failed(error.code)
-            } catch {
-                GatherLogger.log(
-                    "metadata auto-confirm failed module=\(module.rawValue) "
-                        + "session=\(Self.sessionToken(id)) reason=\(String(describing: error))",
-                    level: .warn)
-                return .failed(String(describing: error))
+        do {
+            guard !modules.isEmpty else { return .nothingToDo }
+            let summary = try coordinator.confirm(sessionId: id, modules: modules, batch: nil)
+            if summary.confirmedLinks + summary.deliveriesSynced + summary.itemsSynced == 0 {
+                return .nothingToDo
             }
+            return .confirmed(links: summary.confirmedLinks, deliveries: summary.deliveriesSynced, items: summary.itemsSynced)
+        } catch {
+            // 写盘已完成，保留原结果。任何模块的门禁失败均需提示用户处理。
+            let reason = (error as? DeliveryCoordinatorError)?.code ?? String(describing: error)
+            GatherLogger.log("metadata auto-confirm failed session=\(Self.sessionToken(id)) reason=\(reason)", level: .warn)
+            return .failed(reason)
         }
-        if links + deliveries + items == 0 {
-            return .nothingToDo
-        }
-        return .confirmed(links: links, deliveries: deliveries, items: items)
     }
 
     // MARK: - 结束（module 作用域 drop）
@@ -255,40 +242,23 @@ public struct MetadataDeliveryService: Sendable {
     /// - C1 门禁生效且本会话未 ack → XMP_CONFIRM_REQUIRES_SYNC（备份是唯一还原点）；
     /// - 本模块仍有未确认 item → 计入 skipped，notice 里带 XMP_CONFIRM_INCOMPLETE
     ///   （单个文件的未确认不阻塞其它文件结束；"先确认再结束"由 UI 提示）。
-    public func finalizeSync(sessionId: String) async throws -> MetadataFinalizeOutcome {
+    public func finalizeSync(sessionId: String, batch: DeliveryBatch? = nil) async throws -> MetadataFinalizeOutcome {
         let id = try requireSession(sessionId)
-        let awaitingAck: Bool
-        do {
-            awaitingAck = try coordinator.isAwaitingReloadAck(sessionId: id)
-        } catch {
-            throw MetadataDeliveryError.invalidParameter(String(describing: error))
-        }
-        if awaitingAck {
-            throw MetadataDeliveryError.reloadNotAcknowledged
-        }
         var deleted = 0
         var retained = 0
         var skipped = 0
         var errors: [String] = []
-        for module in Self.modules {
-            do {
-                let summary = try await coordinator.finalize(sessionId: id, module: module)
+        do {
+            let summaries = try await coordinator.finalizeMetadata(
+                sessionId: id, modules: Self.modules, batch: batch)
+            for summary in summaries {
                 deleted += summary.deletedCount
                 retained += summary.retainedCount
                 skipped += summary.skippedCount
                 errors.append(contentsOf: summary.errors)
-            } catch let error as DeliveryCoordinatorError {
-                switch error {
-                case .reloadNotAcknowledged:
-                    throw MetadataDeliveryError.reloadNotAcknowledged
-                case .confirmIncomplete(let blockers):
-                    throw MetadataDeliveryError.confirmIncomplete(blockers)
-                case .invalidArgument(let message):
-                    throw MetadataDeliveryError.invalidParameter(message)
-                default:
-                    errors.append(error.description)
-                }
             }
+        } catch let error as DeliveryCoordinatorError {
+            throw Self.mapGate(error)
         }
         var state = try state(sessionId: id)
         // "先确认再结束"：仍有已写盘未确认的行时，finalize 按设计不动它们
@@ -385,41 +355,6 @@ public struct MetadataDeliveryService: Sendable {
         } catch {
             return 0
         }
-    }
-
-    private struct BackupTotals {
-        var count = 0
-        var bytes: Int64 = 0
-        var oldest: Date?
-
-        mutating func add(path: String) {
-            count += 1
-            let attributes: [FileAttributeKey: Any]?
-            do {
-                attributes = try FileManager.default.attributesOfItem(atPath: path)
-            } catch {
-                // 备份已消失（GC/手工清理）不是错误：仍计数，字节按 0 计。
-                attributes = nil
-            }
-            if let size = attributes?[.size] as? NSNumber {
-                bytes += size.int64Value
-            }
-            if let modified = attributes?[.modificationDate] as? Date {
-                if let current = oldest {
-                    if modified < current { oldest = modified }
-                } else {
-                    oldest = modified
-                }
-            }
-        }
-    }
-
-    private func backupTotals(sessionId: String?) throws -> BackupTotals {
-        var totals = BackupTotals()
-        for path in try lifecycle.backupPaths(sessionId: sessionId) {
-            totals.add(path: path)
-        }
-        return totals
     }
 
     // MARK: - 内部：校验与映射

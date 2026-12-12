@@ -119,9 +119,12 @@ public final class CullingViewModel: SessionPageModel {
     /// 同步状态/辅助查询（groups/sync_status/history/conflicts）失败时记录，
     /// 用于 UI 提示"同步状态加载失败"（业务查询失败不阻断主列表）。
     public internal(set) var lastSyncError: CommandError?
-    /// 生产环境复用交付服务的实时门禁。未安装 C1 时允许确认，仍保留真实回执状态。
+    /// 以交付快照为准。兼容没有工作区目标的旧状态。
     @ObservationIgnored package var reloadAckGateEnabled: @MainActor () -> Bool = { true }
-    var needsReloadAck: Bool { !reloadAcked && reloadAckGateEnabled() }
+    private(set) var deliveryBatch: DeliveryBatch?
+    private(set) var changingDeliveryTarget = false
+    var requiresReload: Bool { deliveryBatch?.requiresReload ?? reloadAckGateEnabled() }
+    var needsReloadAck: Bool { !reloadAcked && requiresReload }
     public internal(set) var reloadAcked = false
     public var filterState = FilterState()
 
@@ -443,8 +446,6 @@ public final class CullingViewModel: SessionPageModel {
     @ObservationIgnored var conflictRefreshGeneration = 0
     /// refreshSyncStatus 的 latest-wins 代数（事件风暴下只落最后一次）。
     private(set) var syncStatusRequestID = 0
-    /// 上次已通知自动 reload 的 written 计数（避免每次刷新重复触发同一批）。
-    private var lastAutoReloadWritten: Int?
     @ObservationIgnored var refreshTask: Task<Void, Never>?
     @ObservationIgnored var conflictsTask: Task<Void, Never>?
 
@@ -568,7 +569,7 @@ public final class CullingViewModel: SessionPageModel {
             acked: !needsReloadAck)
     }
 
-    public var canLoadMetadata: Bool { reloadAckGateEnabled() && syncControls.canLoadMetadata }
+    public var canLoadMetadata: Bool { requiresReload && syncControls.canLoadMetadata }
     public var canConfirmSync: Bool { syncControls.canConfirmSync }
     public var canCleanup: Bool { syncControls.canCleanup }
     // Cut 4 / 4a-3b-1：删除 VM 内的文案漏斗（`Self.message(for:)`）——
@@ -691,7 +692,24 @@ public final class CullingViewModel: SessionPageModel {
     /// 已记过的质量失败诊断（去重；超过上限清空，避免无限增长）。
     private var loggedQualityDiagnostics: Set<String> = []
 
+    func setDeliveryTarget(_ target: DeliveryBatch.Target) async {
+        do {
+            try await changeDeliveryTarget(target)
+            errorMessage = nil
+        } catch { errorMessage = CommandError(error) }
+    }
+
+    func changeDeliveryTarget(_ target: DeliveryBatch.Target) async throws {
+        guard !isShutdown, !changingDeliveryTarget else { return }
+        changingDeliveryTarget = true
+        defer { changingDeliveryTarget = false }
+        try await cullingAPI.setDeliveryTarget(target, sessionId: sessionId)
+        GatherEventCenter.shared.postC1SyncStatusChange(sessionId: sessionId)
+        await refreshSyncStatus()
+    }
+
     func applySyncSnapshot(_ status: CullingSyncStatus?) {
+        deliveryBatch = status?.batch
         applySyncStatus(status?.summary)
         reloadAcked = status?.reloadAckedAt?.isEmpty == false
     }
@@ -733,14 +751,6 @@ public final class CullingViewModel: SessionPageModel {
             let status = try await cullingAPI.syncStatus(sessionId)
             guard requestID == syncStatusRequestID else { return }
             applySyncSnapshot(status)
-            // P1：写回批次收敛后交给自动 reload 协调器（debounce/串行/抑制在协调器内）。
-            // 重载成功广播回执时归零，避免回执触发新重载，也允许等量的新写入。
-            let written = needsReloadAck ? status.summary.written : 0
-            if written > 0, written != lastAutoReloadWritten,
-               let roundTrip = captureOne as? any C1RoundTripReloading {
-                roundTrip.noteDeliveryStateChanged(sessionId: sessionId)
-            }
-            lastAutoReloadWritten = written
         } catch {
             guard requestID == syncStatusRequestID else { return }
             applySyncSnapshot(nil)

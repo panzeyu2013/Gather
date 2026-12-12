@@ -268,10 +268,10 @@ public final class LiveSimilarityAPI: SimilarityAPI, @unchecked Sendable {
         }
     }
 
-    public func confirmSync(_ sessionId: String) async throws -> Bool {
+    public func confirmSync(_ sessionId: String, batch: DeliveryBatch) async throws -> Bool {
         let id = try LiveAPIInput.requireSessionId(sessionId)
         return try await mapAsync {
-            _ = try await similarityService.confirmSync(sessionId: id)
+            _ = try await similarityService.confirmSync(sessionId: id, batch: batch)
             return true
         }
     }
@@ -287,8 +287,9 @@ public final class LiveSimilarityAPI: SimilarityAPI, @unchecked Sendable {
 
     public func cleanup(_ input: Confirmed<SessionReference>) async throws -> CleanupResult {
         let sessionId = input.value.sessionId
+        let batch = try LiveAPIInput.requireBatch(input.value.batch)
         return try await mapAsync {
-            try await similarityService.cleanup(sessionId: sessionId)
+            try await similarityService.cleanup(sessionId: sessionId, batch: batch)
         }
     }
 

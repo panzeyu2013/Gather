@@ -442,7 +442,6 @@ public struct PhotoFileOpsService: Sendable {
         var outcome = GroupOutcome()
         guard !group.isEmpty else { return outcome }
         var actions: [PhotoFileAction] = []
-        var replacedBackups: [(backup: String, target: String)] = []
         do {
             let targets = Set(group.map(\.targetPath))
             for transfer in group {
@@ -456,54 +455,33 @@ public struct PhotoFileOpsService: Sendable {
                             field: "target", reason: "目标已有同名照片或侧车，无法安全合并：\(destinationXMP)")
                     }
                 }
-                let directory = (transfer.sourcePath as NSString).deletingLastPathComponent
-                let temp = (directory as NSString).appendingPathComponent(
-                    ".gather-renaming-\(newUUIDString())")
-                try FileManager.default.moveItem(atPath: transfer.sourcePath, toPath: temp)
-                let moveIndex = actions.count
-                actions.append(PhotoFileAction(
-                    source: transfer.sourcePath, target: temp, isCopy: false))
-                if transfer.replaceExisting,
-                   FileManager.default.fileExists(atPath: transfer.targetPath) {
-                    let backup = transfer.targetPath + ".gather-replaced-\(newUUIDString())"
-                    try FileManager.default.moveItem(atPath: transfer.targetPath, toPath: backup)
-                    replacedBackups.append((backup: backup, target: transfer.targetPath))
-                    // 被替换目标的 sidecar 也要一起备份：否则随后的 sidecar 移动会
-                    // 直接撞上既有文件（moveItem 抛错）或覆盖掉它（用户旧元数据）。
-                    if transfer.sidecarAction != .none,
-                       let targetSidecar = files.sidecar(for: transfer.targetPath) {
-                        let sidecarBackup = targetSidecar + ".gather-replaced-\(newUUIDString())"
-                        try FileManager.default.moveItem(
-                            atPath: targetSidecar, toPath: sidecarBackup)
-                        replacedBackups.append((backup: sidecarBackup, target: targetSidecar))
+                if transfer.replaceExisting, FileManager.default.fileExists(atPath: transfer.targetPath) {
+                    actions.append(try .displace(transfer.targetPath))
+                    if transfer.sidecarAction != .none, let sidecar = files.sidecar(for: transfer.targetPath) {
+                        actions.append(try .displace(sidecar))
                     }
                 }
-                try FileManager.default.moveItem(atPath: temp, toPath: transfer.targetPath)
-                actions[moveIndex] = PhotoFileAction(
-                    source: transfer.sourcePath, target: transfer.targetPath, isCopy: false)
-                if transfer.sidecarAction != .none,
-                   let sidecar = files.sidecar(for: transfer.sourcePath) {
-                    let copy = transfer.sidecarAction == .copy
-                    if copy {
-                        try FileManager.default.copyItem(atPath: sidecar, toPath: destinationXMP)
-                    } else {
-                        try FileManager.default.moveItem(atPath: sidecar, toPath: destinationXMP)
-                    }
-                    actions.append(PhotoFileAction(source: sidecar, target: destinationXMP, isCopy: copy))
+                actions.append(try PhotoFileAction(
+                    transfer.sourcePath, transfer.targetPath, photoId: transfer.photoId))
+                if transfer.sidecarAction != .none, let sidecar = files.sidecar(for: transfer.sourcePath) {
+                    actions.append(try PhotoFileAction(
+                        sidecar, destinationXMP, kind: transfer.sidecarAction == .copy ? .copy : .move))
                 }
-                try files.moveBackups(
+                try files.planBackups(
                     from: transfer.sourcePath, to: transfer.targetPath,
                     moveSidecar: !transfer.sharesSidecar, manager: .default, actions: &actions)
             }
             // 同组数据库变更只提交一次。文件 IO 全部在事务外，失败时无需反向改写已提交行。
-            try transactions.transaction {
-                for transfer in group {
-                    if let relocate {
-                        try relocate(transfer.photoId, transfer.sourcePath,
-                                     transfer.targetPath, transfer.sharesSidecar)
-                    } else {
-                        try photoRepo.updateFilepath(
-                            photoId: transfer.photoId, filepath: transfer.targetPath)
+            try PhotoMoveJournal.execute(actions, repo: photoRepo) {
+                try transactions.transaction {
+                    for transfer in group {
+                        if let relocate {
+                            try relocate(transfer.photoId, transfer.sourcePath,
+                                         transfer.targetPath, transfer.sharesSidecar)
+                        } else {
+                            try photoRepo.updateFilepath(
+                                photoId: transfer.photoId, filepath: transfer.targetPath)
+                        }
                     }
                 }
             }
@@ -511,40 +489,8 @@ public struct PhotoFileOpsService: Sendable {
                 outcome.renamed += 1
                 outcome.newPaths[transfer.photoId] = transfer.targetPath
             }
-            for entry in replacedBackups where FileManager.default.fileExists(atPath: entry.backup) {
-                do { try FileManager.default.removeItem(atPath: entry.backup) } catch {
-                    GatherLogger.log(
-                        "file ops: remove replaced backup failed: \(error)", level: .warn)
-                }
-            }
         } catch {
-            var rollbackErrors: [String] = []
-            // 1) 先撤文件（后进先出）
-            for action in actions.reversed() {
-                guard FileManager.default.fileExists(atPath: action.target) else { continue }
-                do {
-                    if action.isCopy {
-                        try FileManager.default.removeItem(atPath: action.target)
-                    } else {
-                        try FileManager.default.moveItem(atPath: action.target, toPath: action.source)
-                    }
-                } catch {
-                    rollbackErrors.append("\(action.target) → \(action.source): \(error)")
-                }
-            }
-            // 2) 再恢复被替换的既有文件
-            for entry in replacedBackups.reversed()
-            where FileManager.default.fileExists(atPath: entry.backup) {
-                do {
-                    try FileManager.default.moveItem(atPath: entry.backup, toPath: entry.target)
-                } catch {
-                    rollbackErrors.append("\(entry.backup) → \(entry.target): \(error)")
-                }
-            }
-            var message = String(describing: error)
-            if !rollbackErrors.isEmpty {
-                message += "；回滚失败（需人工恢复）：" + rollbackErrors.joined(separator: " | ")
-            }
+            let message = String(describing: error)
             outcome.failed = group.map {
                 PhotoFileOpFailure(
                     photoId: $0.photoId, path: $0.sourcePath, message: message)

@@ -218,17 +218,18 @@ public final class LiveFaceAPI: FaceAPI, @unchecked Sendable {
         return Self.toWritebackResult(result)
     }
 
-    public func confirmSync(_ sessionId: String) async throws -> Bool {
+    public func confirmSync(_ sessionId: String, batch: DeliveryBatch) async throws -> Bool {
         let id = try LiveAPIInput.requireSessionId(sessionId)
         return try await mapAsync {
-            try await faceKwService.confirmSync(sessionId: id)
+            try await faceKwService.confirmSync(sessionId: id, batch: batch)
         }
     }
 
     public func cleanup(_ input: Confirmed<SessionReference>) async throws -> CleanupResult {
         let sessionId = input.value.sessionId
+        let batch = try LiveAPIInput.requireBatch(input.value.batch)
         let result = try await mapAsync {
-            try await faceKwService.cleanup(sessionId: sessionId, confirmed: true)
+            try await faceKwService.cleanup(sessionId: sessionId, confirmed: true, batch: batch)
         }
         return CleanupResult(deletedCount: result.deletedCount, errors: result.errors)
     }

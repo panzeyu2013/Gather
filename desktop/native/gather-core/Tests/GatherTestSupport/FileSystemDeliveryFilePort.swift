@@ -11,6 +11,11 @@ import GatherProtocol
 import Foundation
 import GatherPersistence
 import GatherDelivery
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 /// 仅文件系统的 DeliveryFilePort（测试替身；生产 0 引用）。
 public struct FileSystemDeliveryFilePort: DeliveryFilePort {
@@ -32,16 +37,9 @@ public struct FileSystemDeliveryFilePort: DeliveryFilePort {
         //（与 SidecarXMPProvider.install 的覆盖写语义一致）。
         let tempPath = target + ".restore-" + UUID().uuidString.lowercased()
         try FileManager.default.copyItem(atPath: validatedBackup, toPath: tempPath)
-        do {
-            if FileManager.default.fileExists(atPath: target) {
-                _ = try FileManager.default.replaceItemAt(
-                    URL(fileURLWithPath: target),
-                    withItemAt: URL(fileURLWithPath: tempPath)
-                )
-            } else {
-                try FileManager.default.moveItem(atPath: tempPath, toPath: target)
-            }
-        } catch {
+        // 同目录 rename 同时覆盖首次写入与替换，避免先检查目标是否存在的竞态。
+        guard rename(tempPath, target) == 0 else {
+            let error = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             try? FileManager.default.removeItem(atPath: tempPath)
             throw error
         }

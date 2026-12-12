@@ -96,6 +96,12 @@ public final class SessionService {
         source: String = "local",
         truncatedImport: Bool = false
     ) throws -> SessionData {
+        let directory = try validatedDirectory(name: name, sourcePath: sourcePath)
+        return try createSession(
+            name: directory.name, source: source, sourcePath: directory.root, truncatedImport: truncatedImport)
+    }
+
+    private func validatedDirectory(name: String, sourcePath: String) throws -> (name: String, root: String) {
         try requireDirectory(sourcePath)
         let resolved = ScanPath.canonical(sourcePath)
         // 目录作用域的根必须是用户显式选择的目录：文件系统根、当前用户主目录
@@ -106,7 +112,47 @@ public final class SessionService {
         // TS: (name ?? '').trim() —— 空白含换行等，用 whitespacesAndNewlines 对齐。
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let sessionName = trimmedName.isEmpty ? TSPath.basename(resolved) : trimmedName
-        return try createSession(name: sessionName, source: source, sourcePath: resolved, truncatedImport: truncatedImport)
+        return (sessionName, resolved)
+    }
+
+    /// 先完成文件探测，再把工作区及其首个扫描检查点一起提交。进程即使在
+    /// 提交与唤醒之间退出，下次启动的调度器也能直接领取原任务。
+    public func createWorkspace(_ input: SessionCreateInput, scheduler: JobService) throws -> SessionCreateResult {
+        let name: String
+        let root: String
+        let photos: PreparedPhotos?
+        let scope: MetadataScanScope
+        if !input.filepaths.isEmpty {
+            let paths = normalizeImportFilepaths(input.filepaths)
+            name = input.name
+            root = input.sourcePath.map { sanitizeSessionSourcePath(sourcePath: $0, filepaths: paths) } ?? ""
+            photos = try preparePhotos(paths, existingSession: nil)
+            scope = .paths(paths)
+        } else if let path = input.sourcePath, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            (name, root) = try validatedDirectory(name: input.name, sourcePath: path)
+            photos = nil
+            scope = .directory
+        } else {
+            return SessionCreateResult(session: try createSession(
+                name: input.name, source: input.source, truncatedImport: input.truncatedImport))
+        }
+
+        try Task.checkCancellation()
+        let result = try transactions.transaction {
+            let session = try sessionRepo.create(
+                name: name, source: input.source, sourcePath: root, truncatedImport: input.truncatedImport)
+            let added = try photos.map {
+                try persistPhotos($0, sessionId: session.id, draft: true, source: input.source)
+            }
+            _ = try jobRepo.create(.metadataScan(sessionId: session.id, scope: scope))
+            guard let updated = try getSession(session.id) else { throw SessionServiceError.sessionNotFound }
+            try Task.checkCancellation()
+            return SessionCreateResult(
+                session: updated, added: added?.added ?? 0, skipped: added?.skipped ?? 0,
+                failedFiles: added?.failedFiles ?? [])
+        }
+        scheduler.pump()
+        return result
     }
 
     public func listSessions() throws -> [SessionData] {
@@ -169,66 +215,64 @@ public final class SessionService {
         try photoRepo.deleteBySession(sessionId: sessionId)
     }
 
-    /// 批量加照片：分批读尺寸（import_concurrency，钳制 1..32），
-    /// 落库 + 资产回填 + 照片计数 + index_seq 递增（新照片使旧分析失效）。
+    /// 追加照片沿用首批导入的事务边界。探测期间会话可能被删除，提交时重新校验。
     public func addPhotos(sessionId: String, filepaths: [String], source: String) throws -> SessionAddPhotoResult {
-        guard let session = try sessionRepo.get(id: sessionId) else {
-            throw SessionServiceError.sessionNotFound
+        guard try sessionRepo.get(id: sessionId) != nil else { throw SessionServiceError.sessionNotFound }
+        let photos = try preparePhotos(normalizeImportFilepaths(filepaths), existingSession: sessionId)
+        return try transactions.transaction {
+            guard let session = try sessionRepo.get(id: sessionId) else { throw SessionServiceError.sessionNotFound }
+            let result = try persistPhotos(
+                photos, sessionId: sessionId, draft: session.status == "draft", source: source)
+            try Task.checkCancellation()
+            return result
         }
-        // 显式文件集合导入只写照片行，绝不推导/回填 source_path：导入范围
-        // 永远等于用户选择的文件集合（目录作用域只能由 createFromDirectory
-        // 或显式 relink 建立）。
-        let normalized = normalizeImportFilepaths(filepaths)
+    }
 
-        var failedFiles: [String] = []
+    private struct PreparedPhotos {
+        let entries: [PhotoAddInput]
+        let failed: [String]
+        let applyAssets: ((String) throws -> Void)?
+    }
+
+    private func preparePhotos(_ paths: [String], existingSession: String?) throws -> PreparedPhotos {
         var entries: [PhotoAddInput] = []
-
-        // TS: Math.floor(import_concurrency) 再钳制 1..32；NaN 时 TS 批大小为 NaN
-        // → 循环零次执行。Int(NaN/∞) 会 fatalError 崩溃，必须先过滤再转换。
+        var failed: [String] = []
         let configured = settings.double(.importConcurrency)
-        let batchSize: Int
-        if configured.isNaN || configured.isInfinite {
-            batchSize = 0
-        } else {
-            batchSize = max(1, min(32, Int(configured)))
-        }
-        var index = 0
-        while index < normalized.count && batchSize > 0 {
-            let batch = Array(normalized[index..<min(index + batchSize, normalized.count)])
-            index += batchSize
-            for fp in batch {
+        let size = configured.isFinite ? Int(min(32, max(1, configured))) : 8
+        entries.reserveCapacity(paths.count)
+        for start in stride(from: 0, to: paths.count, by: size) {
+            try Task.checkCancellation()
+            for path in paths[start..<min(start + size, paths.count)] {
                 do {
-                    let dims = try dimensionsProvider(fp)
-                    entries.append(PhotoAddInput(filepath: fp, width: dims.width, height: dims.height))
+                    let dims = try dimensionsProvider(path)
+                    entries.append(PhotoAddInput(filepath: path, width: dims.width, height: dims.height))
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
-                    failedFiles.append(fp)
+                    failed.append(path)
                 }
             }
         }
+        let apply = try assetRepo?.prepareBackfill(
+            filepaths: entries.map(\.filepath), existingSession: existingSession)
+        return PreparedPhotos(entries: entries, failed: failed, applyAssets: apply)
+    }
 
-        let result = try photoRepo.addPhotos(sessionId: sessionId, filepaths: entries, source)
-        _ = try assetRepo?.backfillSession(sessionId)
-        // P2：photo_count 是"工作区照片数"（UI/侧栏展示），必须与可见性同口径。
-        // 物理行数会把已移出到 _rejects 的照片也算进来，侧栏数字永远不回落。
-        let totalCount = try photoRepo.countVisibleBySession(sessionId: sessionId)
-        try transactions.transaction {
-            try sessionRepo.updatePhotoCount(id: sessionId, count: totalCount)
-            // 新照片使先前任何分析失效：同一事务内 bump index_seq，
-            // 使最近一次 ok run 过期（1.4.2）。
-            if result.added > 0 {
-                _ = try sessionRepo.bumpIndexSeq(id: sessionId)
-            }
-        }
-        if totalCount > 0 && session.status == "draft" {
+    /// 仅供持有工作区写事务的调用方使用。任何一步抛错都会撤回照片和资产。
+    private func persistPhotos(
+        _ photos: PreparedPhotos, sessionId: String, draft: Bool, source: String
+    ) throws -> SessionAddPhotoResult {
+        try Task.checkCancellation()
+        let result = try photoRepo.addPhotos(sessionId: sessionId, filepaths: photos.entries, source)
+        try photos.applyAssets?(sessionId)
+        let total = try photoRepo.countVisibleBySession(sessionId: sessionId)
+        try sessionRepo.updatePhotoCount(id: sessionId, count: total)
+        if result.added > 0 { _ = try sessionRepo.bumpIndexSeq(id: sessionId) }
+        if total > 0 && draft {
             try sessionRepo.updateStatus(id: sessionId, status: "photos_loaded")
         }
-        // id 是索引器的内部接缝，不外泄到 IPC（shared AddPhotoResult 无此字段）。
         return SessionAddPhotoResult(
-            added: result.added,
-            skipped: result.skipped,
-            total: totalCount,
-            failedFiles: failedFiles
-        )
+            added: result.added, skipped: result.skipped, total: total, failedFiles: photos.failed)
     }
 
     /// Confirm the current session contains the exact output paths before

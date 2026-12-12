@@ -319,38 +319,7 @@ extension IngestService {
     }
 }
 
-struct FileVersion: Codable, Equatable {
-    let device: dev_t
-    let inode: ino_t
-    let size: off_t
-    let modifiedSeconds: Int
-    let modifiedNanoseconds: Int
-    let birthSeconds: Int
-    let birthNanoseconds: Int
-
-    static func existing(at path: String) throws -> FileVersion? {
-        do {
-            return try FileVersion(path)
-        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
-            return nil
-        }
-    }
-
-    init(_ path: String) throws {
-        var info = stat()
-        guard lstat(path, &info) == 0 else { throw fileError(errno, path: path) }
-        guard (info.st_mode & S_IFMT) == S_IFREG else {
-            throw fileError(EINVAL, path: path)
-        }
-        device = info.st_dev
-        inode = info.st_ino
-        size = info.st_size
-        modifiedSeconds = info.st_mtimespec.tv_sec
-        modifiedNanoseconds = info.st_mtimespec.tv_nsec
-        birthSeconds = info.st_birthtimespec.tv_sec
-        birthNanoseconds = info.st_birthtimespec.tv_nsec
-    }
-
+extension FileVersion {
     func requireUnchanged(at path: String) throws {
         guard self == (try? FileVersion(path)) else { throw IngestService.IngestError.fileChanged(path) }
     }
@@ -396,8 +365,4 @@ func renameExclusively(_ source: String, to destination: String) throws {
         }
         throw fileError(failure, path: source)
     }
-}
-
-func fileError(_ error: Int32, path: String) -> NSError {
-    NSError(domain: NSPOSIXErrorDomain, code: Int(error), userInfo: [NSFilePathErrorKey: path])
 }

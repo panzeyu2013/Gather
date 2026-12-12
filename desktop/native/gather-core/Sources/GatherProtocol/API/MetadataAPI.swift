@@ -228,8 +228,10 @@ public struct MetadataCleanupInput: Codable, Equatable, Sendable {
     public var sessionId: String
     /// true = 忽略 C1 reload-ack 门禁（用户显式点“立即清理”）。
     public var ignoreReloadAck: Bool
+    public var batch: DeliveryBatch?
 
-    public init(sessionId: String, ignoreReloadAck: Bool = true) {
+    public init(sessionId: String, ignoreReloadAck: Bool = true, batch: DeliveryBatch? = nil) {
+        self.batch = batch
         self.sessionId = sessionId
         self.ignoreReloadAck = ignoreReloadAck
     }

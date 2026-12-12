@@ -138,7 +138,8 @@ public final class LiveMetadataAPI: MetadataAPI {
         let sessionId = try LiveAPIInput.requireSessionId(input.value.sessionId)
         var policy = MetadataRetentionPolicy.immediate
         policy.ignoreReloadAck = input.value.ignoreReloadAck
-        let result = await retention.run(policy: policy, sessionId: sessionId)
+        let batch = try LiveAPIInput.requireBatch(input.value.batch)
+        let result = await retention.run(policy: policy, sessionId: sessionId, batch: batch)
         return MetadataCleanupSummary(
             deleted: result.deletedDeliveries,
             retained: result.retainedDeliveries,
@@ -163,7 +164,7 @@ public final class LiveMetadataAPI: MetadataAPI {
         guard let metadataDelivery else { throw Self.lifecycleNotWired("confirmSync") }
         let id = try LiveAPIInput.requireSessionId(input.value.sessionId)
         do {
-            return try await metadataDelivery.confirmAndMaybeFinalize(sessionId: id)
+            return try await metadataDelivery.confirmAndMaybeFinalize(sessionId: id, batch: LiveAPIInput.requireBatch(input.value.batch))
         } catch {
             throw Self.lifecycleError(error)
         }
@@ -174,7 +175,7 @@ public final class LiveMetadataAPI: MetadataAPI {
         guard let metadataDelivery else { throw Self.lifecycleNotWired("finalizeSync") }
         let id = try LiveAPIInput.requireSessionId(input.value.sessionId)
         do {
-            let outcome = try await metadataDelivery.finalizeSync(sessionId: id)
+            let outcome = try await metadataDelivery.finalizeSync(sessionId: id, batch: LiveAPIInput.requireBatch(input.value.batch))
             var state = outcome.state
             state.finalizedDeleted = outcome.deleted
             state.finalizedRetained = outcome.retained

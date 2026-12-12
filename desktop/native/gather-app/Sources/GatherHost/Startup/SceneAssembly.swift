@@ -246,8 +246,8 @@ extension AppBootstrap {
         )
 
         let reloadAcks = SessionReloadAckRepo(connection: runtime.db)
-        let captureOneBridge = CaptureOneBridge(prepareReload: { sessionId in
-            let batch = try reloadAcks.prepare(sessionId: sessionId)
+        let captureOneBridge = CaptureOneBridge(prepareReload: { sessionId, expected in
+            let batch = try reloadAcks.prepare(sessionId: sessionId, batch: expected)
             let targets = batch.photos
             let bindingKey = CaptureOneHandoffDocument.bindingKey(sessionId: sessionId)
             let documentBinding = UserDefaults.standard.string(forKey: bindingKey)
@@ -275,6 +275,7 @@ extension AppBootstrap {
                 select: { try await captureOneBridge.selectVariants(paths: $0) },
                 hints: { captureOneBridge.adjustmentHints(paths: $0) }))
         // 自动重载及其它页面的手动重载也会更新回执，通知所有工作区内的状态条。
+        c1RoundTrip.observeDeliveries()
         c1RoundTrip.onStatus = { sessionId, outcome in
             if case .reloaded = outcome {
                 GatherEventCenter.shared.postC1SyncStatusChange(sessionId: sessionId)
@@ -520,15 +521,12 @@ extension AppBootstrap {
         return rootDeps
     }
 
-    /// Delegate 回调接线：菜单/C1/deep-link 与退出停机都落到同一
-    /// composition/runtime。必须在发布 `scene` 之前完成（与拆分前顺序一致），
-    /// 否则场景出现后再触发 C1 导入会误报 GATHER_BOOTSTRAPPING。
-    /// P1：元数据保留期 GC（启动 30s 后一次 + 24h 周期）与关键词索引回填（断点续跑）。
+    /// 保留期维护和关键词回填由运行时统一启动并在退出前排空。
     static func scheduleBackgroundMaintenance(composition: AppComposition) {
         let db = composition.db
         let coordinator = composition.deliveryCoordinator
         let settings = composition.settingsService
-        Task.detached(priority: .utility) {
+        composition.runtime.startMaintenance(retention: {
             do { try await Task.sleep(for: .seconds(30)) } catch { return }
             let retention = MetadataRetentionService(
                 lifecycle: MetadataLifecycleRepo(connection: db), coordinator: coordinator)
@@ -537,8 +535,7 @@ extension AppBootstrap {
                 _ = await retention.run(policy: policy)
                 do { try await Task.sleep(for: .seconds(86_400)) } catch { return }
             }
-        }
-        Task.detached(priority: .utility) {
+        }, keywordBackfill: {
             let sync = KeywordIndexSync(
                 index: KeywordRepo(connection: db),
                 metadata: MetadataCacheRepo(connection: db))
@@ -546,12 +543,17 @@ extension AppBootstrap {
             while !Task.isCancelled {
                 let step: KeywordBackfillStep
                 do { step = try sync.backfillStep(after: cursor, batchSize: 5_000) }
-                catch { break }
+                catch {
+                    if !Task.isCancelled {
+                        GatherLogger.log("keyword backfill failed: \(error)", level: .warn)
+                    }
+                    return
+                }
                 guard !step.isDone else { break }
                 cursor = step.nextCursor
                 await Task.yield()
             }
-        }
+        })
     }
 
     static func wire(

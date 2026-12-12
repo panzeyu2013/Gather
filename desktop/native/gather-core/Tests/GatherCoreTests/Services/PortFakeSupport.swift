@@ -83,6 +83,7 @@ final class PortFakeSettingsRepo: SettingsRepository {
 // #6 S4 前置：PhotoRepository 加 Sendable 后，带可变记录器的替身只能 @unchecked
 // （测试串行执行；Tests 不进 cleanup-ratchet 的计数范围）。
 final class PortFakePhotoRepo: PhotoRepository, @unchecked Sendable {
+    let photoStoragePath: String? = nil
     var projectionRows: [PhotoProjectionRow] = []
     var pageRows: [PhotoPageRow] = []
     var pendingChecksumCountValue = 0
@@ -184,7 +185,9 @@ final class PortFakeAssetRepo: AssetRepository {
         fileIdentity: String
     ) throws -> RelinkMovedFileResult? { nil }
 
-    func markOrphanedAssets() throws {}
+    func prepareBackfill(filepaths: [String], existingSession: String?) throws -> (String) throws -> Void {
+        throw PortFakeError.unimplemented("AssetRepository.prepareBackfill")
+    }
     func reconcileRawJpegLinks(_ sessionId: String) throws -> Int64 { 0 }
 }
 
@@ -243,15 +246,15 @@ final class PortFakeDeliveryRepo: DeliveryRepository, DeliveryRowReading, Delive
 }
 
 final class PortFakeDeliveryEngine: DeliveryEngine, @unchecked Sendable {
-    func confirm(sessionId: String, module: DeliveryModule) throws -> DeliveryConfirmSummary {
+    func confirm(sessionId: String, module: DeliveryModule, batch: DeliveryBatch?) throws -> DeliveryConfirmSummary {
         throw PortFakeError.unimplemented("DeliveryEngine.confirm")
     }
 
-    func cleanup(sessionId: String, module: DeliveryModule) async throws -> DeliveryCleanupSummary {
+    func cleanup(sessionId: String, module: DeliveryModule, batch: DeliveryBatch?) async throws -> DeliveryCleanupSummary {
         throw PortFakeError.unimplemented("DeliveryEngine.cleanup")
     }
 
-    func finalize(sessionId: String, module: DeliveryModule) async throws -> DeliveryFinalizeSummary {
+    func finalize(sessionId: String, module: DeliveryModule, batch: DeliveryBatch?) async throws -> DeliveryFinalizeSummary {
         throw PortFakeError.unimplemented("DeliveryEngine.finalize")
     }
 
@@ -283,15 +286,15 @@ final class PortFakeDeliveryAdapter: DeliveryModuleAdapter, @unchecked Sendable 
         self.engine = PortFakeDeliveryEngine()
     }
 
-    func confirm(sessionId: String) throws -> DeliveryConfirmSummary {
+    func confirm(sessionId: String, batch: DeliveryBatch?) throws -> DeliveryConfirmSummary {
         throw PortFakeError.unimplemented("DeliveryModuleAdapter.confirm")
     }
 
-    func cleanup(sessionId: String) async throws -> DeliveryCleanupSummary {
+    func cleanup(sessionId: String, batch: DeliveryBatch?) async throws -> DeliveryCleanupSummary {
         throw PortFakeError.unimplemented("DeliveryModuleAdapter.cleanup")
     }
 
-    func finalize(sessionId: String) async throws -> DeliveryFinalizeSummary {
+    func finalize(sessionId: String, batch: DeliveryBatch?) async throws -> DeliveryFinalizeSummary {
         throw PortFakeError.unimplemented("DeliveryModuleAdapter.finalize")
     }
 

@@ -75,9 +75,12 @@ extension FaceKeywordingViewModel {
                 expectedPreviewToken: preview.previewToken
             )
             writebackResult = try await face.writeback(Confirmed(input, source: .userDialog))
-            isSyncConfirmed = false
+            confirmedBatch = nil
+            await refreshDelivery()
             publishChange(.metadata)
-            notice = FaceNotice("已写回 %lld 项；请先让 Capture One 重新加载元数据", params: ["\(writebackResult?.written ?? 0)"])
+            notice = delivery?.batch.requiresReload == false
+                ? FaceNotice("已写入 XMP，等待确认")
+                : FaceNotice("已写回 %lld 项；请先让 Capture One 重新加载元数据", params: ["\(writebackResult?.written ?? 0)"])
         } catch {
             let commandError = CommandError(error)
             if commandError.code == GatherErrorCode.FKW_PREVIEW_STALE.rawValue {
@@ -106,7 +109,8 @@ extension FaceKeywordingViewModel {
                 expectedPreviewToken: preview?.previewToken
             )
             writebackResult = try await face.writeback(Confirmed(input, source: .userDialog))
-            isSyncConfirmed = false
+            confirmedBatch = nil
+            await refreshDelivery()
             publishChange(.metadata)
             notice = FaceNotice("已重试失败写回项")
         } catch {
@@ -114,43 +118,77 @@ extension FaceKeywordingViewModel {
         }
     }
 
-    public func reloadCaptureOne() async {
+    func refreshDelivery() async {
+        guard !isShutdown, !Task.isCancelled, deliveryAPI != nil else { return }
+        deliveryRequest &+= 1
+        let request = deliveryRequest
         do {
-            try await captureOne.reloadMetadata(sessionId: sessionId)
-            notice = FaceNotice("Capture One 已重新加载元数据，现在可以确认同步")
+            let status = try await KeywordDelivery.read(sessionId, from: deliveryAPI)
+            guard !isShutdown, request == deliveryRequest, !Task.isCancelled else { return }
+            // 确认可能改变 reloadable，授权只跟随原工作区、目标与修订。避免渲染时扫描整批 ID。
+            if let prior = confirmedBatch, let batch = status?.batch,
+               prior.sessionId != batch.sessionId || prior.target != batch.target ||
+               prior.requiresReload != batch.requiresReload || prior.revisions != batch.revisions {
+                confirmedBatch = nil
+            }
+            delivery = status
         } catch {
+            guard !isShutdown, request == deliveryRequest, !Task.isCancelled else { return }
+            delivery = nil
             errorMessage = CommandError(error)
         }
     }
 
-    public func confirmSync() async {
-        do {
-            _ = try await face.confirmSync(sessionId)
-            isSyncConfirmed = true
+    public func reloadCaptureOne(batch: DeliveryBatch, acknowledgeOnly: Bool = false) async {
+        await performDelivery {
+            try await KeywordDelivery.reload(sessionId, batch: batch, using: captureOne,
+                                             acknowledgeOnly: acknowledgeOnly, api: deliveryAPI)
+            return acknowledgeOnly
+                ? FaceNotice("已记录：你在 Capture One 中手动加载了元数据，现在可以确认同步")
+                : FaceNotice("Capture One 已重新加载元数据，现在可以确认同步")
+        }
+    }
+
+    public func confirmSync(batch: DeliveryBatch) async {
+        await performDelivery {
+            _ = try await face.confirmSync(sessionId, batch: batch)
+            confirmedBatch = batch
             publishChange(.metadata)
-            notice = FaceNotice("已确认人脸关键字同步")
-        } catch {
-            errorMessage = CommandError(error)
+            return FaceNotice("已确认人脸关键字同步")
         }
     }
 
     /// 清理备份：FKW_CLEANUP_CONFIRM_REQUIRED 门控，`confirmed` 只能由确认弹窗
     /// 传入 true（旧实现恒 true 已删除）。
-    public func cleanup(confirmed: Bool) async {
+    public func cleanup(confirmed: Bool, batch: DeliveryBatch? = nil) async {
         guard confirmed else {
             notice = FaceNotice("未确认，已取消清理")
             return
         }
-        do {
-            _ = try await face.cleanup(Confirmed(
-                try SessionReference(sessionId: sessionId),
+        await performDelivery {
+            let result = try await face.cleanup(Confirmed(
+                try SessionReference(sessionId: sessionId, batch: batch),
                 source: .userDialog
             ))
             publishChange(.metadata)
-            notice = FaceNotice("已清理人脸写回备份")
+            try KeywordDelivery.checkCleanup(result)
+            confirmedBatch = nil
+            return FaceNotice("已清理人脸写回备份")
+        }
+    }
+
+    private func performDelivery(_ command: @MainActor () async throws -> FaceNotice) async {
+        guard !isShutdown, !isWritingBack else { return }
+        isWritingBack = true
+        defer { isWritingBack = false }
+        do {
+            notice = try await command()
+            errorMessage = nil
         } catch {
+            notice = nil
             errorMessage = CommandError(error)
         }
+        await refreshDelivery()
     }
 
     /// 取消破坏性动作：可见文案（不静默 return，也不发命令）。

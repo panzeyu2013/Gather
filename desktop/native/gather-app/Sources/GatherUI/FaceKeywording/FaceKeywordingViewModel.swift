@@ -51,6 +51,8 @@ public final class FaceKeywordingViewModel: SessionPageModel {
     private let jobs: any JobAPI
     /// Cut 3 / 3b-3（E-17）：只持 Protocol 能力面（CaptureOneBridging）。
     let captureOne: any CaptureOneBridging
+    let deliveryAPI: (any CullingAPI)?
+    var delivery: KeywordDelivery?
     /// 异步 reload 的 latest-wins 代数：旧实现 load() 是主线程同步的，
     /// 迁移到 async FaceAPI 后拖动刷新/操作回流可能重叠，旧请求不得覆盖新结果。
     private var reloadGeneration = 0
@@ -81,7 +83,9 @@ public final class FaceKeywordingViewModel: SessionPageModel {
     /// 部分失败可见警示：status == "done" 但 encodingFailures > 0（有脸没编码成功，
     /// 下次分析自动重试）——不得显示成"一切正常"（对抗审查新增高风险）。
     public internal(set) var encodingFailureWarning: LocalizedText?
-    public internal(set) var isSyncConfirmed = false
+    var deliveryRequest = 0
+    var confirmedBatch: DeliveryBatch?
+    public var isSyncConfirmed: Bool { confirmedBatch != nil && delivery?.ready == true }
     /// 分析 succeeded 快照：0 簇时也保持已完成，仅首屏无分析历史才回退 idle。
     private var analysisSucceeded = false
     /// 可见性门控（Cut 4 / 4a-2c）：人脸页没有自持轮询，钩子只落状态，
@@ -139,12 +143,14 @@ public final class FaceKeywordingViewModel: SessionPageModel {
         face: any FaceAPI,
         jobs: any JobAPI,
         captureOne: any CaptureOneBridging,
+        deliveryAPI: (any CullingAPI)? = nil,
         initialRoleFilter: String? = nil
     ) {
         self.sessionId = sessionId
         self.face = face
         self.jobs = jobs
         self.captureOne = captureOne
+        self.deliveryAPI = deliveryAPI
         self.initialRoleFilter = initialRoleFilter
     }
 

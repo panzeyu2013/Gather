@@ -1,21 +1,4 @@
-// desktop/native/gather-core/Sources/GatherProtocol/API/CullingAPI.swift
-// Cut 1 / 阶段 1A：挑片域协议（25 个方法；P0 / A1 追加 selection，P1-7 追加
-// updateSelection，Wave1 追加 acknowledgeManualReload，Wave5 batch6 追加
-// writeRejectedColorTags）。
-//
-// 职责：挑片分页/历史栈/单张与批量决策/分组/摘要/同步状态/写回与清理。
-// 对应命令（19 条）：culling.list_page / history / apply_history / update /
-// batch_update / decide_group / sync_status / groups / summary / reset / writeback /
-// flush / retry_sync / retry_failed_writeback / cleanup / finalize_sync / confirm_sync；
-// culling.decide / batch_decide 已按 R2/R3 删除（行为由 update/batchUpdate 覆盖）。
-// 校验归属：
-// - scope/枚举、limit/afterRowId、entries 数量与 patch 范围在输入类型（§6.2）；
-// - 破坏性入口 reset/writeback/retryFailedWriteback/cleanup/finalizeSync 使用
-//   Confirmed<T>；实现不得自行补确认；
-// - 修订冲突（CULLING_REVISION_CONFLICT）、照片归属、历史顺序由 CullingDecisionService 负责，
-//   实现只做 GatherError 映射；
-// - 写回/清理/最终同步的服务语义保持现状（Cut 2 的 DeliveryCoordinator 再统一）。
-
+// 工作区挑片、决策和交付。清理等破坏性入口使用 Confirmed，操作使用界面展示的批次。
 import Foundation
 
 public protocol CullingAPI: Sendable {
@@ -61,31 +44,8 @@ public protocol CullingAPI: Sendable {
     func retryFailedWriteback(_ input: Confirmed<SessionReference>) async throws -> WritebackResult
     func cleanup(_ input: Confirmed<SessionReference>) async throws -> CleanupResult
     func finalizeSync(_ input: Confirmed<SessionReference>) async throws -> MetadataSyncSummary
-    func confirmSync(_ sessionId: String) async throws -> Bool
-
-    /// P0 / G2：用户声明"我已在 Capture One 手动 Load Metadata"。
-    ///
-    /// 为什么需要：reload ack 原先只能由 AppleScript 成功写入，而
-    /// `reload metadata` 是对 per-variant 的（C1 16.7 sdef），脚本失败/没有显著
-    /// 选中项时 confirm/finalize 会永久卡在 XMP_CONFIRM_REQUIRES_SYNC。这个入口
-    /// 让用户在 C1 里执行 Load Metadata 后显式写 `sessions.reload_acked_at`，
-    /// 门禁于是有兜底（语义是**用户声明**，不是"脚本成功"的替代品）。
-    ///
-    /// 非破坏性：只写会话的 reload ack 列；与 confirmSync 同级的会话级写入。
-    func acknowledgeManualReload(_ sessionId: String) async throws -> Bool
-
-    /// Wave5 batch6 / R6：把本会话里**已淘汰**（pickState=rejected）的照片在 C1 中
-    /// 表达为红标（只改 color tag = Red）。
-    ///
-    /// 为什么需要：C1 16.7 的 variant 只有布尔 pick（sdef:1084），淘汰无法用 pick 表达；
-    /// XMP 的 `culling:reject` 关键词会污染 C1 词库（复核 R13）。红标是显式的可撤销约定。
-    ///
-    /// 语义边界（由实现与 bridge 共同保证）：
-    /// - **非破坏性**：只改色标，不删文件、不移动、不改星级/pick/关键词；
-    /// - 覆盖语义：会盖掉这些照片原有的色标（UI 必须确认并说明）；
-    /// - 多 variant 的照片不猜目标（整条跳过并计数）；不在 C1 当前集合的照片不 fallback；
-    /// - 不写 reload-ack（红标不改变需要 C1 Load 的元数据）。
-    /// 默认实现显式失败（未接线不得假装成功；红标无 XMP 兜底通道）。
+    func updateDelivery(_ sessionId: String, action: DeliveryBatch.Action) async throws -> Bool
+    /// 淘汰判断在 C1 中仅表达为红标。调用前需用户确认，不写重载回执。
     func writeRejectedColorTags(_ sessionId: String) async throws -> C1VariantWritebackReport
 }
 
@@ -117,20 +77,22 @@ public extension CullingAPI {
             field: "applyTriageCalibration", reason: "calibration API not wired")
     }
 
-    /// 未接线（Preview/测试替身）：显式失败。
-    ///
-    /// 不能静默返回 true：reload-ack 门禁会因此被伪造的 ack 骗过，
-    /// confirm/finalize 在 C1 仍是旧值时就推进状态。
-    func acknowledgeManualReload(_ sessionId: String) async throws -> Bool {
-        _ = sessionId
-        throw GatherError.invalidParameter(
-            field: "acknowledgeManualReload", reason: "manual reload ack API not wired")
+    func confirmSync(_ sessionId: String, batch: DeliveryBatch? = nil) async throws -> Bool {
+        try await updateDelivery(sessionId, action: .confirm(batch))
     }
 
-    /// Wave5 batch6 / R6：未接线（Preview/测试替身）显式失败。
-    ///
-    /// 不能返回空报告装成功：红标没有 XMP 兜底通道，用户会以为 C1 里已经标了淘汰；
-    /// 显式抛错才能让 UI 提示"未接线/请在 C1 中手动标记"。
+    func acknowledgeManualReload(_ sessionId: String, batch: DeliveryBatch? = nil) async throws -> Bool {
+        try await updateDelivery(sessionId, action: .manualReload(batch))
+    }
+
+    func setDeliveryTarget(_ target: DeliveryBatch.Target, sessionId: String) async throws {
+        _ = try await updateDelivery(sessionId, action: .setTarget(target))
+    }
+
+    func updateDelivery(_ sessionId: String, action: DeliveryBatch.Action) async throws -> Bool {
+        throw GatherError.invalidParameter(field: "delivery", reason: "delivery API not wired")
+    }
+
     func writeRejectedColorTags(_ sessionId: String) async throws -> C1VariantWritebackReport {
         _ = sessionId
         throw GatherError.invalidParameter(

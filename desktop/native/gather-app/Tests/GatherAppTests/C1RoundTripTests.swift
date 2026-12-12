@@ -13,6 +13,7 @@ import Foundation
 import Testing
 import GatherProtocol
 import GatherTestSupport
+import GatherUI
 @testable import GatherHost
 
 // MARK: - C7：脚本 error 报告
@@ -71,12 +72,14 @@ struct C1ScriptErrorReportingTests {
 ///
 /// `@unchecked Sendable` + LockedBox：协议继承 Sendable，而计数要跨隔离域
 /// （协调器在 MainActor 上调用，协议方法本身 nonisolated async）。
-private final class C1BridgeStub: CaptureOneBridging, @unchecked Sendable {
+private final class C1BridgeStub: C1BatchReloadingBridge, @unchecked Sendable {
     struct State {
         /// preflight 被调用次数（P1-10 的核心断言：没装 C1 时必须是 0）。
         var preflightCalls = 0
         /// reloadMetadata 收到的 sessionId 序列（同一批只能出现一次）。
         var reloadSessionIds: [String] = []
+        var batches: [DeliveryBatch] = []
+        var failFirstBatch = false
         var preflightStatus: C1PreflightStatus
     }
 
@@ -101,6 +104,19 @@ private final class C1BridgeStub: CaptureOneBridging, @unchecked Sendable {
 
     func reloadMetadata(sessionId: String) async throws {
         box.lock.withLock { box.reloadSessionIds.append(sessionId) }
+    }
+
+    var batches: [DeliveryBatch] { box.lock.withLock { box.batches } }
+    func failNextBatch() { box.lock.withLock { box.failFirstBatch = true } }
+    func reloadMetadata(sessionId: String, batch: DeliveryBatch?) async throws {
+        guard let batch else { throw CaptureOneBridgeError.scriptFailed("missing batch") }
+        try box.lock.withLock {
+            box.batches.append(batch)
+            if box.failFirstBatch {
+                box.failFirstBatch = false
+                throw CaptureOneBridgeError.scriptFailed("reload failed")
+            }
+        }
     }
 
     func checkHealth() async -> Result<String, CaptureOneBridgeError> { .success("stub") }
@@ -199,6 +215,64 @@ struct C1RoundTripCoordinatorTests {
                 return book.statuses.isEmpty ? fallback : book.statuses.removeFirst()
             }
         }
+    }
+
+    private static func batch(_ revision: Int64, target: DeliveryBatch.Target = .captureOne) -> DeliveryBatch {
+        DeliveryBatch(sessionId: "s1", target: target, requiresReload: target != .folder,
+                      revisions: [41: revision], reloadable: true)
+    }
+
+    @Test("失败只抑制原修订，换批和显式文件夹目标采用不同决策")
+    func retryTracksDeliveryRevisions() async {
+        let bridge = C1BridgeStub()
+        bridge.failNextBatch()
+        let a = Self.batch(1), b = Self.batch(2)
+        let summaries = [a, a, b, Self.batch(3, target: .folder)].map {
+            CullingSyncStatus(summary: Self.summary(written: 1), batch: $0)
+        }
+        let book = LockedBox(C1Bookkeeping(statuses: summaries))
+        let coordinator = C1RoundTripCoordinator(
+            bridge: bridge, syncStatus: Self.statusSource(book: book, fallback: Self.settled()),
+            settings: { Self.stepDebounce })
+        for _ in summaries {
+            coordinator.noteDeliveryStateChanged(sessionId: "s1")
+            await coordinator.flushPendingReloads()
+        }
+        #expect(bridge.preflightCalls == 2)
+        #expect(bridge.batches == [a, b])
+        #expect(coordinator.reloadCount == 1)
+    }
+
+    @Test("未打开挑片页时宿主仍处理元数据写入，停机后不再处理")
+    func observesDeliveriesOutsideVisiblePage() async {
+        let channel = TypedEventChannel<String>(Notification.Name(UUID().uuidString))
+        let bridge = C1BridgeStub()
+        let batch = Self.batch(5)
+        let coordinator = C1RoundTripCoordinator(
+            bridge: bridge, syncStatus: { _ in CullingSyncStatus(
+                summary: Self.summary(written: 0), batch: batch) },
+            settings: { C1AutoReloadSettings(debounceMilliseconds: 0) })
+        coordinator.observeDeliveries(channel)
+        channel.post("s1")
+        let completed = await waitUntilAsync { coordinator.reloadCount == 1 }
+        #expect(completed)
+        await coordinator.stopAndDrain()
+        channel.post("s1")
+        coordinator.noteDeliveryStateChanged(sessionId: "s1")
+        await coordinator.flushPendingReloads()
+        #expect(bridge.batches == [batch])
+    }
+
+    @Test("手动重载保留点击时的修订，工作区不符时不交给脚本")
+    func manualReloadPassesExactBatch() async throws {
+        let bridge = C1BridgeStub()
+        let coordinator = C1RoundTripCoordinator(bridge: bridge, syncStatus: { _ in Self.settled() })
+        let batch = Self.batch(4)
+        try await coordinator.reloadMetadata(sessionId: "s1", batch: batch)
+        await #expect(throws: C1RoundTripError.self) {
+            try await coordinator.reloadMetadata(sessionId: "other", batch: batch)
+        }
+        #expect(bridge.batches == [batch])
     }
 
     @Test("排队期间已加载的批次不再自动重载，同数量新写入仍可重载")

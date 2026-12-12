@@ -123,7 +123,7 @@ package struct SessionWorkspaceFactory {
                 face: deps.face,
                 jobs: deps.job,
                 captureOne: deps.captureOne,
-                initialRoleFilter: nil
+                deliveryAPI: deps.culling
             ),
             control: SessionControlViewModel(
                 sessionId: sessionId,
@@ -144,7 +144,8 @@ package struct SessionWorkspaceFactory {
                 sessionId: sessionId,
                 similarity: deps.similarity,
                 jobs: deps.job,
-                captureOne: deps.captureOne
+                captureOne: deps.captureOne,
+                deliveryAPI: deps.culling
             )
         )
     }

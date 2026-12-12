@@ -37,7 +37,7 @@ struct C1BridgeWave4bPreselectTests {
     ) -> CaptureOneBridge {
         CaptureOneBridge(
             reloadSettleDelay: .zero,
-            prepareReload: { id in
+            prepareReload: { id, _ in
                 let targets = try written(id).map { CaptureOneReloadTarget(photoPath: $0, rating: rating) }
                 return CaptureOneReloadPlan(targets: targets) {
                     ack.lock.withLock { ack.items.append(id) }
@@ -130,7 +130,7 @@ struct C1BridgeWave4bPreselectTests {
         ]
         let bridge = CaptureOneBridge(
             reloadSettleDelay: .zero,
-            prepareReload: { _ in
+            prepareReload: { _, _ in
                 CaptureOneReloadPlan(targets: targets) {
                     ack.lock.withLock { ack.items.append("s1") }
                 }
@@ -194,7 +194,7 @@ struct C1BridgeWave4bPreselectTests {
             scriptID: "fixture-document", name: "Project", path: "/fixtures/Library.cocatalog").id
         let bridge = CaptureOneBridge(
             reloadSettleDelay: .zero,
-            prepareReload: { _ in
+            prepareReload: { _, _ in
                 CaptureOneReloadPlan(targets: [
                     CaptureOneReloadTarget(photoPath: "/shoot/same-in-both-catalogs.cr2", rating: 4),
                 ], documentBinding: binding) {
@@ -517,13 +517,17 @@ struct C1BridgeWave4bMetadataSyncBarTests {
 
     @Test("删除前拒绝相同数量的新交付或新修订，结束同步仍需重载回执")
     func removalScopeCannotChangeWhilePresented() {
+        let batch = DeliveryBatch(sessionId: "s1", target: .folder, requiresReload: false, revisions: [1: 7])
         let state = MetadataDeliveryState(synced: 1, rows: [
             MetadataDeliveryRow(xmpPath: "a.xmp", status: "synced", modules: ["metadata"], updatedAt: "t1")
-        ])
+        ], batch: batch)
         let cleanup = MetadataRemovalRequest(action: .cleanup, snapshot: state)
         let finalize = MetadataRemovalRequest(action: .finalize, snapshot: state)
         #expect(cleanup.isCurrent(state) && finalize.isCurrent(state))
         var latest = state
+        latest.batch = DeliveryBatch(sessionId: "s1", target: .folder, requiresReload: false, revisions: [1: 8])
+        #expect(!cleanup.isCurrent(latest) && !finalize.isCurrent(latest))
+        latest = state
         latest.requiresReloadAck = true
         #expect(!finalize.isCurrent(latest))
         latest.rows[0].updatedAt = "t2"
@@ -558,8 +562,9 @@ struct C1BridgeWave4bMetadataSyncBarTests {
     @Test("C1 动作注入后无环境工作区也可用；未注入时不可用")
     func injectedActionsWorkWithoutWorkspace() {
         let actions = MetadataSyncBarC1Actions(
-            reload: {},
-            acknowledgeManualLoad: {})
+            reload: { _ in },
+            acknowledgeManualLoad: { _ in },
+            setTarget: { _ in })
         let bar = MetadataSyncBar(
             sessionId: "s1", api: B6bMetadataAPIStub(), c1Actions: actions)
         #expect(bar.c1ActionsAvailable)

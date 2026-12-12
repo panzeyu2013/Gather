@@ -9,13 +9,13 @@
 // 边界：只放「值 → 值」的映射与合并。任何需要读盘/读库/事务的都不能进这里。
 import Foundation
 
-public enum MetadataAttributes {
+package enum MetadataAttributes {
     /// TS: `{ ...selectedAttributes, ...sidecarAttributes }`（后者按 key 覆盖）。
     ///
     /// **唯一实现**：宿主内的 JPEG 读路径（`MetadataWriteRouter.readEmbedded`）也走这里。
     /// 以前路由里另抄一份，抄的时候漏了 `triageSignal`/`keywordsMode`/`replaceContact`，
     /// 导致"内嵌 + sidecar 合成"会静默丢这三个字段。
-    public static func mergeAttributes(
+    package static func mergeAttributes(
         _ base: MetadataWriteAttributes,
         _ overlay: MetadataWriteAttributes
     ) -> MetadataWriteAttributes {
@@ -36,7 +36,7 @@ public enum MetadataAttributes {
     }
 
     /// 逐字段合并：overlay 的非 nil 字段覆盖 base（nil = 该来源没有该字段）。
-    public static func mergeDescriptive(
+    package static func mergeDescriptive(
         _ base: DescriptiveMetadata?,
         _ overlay: DescriptiveMetadata?
     ) -> DescriptiveMetadata? {
@@ -58,7 +58,7 @@ public enum MetadataAttributes {
     /// ImageIO 实现下不成立：CGImageProperties 会把 IIM 合成为 dc:subject，
     /// 且字符串是原生 Swift String；保留该分支只会把可读文件推给未接线的
     /// EmbeddedXMPReader（等价于丢失描述性元数据）。
-    public static func embeddedAttributesFromParse(_ parsed: MetadataParseSegments) -> MetadataWriteAttributes? {
+    package static func embeddedAttributesFromParse(_ parsed: MetadataParseSegments) -> MetadataWriteAttributes? {
         let xmp = parsed.xmp
         let dc = parsed.dc
         let iptc = parsed.iptc
@@ -350,7 +350,7 @@ public enum MetadataAttributes {
     }
 
     /// 关键词归一化：数组/标量都收成去重排序的词表；空表返回 nil。
-    public static func normalizeKeywordList(_ value: JSONValue?) -> [String]? {
+    package static func normalizeKeywordList(_ value: JSONValue?) -> [String]? {
         let strings: [String]
         switch value {
         case .array(let items):
@@ -377,7 +377,7 @@ public enum MetadataAttributes {
     /// Double 转关键词字符串（整数值不带 .0；NaN/Infinity 有稳定写法）。
     /// Double → 关键词字符串（整数值不带 .0；NaN/Infinity 有稳定写法）。
     /// #6 复审起 public：Application 侧的 MetadataText 只委托到这里，禁止再抄一份。
-    public static func keywordString(_ number: Double) -> String {
+    package static func keywordString(_ number: Double) -> String {
         if number.isNaN { return "NaN" }
         if number.isInfinite { return number < 0 ? "-Infinity" : "Infinity" }
         if let integer = Int64(exactly: number) { return String(integer) }

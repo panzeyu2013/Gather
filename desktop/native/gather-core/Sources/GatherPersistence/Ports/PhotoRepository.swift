@@ -68,6 +68,8 @@ public struct PhotoReportRow: Equatable, Sendable {
 /// 唯一实现 PhotoRepo 只有 connection 一个存储属性（DBConnection 已是 @unchecked Sendable），
 /// 因此可以隐式满足，不需要新增 @unchecked 标注。
 public protocol PhotoRepository: PhotoReadStore, Sendable {
+    /// 文件库用于隔离搬迁日志。内存库只保留进程内补偿。
+    var photoStoragePath: String? { get }
     func getBySession(sessionId: String) throws -> [PhotoRow]
     /// 物理行分页。默认 **visibleOnly = true**（面向用户的列表必须过滤归档件）；
     /// 只有"按行做数据维护"的路径（checksum 回填：归档件也要补校验和）才传 false。

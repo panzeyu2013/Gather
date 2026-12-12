@@ -7,7 +7,7 @@ Gather 把本地文件夹或 Capture One 选中项组织成工作区，在一个
 
 ## 架构
 
-SwiftUI（GatherUI）→ AppServices（16 个域 API / 195 个类型化方法）→ GatherHost
+SwiftUI（GatherUI）→ AppServices（16 个域 API / 194 个类型化方法）→ GatherHost
 （AppComposition / AppRuntime / Live*API）→ GatherApplication（服务、JobService、
 WorkflowRegistry 的 8 条 workflow）；交付在 GatherDelivery，持久层是 GatherPersistence，
 图像/人脸在 GatherAnalysis，XMP/JPEG/IPTC 写盘在 GatherMetadataIO。
@@ -42,7 +42,7 @@ WorkflowRegistry 的 8 条 workflow）；交付在 GatherDelivery，持久层是
 
 ## 当前基线（2026-11-18 四轮加固后采样，以脚本输出为准）
 
-- 9 个功能 target（含测试/工具共 18 个）；16 个域 API / 195 个类型化方法。
+- 9 个功能 target（含测试/工具共 18 个）；16 个域 API / 194 个类型化方法。
 - **声明口径**（`check-test-catalog.sh` 的 ratchet，按剥注释后的 `@Test`/`@Suite` 声明计）：
   core 1,962 `@Test` / 239 `@Suite`；app 1,253 / 182（合计 3,215 / 421，与基线一致；断言 14,843 站点）。
 - **最近一次 macOS 运行**（2026-11-16，当前 Linux 环境无法复跑）：core 1,970 tests / 290 suites +
@@ -57,7 +57,7 @@ WorkflowRegistry 的 8 条 workflow）；交付在 GatherDelivery，持久层是
   `check-public-surface-app.sh`（app public 面 + API protocol requirement 行 ratchet）；Wave 5 新增 G6
   `check-port-row-surface.sh`（端口准入台账 + 行类型表面 ratchet；无**有效** fake 端口数、行类型数、Application 行引用数只降不升），基线统一在 docs/baselines/（见 [DEVELOPMENT.md](DEVELOPMENT.md)「门禁基线布局」）；清单见
   [DEVELOPMENT.md](DEVELOPMENT.md)）；
-  en 2,731 键 / zh-Hans 9 占位键。
+  en 2,737 键 / zh-Hans 9 占位键。
 
 ## 文档
 

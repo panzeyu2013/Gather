@@ -37,6 +37,27 @@ struct KeywordLibraryTests {
         try #require(KeywordPath(raw))
     }
 
+    @Test("取消回填后从未处理的照片继续，保留已有关键词")
+    func resumeKeywordBackfill() async throws {
+        let fixture = try makeFixture()
+        try fixture.db.exec("""
+            INSERT INTO photo_metadata_cache (photo_id, session_id, keywords, cached_at)
+            VALUES ('p1','s-1','["A"]',''), ('p2','s-1','["B"]','');
+            """)
+        let sync = KeywordIndexSync(index: fixture.repo, metadata: MetadataCacheRepo(connection: fixture.db))
+        #expect(try sync.backfillStep(batchSize: 1).indexed == 1)
+        let work = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try sync.backfillStep()
+        }
+        await #expect(throws: CancellationError.self) { _ = try await work.value }
+        #expect(try fixture.repo.photoKeywordPaths(photoId: "p1") == ["A"])
+        #expect(try fixture.repo.photoKeywordPaths(photoId: "p2").isEmpty)
+        #expect(try sync.backfillStep().indexed == 1)
+        #expect(try sync.backfillStep().scanned == 0)
+        #expect(try fixture.repo.photoKeywordPaths(photoId: "p2") == ["B"])
+    }
+
     @Test func treeChildrenAndUsage() throws {
         let fixture = try makeFixture()
         _ = try fixture.repo.ensure(paths: [

@@ -6,7 +6,7 @@ import GatherProtocol
 
 public struct SessionReloadAckRepo: Sendable {
     public struct Batch: Sendable {
-        fileprivate let sessionId: String
+        fileprivate let snapshot: DeliveryBatch
         fileprivate let targets: [Target]
 
         public var photos: [CaptureOneReloadTarget] { targets.map(\.photo) }
@@ -49,21 +49,90 @@ public struct SessionReloadAckRepo: Sendable {
         }
     }
 
-    public func prepare(sessionId: String) throws -> Batch {
-        try connection.transaction(.deferred) {
-            guard try connection.prepare("SELECT id FROM sessions WHERE id = ?")
-                .get([.text(sessionId)]) != nil else { throw GatherError(code: .SESSION_NOT_FOUND) }
-            return Batch(sessionId: sessionId, targets: try targets(sessionId: sessionId))
+    static let targetPrefix = "delivery.target."
+
+    private static var stale: GatherError {
+        GatherError.invalidParameter(field: "batch", reason: "交付批次或目标已变化，请刷新后重试")
+    }
+
+    package func target(sessionId: String) throws -> DeliveryBatch.Target {
+        guard let value = try SettingsRepo(connection: connection).get(key: Self.targetPrefix + sessionId)?.value
+        else { return .automatic }
+        guard let target = DeliveryBatch.Target(rawValue: value) else { throw Self.stale }
+        return target
+    }
+
+    public func setTarget(_ target: DeliveryBatch.Target, sessionId: String) throws {
+        try connection.transaction(.immediate) {
+            try requireSession(sessionId)
+            guard try self.target(sessionId: sessionId) != target else { return }
+            try SettingsRepo(connection: connection).upsert(key: Self.targetPrefix + sessionId, value: target.rawValue)
+            try clearReloadAck(sessionId: sessionId, timestamp: nowISOString())
         }
     }
 
-    /// 写入会话回执时重新比较快照，保证重载期间的新写回也需要自己的回执。
+    private func requireSession(_ id: String) throws {
+        guard try connection.prepare("SELECT 1 FROM sessions WHERE id = ?").get([.text(id)]) != nil else {
+            throw GatherError(code: .SESSION_NOT_FOUND)
+        }
+    }
+
+    /// 把摘要、门禁、回执与所有模块的交付身份固定在同一次读取中。
+    public func read<T>(
+        sessionId: String, automatic: Bool, _ body: (DeliveryBatch, String?) throws -> T
+    ) throws -> T {
+        try connection.transaction(.deferred) {
+            let snapshot = try batch(sessionId: sessionId, automatic: automatic)
+            return try body(snapshot, reloadAck(sessionId: sessionId))
+        }
+    }
+
+    package func batch(sessionId: String, automatic: Bool) throws -> DeliveryBatch {
+        let target = try target(sessionId: sessionId)
+        let rows = try connection.prepare("""
+            SELECT d.id, d.revision, ds.confirmed_at = '' AND d.status IN ('written','synced')
+            FROM delivery_sessions ds JOIN deliveries d ON d.id = ds.delivery_id WHERE ds.session_id = ?
+            """).query([.text(sessionId)])
+        var revisions = [Int64: Int64](minimumCapacity: rows.count)
+        var reloadable = false
+        for row in rows {
+            guard let id = row[0].intValue, let revision = row[1].intValue else { throw Self.stale }
+            revisions[id] = revision
+            reloadable = reloadable || row[2].intValue == 1
+        }
+        return DeliveryBatch(sessionId: sessionId, target: target, requiresReload: target.requiresReload(automatic),
+                             revisions: revisions, reloadable: reloadable)
+    }
+
+    /// 手动回执不要求脚本可读全部字段，但必须对应用户看到的文件版本。
+    public func acknowledgeManual(sessionId: String, batch expected: DeliveryBatch?, automatic: Bool) throws -> Bool {
+        try connection.transaction(.immediate) {
+            try requireSession(sessionId)
+            let current = try batch(sessionId: sessionId, automatic: automatic)
+            guard current.requiresReload, expected == current, try connection.prepare("""
+                SELECT 1 FROM delivery_sessions ds JOIN deliveries d ON d.id = ds.delivery_id
+                WHERE ds.session_id = ? AND d.status IN ('written','synced') LIMIT 1
+                """).get([.text(sessionId)]) != nil else { throw Self.stale }
+            return try SessionRepo(connection: connection).setReloadAckedAt(sessionId: sessionId, iso: nowISOString())
+        }
+    }
+
+    public func prepare(sessionId: String, batch expected: DeliveryBatch? = nil) throws -> Batch {
+        try connection.transaction(.deferred) {
+            try requireSession(sessionId)
+            let current = try batch(sessionId: sessionId, automatic: true)
+            guard current.requiresReload, expected == nil || current == expected else { throw Self.stale }
+            return Batch(snapshot: current, targets: try targets(sessionId: sessionId))
+        }
+    }
+
     public func acknowledge(_ batch: Batch) throws -> Bool {
         try connection.transaction(.immediate) {
-            guard batch.photos.allSatisfy(\.canVerify),
-                  try targets(sessionId: batch.sessionId) == batch.targets else { return false }
-            return try SessionRepo(connection: connection)
-                .setReloadAckedAt(sessionId: batch.sessionId, iso: nowISOString())
+            let id = batch.snapshot.sessionId
+            guard !batch.targets.isEmpty, batch.photos.allSatisfy(\.canVerify),
+                  try self.batch(sessionId: id, automatic: true) == batch.snapshot,
+                  try targets(sessionId: id) == batch.targets else { return false }
+            return try SessionRepo(connection: connection).setReloadAckedAt(sessionId: id, iso: nowISOString())
         }
     }
 

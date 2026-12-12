@@ -7,10 +7,10 @@ import GatherProtocol
 
 enum PendingCullingAction: Identifiable {
     case reset
-    case cleanup
+    case cleanup(DeliveryBatch?)
     case writeback(CullingWritebackTarget)
     case retryFailedWriteback
-    case finalizeSync
+    case finalizeSync(DeliveryBatch?)
     case resolveConflict(MetadataConflict, [MetadataField: MetadataConflictChoice])
     /// P1-8：相似组决策的真实影响面（完整组员数 + 当前可见数 + 样本文件名）。
     case groupDecision(CullingGroupDecisionPlan)
@@ -135,14 +135,14 @@ extension CullingView {
         switch action {
         case .reset:
             Task { await viewModel.reset(confirmed: true) }
-        case .cleanup:
-            Task { await viewModel.cleanup(confirmed: true, l10n: l10n) }
+        case .cleanup(let batch):
+            Task { await viewModel.cleanup(confirmed: true, l10n: l10n, batch: batch) }
         case .writeback(let target):
             Task { await viewModel.writeback(target: target, confirmed: true, l10n: l10n) }
         case .retryFailedWriteback:
             Task { await viewModel.retryFailedWriteback(confirmed: true, l10n: l10n) }
-        case .finalizeSync:
-            Task { await viewModel.finalizeSync(confirmed: true) }
+        case .finalizeSync(let batch):
+            Task { await viewModel.finalizeSync(confirmed: true, batch: batch) }
         case .resolveConflict(let conflict, let choices):
             Task { await viewModel.resolve(conflict, choices: choices, confirmed: true) }
         case .groupDecision(let plan):

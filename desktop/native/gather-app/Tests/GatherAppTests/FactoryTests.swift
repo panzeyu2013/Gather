@@ -329,6 +329,44 @@ struct FactoryTests {
         }
     }
 
+    @Test("跨页导出只保留本次选择，换工作区丢弃未消费的入口，常规草稿继续保留")
+    func exportSelectionFollowsActiveWorkspace() throws {
+        let store = makeStore(capacity: 2)
+        let a = try #require(store.activate("a"))
+        a.export.destination = "/tmp/gather-workspace-a"
+        a.enqueue(.exportRange(.selected(["page1", "page2"])))
+        a.setPageVisible(.export, true)
+        #expect(a.export.selectedPhotoIds == ["page1", "page2"])
+        #expect(a.take(.exportRange) == nil)
+        a.setPageVisible(.export, true)
+        #expect(a.export.scope == .selected)
+        a.enqueue(.exportRange(.picks))
+        #expect(a.export.scope == .filtered)
+        #expect(a.export.selectedPhotoIds.isEmpty)
+
+        a.enqueue(.exportRange(.selected(["old"])))
+        a.export.scope = .session
+        a.setPageVisible(.export, false)
+        a.enqueue(.exportRange(.selected(["unconsumed"])))
+        let b = try #require(store.activate("b"))
+        b.enqueue(.exportRange(.selected(["only-b"])))
+        b.setPageVisible(.export, true)
+        #expect(b.export.selectedPhotoIds == ["only-b"])
+        #expect(a.take(.exportRange) == nil)
+        store.activate("a")
+        a.setPageVisible(.export, true)
+        #expect(a.export.selectedPhotoIds.isEmpty)
+        #expect(a.export.scope == .session)
+        #expect(a.export.destination == "/tmp/gather-workspace-a")
+        a.setPageVisible(.export, false)
+        a.enqueue(.exportRange(.selected(["new-a"])))
+        a.setPageVisible(.export, true)
+        #expect(a.export.selectedPhotoIds == ["new-a"])
+        store.endSession("a")
+        store.endSession("b")
+        #expect(a.export.selectedPhotoIds.isEmpty && b.export.selectedPhotoIds.isEmpty)
+    }
+
     @Test("标题缓存：SessionAPI.get 只查一次；close 清空且不再查")
     func sessionNameIsCached() async {
         let workspace = makeFactory().makeWorkspace(sessionId: "s-title")

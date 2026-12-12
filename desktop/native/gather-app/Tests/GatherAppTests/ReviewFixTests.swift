@@ -459,6 +459,24 @@ struct ReviewFixTests {
         #expect(try viewModel.exportOptions().selectedPhotoIds == nil)
     }
 
+    @Test("从所选切换范围再进入导出页，不沿用上一批照片")
+    func selectedPhotosBelongToOneEntry() {
+        let model = ExportViewModel(
+            sessionId: "s1", export: B6bExportAPIStub(), session: B8SessionAPIStub())
+        for intent: ExportRangeIntent? in [nil, .allPhotos, .picks] {
+            model.applyRangeIntent(.selected(["old"]))
+            model.scope = .session
+            model.applyRangeIntent(intent)
+            #expect(model.selectedPhotoIds.isEmpty)
+            #expect(model.scope != .selected)
+        }
+        model.applyRangeIntent(.selected(["new"]))
+        #expect(model.selectedPhotoIds == ["new"])
+        model.clearTransientSelectedScope()
+        #expect(model.scope == .session)
+        #expect(model.selectedPhotoIds.isEmpty)
+    }
+
     @Test("P2-1：交付预检逐配方汇总文件数/体积/空间")
     func deliveryPreflightAggregatesPreviews() async throws {
         let export = B6bExportAPIStub()

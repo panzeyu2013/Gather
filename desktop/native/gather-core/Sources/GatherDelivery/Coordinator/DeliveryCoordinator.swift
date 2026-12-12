@@ -1,21 +1,4 @@
-// desktop/native/gather-core/Sources/GatherDelivery/Coordinator/DeliveryCoordinator.swift
-// WP2b：交付编排的**门面**（confirm / cleanup / finalize / mirror / replay）。
-//
-// 本文件在 WP2b 被拆成四层，各自只有一个入口：
-// - DeliveryStateMachine：显式迁移表与命名判定（能不能）；
-// - DeliveryStateWriter：所有 deliveries/delivery_items 状态写入（写什么）；
-// - DeliveryIntentStore + DeliveryFilePhase + DeliveryDBPhase：saga 三段
-//   （prepare → 文件阶段 → 单事务 DB 删除 + finish）；
-// - DeliveryCleanupFlow / DeliveryReplayFlow / DeliveryMirrorWriter：逐交付控制流。
-//
-// 门面只做参数校验、门禁错误映射、只读摘要与组件装配，不再内联状态/SQL/文件逻辑；
-// confirm 的完整性/reload-ack 门禁与写状态已合并进同一个 Repo 事务（P1-3）。
-// 公开 API（init / confirm / cleanup / finalize / mirrorWriteback / replay /
-// sessionSummary / metadataSummary）与 WP2a 逐字一致，调用方零改动。
-//
-// 模块适配器（5 方法 + module/capabilities/engine）已移出本类型：
-// 见 Ports/DeliveryModulePorts.swift。
-
+// 交付编排。状态写入与门禁合用数据库事务，文件阶段留在事务外。
 import Foundation
 import GatherPersistence
 import GatherProtocol
@@ -362,7 +345,6 @@ public struct DeliveryCoordinator: Sendable {
             deliveryRepo: deliveryRepo,
             writer: stateWriter,
             intents: intentStore,
-            summaryQuery: summaryQuery,
             filePhase: makeFilePhase(),
             dbPhase: makeDBPhase(),
             resolvePhotoPath: resolvePhotoPath,
@@ -419,61 +401,48 @@ public struct DeliveryCoordinator: Sendable {
         return try summaryQuery.metadataSummary(sessionId: sessionId, module: module)
     }
 
-    /// §5.4-2 reload_acked_at 门禁：Capture One 未确认重载前，finalize 不得
-    /// 推进状态（旧 MetadataSyncCoordinator.requireReloadAck 的同一语义）。
-    /// confirm 的同一门禁已下沉到 DeliveryRepo.confirm 的事务内（P1-3）。
-    ///
-    /// 直接读 sessions.reload_acked_at，而不是 SessionRepo.get：后者的投影仍带
-    /// S5c-3 前的 legacy 列（writeback_status/import_source/failed_writeback_count），
-    /// 在纯 SchemaCurrent 上会 SQL 编译失败。单列读取与旧实现逐字一致，也不用内存 ack
-    /// （冷启动同样有效）。
-    private func requireReloadAck(_ sessionId: String) throws {
-        guard reloadAckGateEnabled else { return }
-        let acked = try SessionReloadAckRepo(connection: connection).reloadAck(sessionId: sessionId)
-        guard let acked, !acked.isEmpty else {
-            throw DeliveryCoordinatorError.reloadNotAcknowledged(sessionId: sessionId)
+    /// 自动模式才按主机是否安装 Capture One 决定。
+    public var reloadAckGateEnabled: Bool { requireReloadAckEnabled && (c1Required?() ?? true) }
+
+    package var reloads: SessionReloadAckRepo { SessionReloadAckRepo(connection: connection) }
+
+    public func isAwaitingReloadAck(sessionId: String) throws -> Bool {
+        try connection.transaction {
+            let gate = try reloads.target(sessionId: sessionId).requiresReload(reloadAckGateEnabled)
+            guard gate else { return false }
+            return try reloads.reloadAck(sessionId: sessionId)?.isEmpty ?? true
         }
     }
 
-    // MARK: - reload-ack 门禁的只读问询（P1 下一波 §3.1.2）
-
-    /// 门禁当前是否生效：静态开关 AND C1 侧条件（组合根注入）。
-    ///
-    /// 未装 C1 时 c1Required() 返回 false → 门禁关闭，confirm/finalize 照常推进；
-    /// 这就是"无 C1 用户不再被卡死"的唯一判定点。
-    public var reloadAckGateEnabled: Bool {
-        guard requireReloadAckEnabled else { return false }
-        guard let c1Required else { return true }
-        return c1Required()
+    /// 必须在查询候选或写入确认的同一个数据库事务内调用。
+    @discardableResult
+    package func checkBatch(sessionId: String, expected: DeliveryBatch?) throws -> Bool {
+        let automatic = reloadAckGateEnabled
+        guard let expected else {
+            return try reloads.target(sessionId: sessionId).requiresReload(automatic)
+        }
+        let current = try reloads.batch(sessionId: sessionId, automatic: automatic)
+        guard current.sessionId == expected.sessionId, current.target == expected.target,
+              current.requiresReload == expected.requiresReload, current.revisions == expected.revisions else {
+            throw GatherError.invalidParameter(field: "batch", reason: "交付批次或目标已变化，请刷新后重试")
+        }
+        return current.requiresReload
     }
 
-    /// 该会话是否**正等** Capture One 重载确认（门禁生效且 reload_acked_at 为空）。
-    ///
-    /// 供自动确认判定"写盘成功后能不能直接确认"：true → 保持 written，
-    /// 等 C1 reload 后再确认（状态条显示"待 C1 重载"）。
-    public func isAwaitingReloadAck(sessionId: String) throws -> Bool {
-        guard reloadAckGateEnabled else { return false }
-        let acked = try SessionReloadAckRepo(connection: connection).reloadAck(sessionId: sessionId)
-        guard let acked else { return true }
-        return acked.isEmpty
+    public func confirm(
+        sessionId: String, module: DeliveryModule, batch: DeliveryBatch? = nil
+    ) throws -> DeliveryConfirmSummary {
+        try confirm(sessionId: sessionId, modules: [module], batch: batch)
     }
 
-    // MARK: - confirm
-
-    /// 会话对某模块的确认：门禁读与 confirmed_at/状态更新在同一个事务内（P1-3）。
-    ///
-    /// 门禁只拦 pending/writing/failed/conflict（交付或 item）；written 合法。
-    /// 跨会话未确认不是抛错：本会话的 confirmed_at 先落地（进度可累积），
-    /// 返回的 DeliveryConfirmSummary.unconfirmedSessionIds 指名阻塞会话，delivery 留在
-    /// written，等对方 confirm 后才翻 synced（与 draft §5.4 的跨会话门禁一致）。
-    ///
-    /// 顺序不变：先查完整性，再查 reload-ack，最后才写状态；区别是这三步现在由
-    /// DeliveryRepo.confirm 在**同一个事务**内完成，门禁读与写入之间没有窄窗口。
-    /// 未 ack / 有阻断时 confirmed_at 不落地（避免"确认了一半"的假进度）。
-    public func confirm(sessionId: String, module: DeliveryModule) throws -> DeliveryConfirmSummary {
+    /// 同一授权涵盖多个模块时，只读一次批次。任何一个模块被阻断，整个确认回滚。
+    package func confirm(
+        sessionId: String, modules: [DeliveryModule], batch: DeliveryBatch?
+    ) throws -> DeliveryConfirmSummary {
         guard !sessionId.isEmpty else {
             throw DeliveryCoordinatorError.invalidArgument("sessionId 不能为空")
         }
+        let names = modules.map(\.rawValue).joined(separator: ",")
         // P2-8：session 只进短哈希，日志里不出现完整 sessionId。
         let trace = DeliveryTrace.text(
             id: DeliveryTrace.sessionToken(sessionId), revision: 0, phase: "confirm")
@@ -481,16 +450,25 @@ public struct DeliveryCoordinator: Sendable {
             // DB 阶段边界：完整性 / reload-ack 门禁与 confirm 的单事务合一。
             DeliveryTrace.log(
                 trace,
-                "event=start op=confirm phase=confirm module=\(module.rawValue)",
+                "event=start op=confirm phase=confirm module=\(names)",
                 level: .info)
-            let confirmed = try stateWriter.confirm(
-                scope: .module,
-                sessionId: sessionId,
-                module: module,
-                requireReloadAck: reloadAckGateEnabled)
+            let confirmed = try connection.transaction(.immediate) {
+                let gate = try checkBatch(sessionId: sessionId, expected: batch)
+                let results = try modules.map { module in
+                    try stateWriter.confirm(
+                        scope: .module, sessionId: sessionId, module: module, requireReloadAck: gate)
+                }
+                if results.count == 1 { return results[0] }
+                return DeliveryConfirmSummary(
+                    scope: .module,
+                    confirmedLinks: results.reduce(0) { $0 + $1.confirmedLinks },
+                    deliveriesSynced: results.reduce(0) { $0 + $1.deliveriesSynced },
+                    itemsSynced: results.reduce(0) { $0 + $1.itemsSynced },
+                    unconfirmedSessionIds: Set(results.flatMap(\.unconfirmedSessionIds)).sorted())
+            }
             DeliveryTrace.log(
                 trace,
-                "event=done op=confirm phase=confirm module=\(module.rawValue) "
+                "event=done op=confirm phase=confirm module=\(names) "
                     + "links=\(confirmed.confirmedLinks) deliveries=\(confirmed.deliveriesSynced) "
                     + "items=\(confirmed.itemsSynced) "
                     + "unconfirmed=\(confirmed.unconfirmedSessionIds.count)",
@@ -508,7 +486,7 @@ public struct DeliveryCoordinator: Sendable {
             }
             DeliveryTrace.log(
                 trace,
-                "event=failed op=confirm phase=confirm module=\(module.rawValue) "
+                "event=failed op=confirm phase=confirm module=\(names) "
                     + "reason=\(DeliveryTrace.reason(mapped))",
                 level: .warn)
             throw mapped
@@ -516,7 +494,7 @@ public struct DeliveryCoordinator: Sendable {
             // 事务失败（SQL/约束）带 phase + reason；路径/会话在这里脱敏（P2）。
             DeliveryTrace.log(
                 trace,
-                "event=failed op=confirm phase=confirm module=\(module.rawValue) "
+                "event=failed op=confirm phase=confirm module=\(names) "
                     + "reason=\(DeliveryTrace.reason(error))",
                 level: .warn)
             throw error
@@ -525,50 +503,63 @@ public struct DeliveryCoordinator: Sendable {
 
     // MARK: - cleanup / finalize
 
-    /// 清理本会话在本模块下已确认（synced）的交付。
-    ///
-    /// 每个交付独立走三段：prepare → 文件恢复 → advance(fileDone) → DB 删除 → finish。
-    /// 文件/DB 失败保留 intent 并继续处理下一个交付（单交付失败不拖垮整批）。
-    /// 已有未完成 intent 的交付会被跳过（由 replay() 统一重试，避免重复 prepare）。
+    /// 候选读取与快照校验在同一事务，随后仅处理这些交付；每次文件操作仍需复核修订。
+    private func withCleanupCandidates<T>(
+        _ id: String, batch: DeliveryBatch?, requireAck: Bool, _ read: (DeliverySummaryQuery) throws -> T
+    ) throws -> T {
+        try connection.transaction(.deferred) {
+            let gate = try checkBatch(sessionId: id, expected: batch)
+            if requireAck && gate, try reloads.reloadAck(sessionId: id)?.isEmpty != false {
+                throw DeliveryCoordinatorError.reloadNotAcknowledged(sessionId: id)
+            }
+            return try read(summaryQuery)
+        }
+    }
+
     public func cleanup(
-        sessionId: String,
-        module: DeliveryModule
+        sessionId: String, module: DeliveryModule, batch: DeliveryBatch? = nil
     ) async throws -> DeliveryCleanupSummary {
-        guard !sessionId.isEmpty else {
-            throw DeliveryCoordinatorError.invalidArgument("sessionId 不能为空")
+        let candidates = try withCleanupCandidates(sessionId, batch: batch, requireAck: false) {
+            try $0.syncedCandidates(sessionId: sessionId, module: module)
         }
-        return try await makeCleanupFlow().cleanup(sessionId: sessionId, module: module)
+        if module.replaysBeforeCleanup {
+            // 先校验用户授权，再重试持久化 intent。剩余 intent 由 cleanup 跳过并报告。
+            do {
+                for error in try await replay().errors {
+                    GatherLogger.log(DeliveryTrace.reason(error), level: .warn)
+                }
+            } catch {
+                GatherLogger.log(DeliveryTrace.reason(error), level: .warn)
+            }
+        }
+        return try await makeCleanupFlow().cleanup(sessionId: sessionId, module: module, candidates: candidates)
     }
 
-    /// 结束会话：只处理 synced 交付；**保留 XMP 原样**，删除 items/links/delivery
-    /// 与备份文件（刻意不 restore）。
-    ///
-    /// 与 cleanup 的差别只在文件阶段；DB 段复用 DeliveryRepo.deleteSyncedDelivery。
-    /// 仍走 intent 前滚：prepared → 删备份（fileDone）→ CAS 删行 → finish；
-    /// 任一步失败都保留 intent，replay() 可重试。冲突/非 synced 交付不是候选，
-    /// 原样保留（等用户裁决/重新写入）。
     public func finalize(
-        sessionId: String,
-        module: DeliveryModule
+        sessionId: String, module: DeliveryModule, batch: DeliveryBatch? = nil
     ) async throws -> DeliveryFinalizeSummary {
-        guard !sessionId.isEmpty else {
-            throw DeliveryCoordinatorError.invalidArgument("sessionId 不能为空")
+        let candidates = try withCleanupCandidates(sessionId, batch: batch, requireAck: true) {
+            try $0.syncedCandidates(sessionId: sessionId, module: module)
         }
-        try requireReloadAck(sessionId)
-        return try await makeCleanupFlow().finalize(sessionId: sessionId, module: module)
+        return try await makeCleanupFlow().finalize(sessionId: sessionId, module: module, candidates: candidates)
     }
 
-    /// 保留期回收（§3.1.4）的**唯一引擎入口**：按交付行结束一条已确认交付。
-    ///
-    /// 与 finalize(sessionId:module:) 的差别只有两处：
-    /// - 候选由调用方（MetadataRetentionService）按保留期选出，可能跨会话；
-    /// - reload-ack 门禁由调用方按会话判定后显式跳过未 ack 的会话（C1 仍显示旧值时
-    ///   备份是唯一还原点），因此本入口不再过门禁；
-    /// - module 视为 nil：整条交付（仍有未 synced item 时 DB 段门禁 fail-closed 拒绝，
-    ///   行与备份原样保留）。
-    ///
-    /// 不抛出：单条失败进 summary.errors，intent 保留，下次 GC/replay 重试。
-    /// 备份删除仍在 DB 事务提交之后（与 finalize 的顺序契约一致）。
+    /// 两模块必须共用同一批候选，首个模块清理掉的行不应导致下一模块的校验失败。
+    package func finalizeMetadata(
+        sessionId: String, modules: [DeliveryModule], batch: DeliveryBatch?
+    ) async throws -> [DeliveryFinalizeSummary] {
+        let groups = try withCleanupCandidates(sessionId, batch: batch, requireAck: true) { query in
+            try modules.map { try query.syncedCandidates(sessionId: sessionId, module: $0) }
+        }
+        var summaries: [DeliveryFinalizeSummary] = []
+        for (module, candidates) in zip(modules, groups) {
+            summaries.append(try await makeCleanupFlow().finalize(
+                sessionId: sessionId, module: module, candidates: candidates))
+        }
+        return summaries
+    }
+
+    /// 保留期回收只接受候选查询返回的快照。
     package func finalizeForRetention(
         _ candidate: MetadataLifecycleRow,
         sessionId: String = ""
@@ -584,11 +575,11 @@ public struct DeliveryCoordinator: Sendable {
     /// 改名会保留备份的 mtime。扫描时看似过期的孤儿，等目标锁交接后可能已被
     /// 迁入的交付认领。锁内按唯一目标键复核，当前有交付时保守保留该目标的备份。
     package func withUnclaimedBackupTarget<Value: Sendable>(
-        _ target: String, _ operation: @Sendable () throws -> Value?
+        _ target: String, _ operation: @Sendable (_ storagePath: String?) throws -> Value?
     ) async throws -> Value? {
         try await fileLock.run(path: target) {
             guard try deliveryRepo.get(target) == nil else { return nil }
-            return try operation()
+            return try operation(connection.storagePath)
         }
     }
 

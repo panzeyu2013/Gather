@@ -221,11 +221,7 @@ struct CullingInspector: View {
                 MetadataSyncBar(
                     sessionId: viewModel.sessionId,
                     api: viewModel.metadataAPI,
-                    c1Actions: MetadataSyncBarC1Actions(
-                        reload: { try await viewModel.reloadCaptureOneThrowing() },
-                        acknowledgeManualLoad: {
-                            try await viewModel.acknowledgeManualReloadThrowing()
-                        }))
+                    c1Actions: MetadataSyncBarC1Actions(culling: viewModel))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(GatherMetrics.Space.l)

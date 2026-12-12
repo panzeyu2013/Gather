@@ -163,7 +163,7 @@ private func makeWave3Bridge(
 ) -> CaptureOneBridge {
     CaptureOneBridge(
         reloadSettleDelay: .zero,
-        prepareReload: { sessionId in
+        prepareReload: { sessionId, _ in
             CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
         },
         appleScriptRunner: { script in
@@ -335,7 +335,7 @@ struct C1BridgeWave3WritebackTests {
         let scripts = LockedBox(Wave3ScriptLog())
         let bridge = CaptureOneBridge(
             reloadSettleDelay: .zero,
-            prepareReload: { sessionId in
+            prepareReload: { sessionId, _ in
                 CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
             },
             appleScriptRunner: { script in
@@ -398,7 +398,7 @@ struct C1BridgeWave3WritebackTests {
         let logs = LockedBox(Wave3ScriptLog())
         let bridge = CaptureOneBridge(
             reloadSettleDelay: .zero,
-            prepareReload: { sessionId in
+            prepareReload: { sessionId, _ in
                 CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
             },
             appleScriptRunner: { script in
@@ -440,7 +440,7 @@ struct C1BridgeWave3WritebackTests {
         let logs = LockedBox(Wave3ScriptLog())
         let bridge = CaptureOneBridge(
             reloadSettleDelay: .zero,
-            prepareReload: { sessionId in
+            prepareReload: { sessionId, _ in
                 CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
             },
             appleScriptRunner: { script in
@@ -662,7 +662,7 @@ private func makeRejectedColorTagBridge(
 ) -> CaptureOneBridge {
     CaptureOneBridge(
         reloadSettleDelay: .zero,
-        prepareReload: { sessionId in
+        prepareReload: { sessionId, _ in
             CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
         },
         appleScriptRunner: { script in
@@ -799,7 +799,7 @@ struct C1BridgeWave6RejectedColorTagWriteTests {
         let scripts = LockedBox(Wave3ScriptLog())
         let bridge = CaptureOneBridge(
             reloadSettleDelay: .zero,
-            prepareReload: { sessionId in
+            prepareReload: { sessionId, _ in
                 CaptureOneReloadPlan(targets: []) { ack.lock.withLock { ack.ids.append(sessionId) } }
             },
             appleScriptRunner: { script in

@@ -331,7 +331,8 @@ private actor StubCullingAPI: CullingAPI {
         ClientSelectionImportReport(picked: 0, applied: 0, skipped: 0)
     }
 
-    func confirmSync(_ sessionId: String) async throws -> Bool {
+    func updateDelivery(_ sessionId: String, action: DeliveryBatch.Action) async throws -> Bool {
+        guard case .confirm = action else { throw GatherError.invalidParameter(field: "delivery", reason: "not wired") }
         confirmSyncCalls.append(sessionId)
         return confirmSyncResult
     }

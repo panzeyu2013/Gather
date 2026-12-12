@@ -23,42 +23,24 @@ extension RootView {
 
     /// 未消费的入口意图离开目标页即失效：按**新目的地**决定保留哪几种 Kind，
     /// 其余在全部 workspace 上 take 掉（取出即清；旧实现清的是 4 个 pending 容器）。
-    func pruneWorkspaceIntents(previous: AppRoute, destination: AppRoute) {
-        let keepsGallery = destination.page == .gallery
-        let keepsCullingConflicts = destination.page == .culling
-        let keepsFaceAnalyze = destination.page == .faceKw
-        let keepsExportRange = destination.page == .export
-        let faceRoleSessionId = destination.page == .faceKw ? destination.sessionId : nil
-
+    func pruneWorkspaceIntents(destination: AppRoute) {
         for (sessionId, workspace) in sessionStore.workspaces {
-            if !keepsGallery {
+            let page = destination.sessionId == sessionId ? destination.page : nil
+            if page != .gallery {
                 _ = workspace.take(.galleryFilter)
                 _ = workspace.take(.galleryPhoto)
             }
-            if !keepsCullingConflicts { _ = workspace.take(.cullingConflicts) }
-            if !keepsFaceAnalyze { _ = workspace.take(.faceAnalyze) }
-            if !keepsExportRange { _ = workspace.take(.exportRange) }
-            // 角色意图只对目标会话的人脸页有效（同一页内保留给 .task take）。
-            if faceRoleSessionId != sessionId { _ = workspace.take(.faceRole) }
-        }
-
-        // 图库会话切换（gallery s1 → gallery s2）：s1 未消费的照片/筛选意图作废，
-        // 避免下次回到 s1 时静默弹出旧照片。
-        if case .session(let previousSessionId, .gallery) = previous {
-            if !Self.galleryStays(previousSessionId, destination) {
-                _ = sessionStore.workspaces[previousSessionId]?.take(.galleryPhoto)
-                _ = sessionStore.workspaces[previousSessionId]?.take(.galleryFilter)
+            if page != .culling { _ = workspace.take(.cullingConflicts) }
+            if page != .faceKw {
+                _ = workspace.take(.faceAnalyze)
+                _ = workspace.take(.faceRole)
             }
+            if page != .export { _ = workspace.take(.exportRange) }
         }
     }
 
     private static func isGalleryDestination(_ route: AppRoute) -> Bool {
         route.page == .gallery
-    }
-
-    private static func galleryStays(_ sessionId: String, _ route: AppRoute) -> Bool {
-        if case .session(let current, .gallery) = route { return current == sessionId }
-        return false
     }
 
     // MARK: - 工作区生命周期（SessionStore / SessionWorkspace）
@@ -88,7 +70,7 @@ extension RootView {
     /// .onChange(of: navigation.route) 的全部副作用（顺序逐字保留）。
     func handleDestinationChange(previous: AppRoute, destination: AppRoute) {
         // A9（审计 4）：未消费的入口意图离开即失效（只有对应目标页才有意义）。
-        pruneWorkspaceIntents(previous: previous, destination: destination)
+        pruneWorkspaceIntents(destination: destination)
         // B2（9-30 审查）：离开图库/相似度必须**显式**停轮询。页面是条件构建
         // （销毁），而 VM 由 workspace 持有——同会话页签切换不会 activate，
         // 不能只依赖页面的 onDisappear 分支。R4 P1-2 后页面的 onDisappear 也会

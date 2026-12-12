@@ -1,15 +1,69 @@
-// desktop/native/gather-core/Sources/GatherPersistence/Database/Repositories/AssetRepo+Scan.swift
-// 源：AssetRepo.swift（HEAD c4aa5b5）；纯拆分（scan/import），方法体/SQL/错误逐字未改。
-// 访问级：connection 为 internal；共享 helper 的放宽见 AssetRepo.swift 头部记账。
-
 import Foundation
 import GatherProtocol
 
 extension AssetRepo {
 
-    // ─────────────────────────── 回填 ───────────────────────────
+    private typealias PendingPhoto = (rowid: Int64, id: String, filepath: String, checksum: String)
+
+    private struct FileProbe {
+        let absolute: String
+        let volume: String
+        let info: TSFileStat?
+
+        init(_ path: String) {
+            absolute = TSPath.resolve(path)
+            info = tsStat(absolute)
+            let root = TSPath.root(absolute)
+            let device = info?.dev ?? tsStat(root)?.dev
+            volume = device.map { "dev:\($0)" } ?? "path:\(root)"
+        }
+    }
+
+    private struct ImportPlan {
+        var files: [String: FileProbe] = [:]
+        var missing: Set<String> = []
+    }
+
+    /// 先探测新照片和此前尚未关联资产的行。旧路径只有在探测时已缺失、
+    /// 提交时文件身份仍匹配的情况下才允许重连。
+    public func prepareBackfill(filepaths: [String], existingSession: String?) throws -> (String) throws -> Void {
+        var paths = Set(filepaths)
+        if let existingSession {
+            let unlinked = try connection.prepare("""
+                SELECT filepath FROM photos WHERE session_id = ?
+                AND (asset_id IS NULL OR asset_file_id IS NULL)
+                """).query([.text(existingSession)])
+            paths.formUnion(unlinked.compactMap { $0[0].textValue })
+        }
+        var plan = ImportPlan()
+        var identities: [String: [String]] = [:]
+        for path in paths {
+            try Task.checkCancellation()
+            let probe = FileProbe(path)
+            plan.files[path] = probe
+            if let info = probe.info { identities[probe.volume, default: []].append(String(info.ino)) }
+        }
+        for (volume, ids) in identities {
+            for chunk in ids.chunked(by: 500) {
+                try Task.checkCancellation()
+                let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
+                let rows = try connection.prepare("""
+                    SELECT normalized_path FROM asset_files
+                    WHERE volume_id = ? AND file_identity != '' AND file_identity IN (\(placeholders))
+                    """).query([.text(volume)] + chunk.map { .text($0) })
+                for row in rows {
+                    if let old = row[0].textValue, !paths.contains(old), !tsExists(old) { plan.missing.insert(old) }
+                }
+            }
+        }
+        return { [plan] sessionId in _ = try self.backfillSession(sessionId, plan: plan) }
+    }
 
     public func backfillSession(_ sessionId: String) throws -> BackfillResult {
+        try backfillSession(sessionId, plan: nil)
+    }
+
+    private func backfillSession(_ sessionId: String, plan: ImportPlan?) throws -> BackfillResult {
         var migrated: Int64 = 0
         var offline: Int64 = 0
         let total = Int64((try connection.prepare(
@@ -31,43 +85,35 @@ extension AssetRepo {
 
         do {
             while true {
+                if plan != nil { try Task.checkCancellation() }
                 let photos = try connection.prepare("""
-                    SELECT rowid AS migration_rowid, *
+                    SELECT rowid, id, filepath, checksum
                     FROM photos
                     WHERE session_id = ? AND rowid > ?
                       AND (asset_id IS NULL OR asset_file_id IS NULL)
                     ORDER BY rowid
                     LIMIT 250
-                  """).query([.text(sessionId), .int(cursor)]).map { PhotoBackfillRow(row: $0) }
-                if photos.isEmpty && cursor > 0 {
-                    let remaining = Int64((try connection.prepare("""
-                        SELECT COUNT(*) AS count
-                        FROM photos
-                        WHERE session_id = ? AND (asset_id IS NULL OR asset_file_id IS NULL)
-                      """).get([.text(sessionId)])?[0].intValue) ?? 0)
-                    if remaining > 0 {
-                        cursor = 0
-                        continue
-                    }
+                  """).queryMapped([.text(sessionId), .int(cursor)]) { row -> PendingPhoto in
+                    (row[0].intValue ?? 0, row[1].textValue ?? "", row[2].textValue ?? "", row[3].textValue ?? "")
                 }
-                if photos.isEmpty { break }
+                if photos.isEmpty {
+                    guard cursor > 0, try connection.prepare("""
+                        SELECT 1 FROM photos WHERE session_id = ? AND (asset_id IS NULL OR asset_file_id IS NULL) LIMIT 1
+                        """).get([.text(sessionId)]) != nil else { break }
+                    cursor = 0
+                    continue
+                }
                 var batchMigrated: Int64 = 0
                 var batchOffline: Int64 = 0
                 try connection.transaction {
-                    // per-photo 语句缓存（性能审计 R3）：旧实现每张照片重新 prepare ~14 条 SQL。
-                    // 缓存建在事务闭包内（资源生命周期=本批事务）：14 条语句全部在事务内创建，
-                    // 走**写连接**（DBConnection.prepare 只在 depth==0 时才借只读池），因此
-                    // 不占 readPoolSize 连接（见 DBStatementCache 文件头的 limit 说明）；
-                    // 语句随闭包结束 deinit，不跨事务边界复用。
-                    // 当前 ensurePhoto 使用 14 条 distinct SQL；留 2 条余量（评审 R3C-07：
-                    // 恰好相等时未来新增第 15 条会静默退化为逐张 prepare）。
+                    // 缓存只在本批事务内使用写连接，不占只读池。
                     let statements = DBStatementCache(limit: 16)
                     for photo in photos {
                         let result = try ensurePhoto(
-                            sessionId: sessionId, photo: photo, statements: statements)
+                            sessionId: sessionId, photo: photo, plan: plan, statements: statements)
                         batchMigrated += result.migrated
                         batchOffline += result.offline
-                        cursor = photo.migrationRowid
+                        cursor = photo.rowid
                     }
                     _ = try connection.prepare("""
                         UPDATE asset_backfill_state
@@ -100,7 +146,7 @@ extension AssetRepo {
     // ─────────────────────────── 私有：RAW/JPEG 候选 ───────────────────────────
 
     private func createRawJpegCandidates(_ sessionId: String) throws -> Int64 {
-        // Each file belongs to one asset, and each session stores that asset once.
+        typealias PairFile = (id: String, filename: String, normalizedPath: String, fileExtension: String)
         let files = try connection.prepare("""
             SELECT af.id, af.filename, af.normalized_path, af.extension
             FROM asset_files af
@@ -108,13 +154,8 @@ extension AssetRepo {
             JOIN session_assets sa ON sa.asset_id = am.asset_id
             WHERE sa.session_id = ?
               AND af.extension IN (\(Self.sqlExtensionList(Self.rawExtensions.union(Self.rawPairingExtensions))))
-          """).queryMapped([.text(sessionId)]) { row in
-            RawJpegFileRow(
-                id: row[0].textValue ?? "",
-                filename: row[1].textValue ?? "",
-                normalizedPath: row[2].textValue ?? "",
-                fileExtension: row[3].textValue ?? ""
-            )
+          """).queryMapped([.text(sessionId)]) { row -> PairFile in
+            (row[0].textValue ?? "", row[1].textValue ?? "", row[2].textValue ?? "", row[3].textValue ?? "")
         }
         guard files.contains(where: { Self.rawPairingExtensions.contains($0.fileExtension) }) else { return 0 }
 
@@ -122,11 +163,11 @@ extension AssetRepo {
             let directory: String
             let stem: String
         }
-        func pairingKey(_ file: RawJpegFileRow, stem: String) -> PairingKey {
+        func pairingKey(_ file: PairFile, stem: String) -> PairingKey {
             PairingKey(directory: TSPath.dirname(file.normalizedPath).lowercased(), stem: stem)
         }
         var rawStems = Set<String>()
-        var candidatesByKey: [PairingKey: (raws: [RawJpegFileRow], counterparts: [RawJpegFileRow])] = [:]
+        var candidatesByKey: [PairingKey: (raws: [PairFile], counterparts: [PairFile])] = [:]
         for file in files where Self.rawExtensions.contains(file.fileExtension) {
             let stem = TSPath.stem(file.filename).lowercased()
             rawStems.insert(stem)
@@ -185,14 +226,8 @@ extension AssetRepo {
                         "rightRole": JSONValue.string(memberRole(jpeg.fileExtension)),
                     ])
                     _ = try candidateInsert.run([
-                        .text(candidateId),
-                        .text(raw.id),
-                        .text(jpeg.id),
-                        .real(unambiguous ? 0.85 : 0.7),
-                        .text(try JSONValue.stringify(evidence)),
-                        .text("pending"),
-                        .text(timestamp),
-                        .text(timestamp),
+                        .text(candidateId), .text(raw.id), .text(jpeg.id), .real(unambiguous ? 0.85 : 0.7),
+                        .text(try JSONValue.stringify(evidence)), .text("pending"), .text(timestamp), .text(timestamp),
                     ])
                     created += 1
                 }
@@ -205,57 +240,47 @@ extension AssetRepo {
 
     private func ensurePhoto(
         sessionId: String,
-        photo: PhotoBackfillRow,
+        photo: PendingPhoto,
+        plan: ImportPlan?,
         statements: DBStatementCache
     ) throws -> (migrated: Int64, offline: Int64) {
-        let absolute = TSPath.resolve(photo.filepath)
+        let probe: FileProbe
+        if let plan {
+            guard let measured = plan.files[photo.filepath] else {
+                // 预检后新出现的待回填行由下一次扫描处理，当前批次不在事务中补做 IO。
+                throw PersistenceError(code: .ASSET_RELINK_NO_VERIFIED_FILE)
+            }
+            probe = measured
+        } else {
+            probe = FileProbe(photo.filepath)
+        }
+        let absolute = probe.absolute
         let normalizedPath = TSPath.normalize(absolute)
         let extensionWithDot = TSPath.extname(absolute).lowercased()
-        var fileSize: Int64 = 0
-        var mtimeMs: Double = 0
-        var deviceId: Int64?
-        var fileIdentity = ""
-        var onlineStatus = "online"
-        if let info = tsStat(absolute) {
-            fileSize = info.size
-            mtimeMs = info.mtimeMs
-            deviceId = info.dev
-            fileIdentity = String(info.ino)
-        } else {
-            onlineStatus = "offline"
-        }
+        let fileSize = probe.info?.size ?? 0
+        let mtimeMs = probe.info?.mtimeMs ?? 0
+        let fileIdentity = probe.info.map { String($0.ino) } ?? ""
+        let onlineStatus = probe.info == nil ? "offline" : "online"
+        let volumeId = probe.volume
         let timestamp = nowISOString()
-        let volumeId: String
-        if let deviceId {
-            volumeId = "dev:\(deviceId)"
-        } else if let rootStat = tsStat(TSPath.root(absolute)) {
-            volumeId = "dev:\(rootStat.dev)"
-        } else {
-            volumeId = "path:\(TSPath.root(absolute))"
-        }
 
-        var file: AssetFileRefRow?
-        if !fileIdentity.isEmpty {
-            // asset_files：14 列（TableColumns.assetFiles；内联读取 0=id / 3=normalized_path）
-            file = try statements.statement(connection, """
-                SELECT \(TableColumns.sql(TableColumns.assetFiles)) FROM asset_files
-                WHERE volume_id = ? AND file_identity = ?
-                ORDER BY updated_at DESC LIMIT 1
-              """).get([.text(volumeId), .text(fileIdentity)]).map {
-                AssetFileRefRow(id: $0[0].textValue ?? "", normalizedPath: $0[3].textValue ?? "")
-            }
-        }
-        if file == nil {
-            // asset_files：14 列（TableColumns.assetFiles；内联读取 0=id / 3=normalized_path）
-            file = try statements.statement(
-                connection,
-                "SELECT \(TableColumns.sql(TableColumns.assetFiles)) FROM asset_files WHERE normalized_path = ? ORDER BY updated_at DESC LIMIT 1"
-            ).get([.text(normalizedPath)]).map {
-                AssetFileRefRow(id: $0[0].textValue ?? "", normalizedPath: $0[3].textValue ?? "")
-            }
-        }
-        if let file {
-            let previousPath = file.normalizedPath
+        // 先按卷和 inode 唯一定位。缺失时沿索引跳到下一个卷，逐卷点查路径。
+        // 直接 WHERE normalized_path 会为每个新文件扫一遍整张资产表。
+        let prior = try statements.statement(connection, """
+            SELECT id, normalized_path FROM asset_files WHERE id = COALESCE(
+                (SELECT id FROM asset_files WHERE volume_id = ? AND file_identity != '' AND file_identity = ?),
+                (WITH RECURSIVE volumes(volume) AS (
+                    SELECT MIN(volume_id) FROM asset_files
+                    UNION ALL
+                    SELECT (SELECT MIN(volume_id) FROM asset_files WHERE volume_id > volumes.volume)
+                    FROM volumes WHERE volume IS NOT NULL
+                )
+                SELECT id FROM asset_files WHERE volume_id IN (SELECT volume FROM volumes)
+                  AND normalized_path = ? ORDER BY updated_at DESC LIMIT 1)
+            )
+            """).get([.text(volumeId), .text(fileIdentity), .text(normalizedPath)])
+        let fileId = prior?[0].textValue ?? newUUIDString()
+        if let previousPath = prior?[1].textValue {
             _ = try statements.statement(connection, """
                 UPDATE asset_files
                 SET volume_id = ?, file_identity = CASE WHEN ? != '' THEN ? ELSE file_identity END,
@@ -265,24 +290,16 @@ extension AssetRepo {
                     last_seen_at = ?, updated_at = ?
                 WHERE id = ?
               """).run([
-                .text(volumeId),
-                .text(fileIdentity), .text(fileIdentity),
-                .text(normalizedPath),
-                .text(TSPath.basename(absolute)),
-                .text(extensionWithDot),
-                .int(fileSize),
-                .real(mtimeMs),
-                .text(photo.checksum), .text(photo.checksum),
-                .text(onlineStatus),
-                .text(timestamp),
-                .text(timestamp),
-                .text(file.id),
+                .text(volumeId), .text(fileIdentity), .text(fileIdentity), .text(normalizedPath),
+                .text(TSPath.basename(absolute)), .text(extensionWithDot), .int(fileSize), .real(mtimeMs),
+                .text(photo.checksum), .text(photo.checksum), .text(onlineStatus),
+                .text(timestamp), .text(timestamp), .text(fileId),
             ])
-            if !previousPath.isEmpty && previousPath != normalizedPath && !tsExists(previousPath) {
-                try retargetPhotosPath(assetFileId: file.id, path: normalizedPath, timestamp: timestamp)
+            if !previousPath.isEmpty, previousPath != normalizedPath,
+               plan?.missing.contains(previousPath) ?? !tsExists(previousPath) {
+                try retargetPhotosPath(assetFileId: fileId, path: normalizedPath, timestamp: timestamp)
             }
         } else {
-            let fileId = newUUIDString()
             _ = try statements.statement(connection, """
                 INSERT INTO asset_files (
                   id, volume_id, file_identity, normalized_path, filename, extension, media_type,
@@ -295,51 +312,34 @@ extension AssetRepo {
                 .int(fileSize), .real(mtimeMs), .text(photo.checksum), .text(onlineStatus),
                 .text(timestamp), .text(timestamp), .text(timestamp),
             ])
-            file = AssetFileRefRow(id: fileId, normalizedPath: normalizedPath)
         }
 
-        let fileId = file!.id
-        var membership = try statements.statement(connection,
+        let status = onlineStatus == "online" ? "active" : "offline_unverified"
+        let assetId: String
+        if let current = try statements.statement(connection,
             "SELECT asset_id FROM asset_members WHERE file_id = ?"
-        ).get([.text(fileId)])?[0].textValue
-        if membership == nil {
-            let assetId = newUUIDString()
-            // V1 assets 已删除 capture_fingerprint（指纹由 asset_members/files 派生）。
+        ).get([.text(fileId)])?[0].textValue {
+            assetId = current
+            _ = try statements.statement(connection, "UPDATE assets SET status = ?, updated_at = ? WHERE id = ?")
+                .run([.text(status), .text(timestamp), .text(assetId)])
+        } else {
+            assetId = newUUIDString()
             _ = try statements.statement(connection,
                 "INSERT INTO assets (id, status, created_at, updated_at) VALUES (?, ?, ?, ?)"
-            ).run([
-                .text(assetId),
-                .text(onlineStatus == "online" ? "active" : "offline_unverified"),
-                .text(timestamp), .text(timestamp),
-            ])
+            ).run([.text(assetId), .text(status), .text(timestamp), .text(timestamp)])
             _ = try statements.statement(connection,
                 "INSERT INTO asset_members (asset_id, file_id, member_role, is_primary, binding_source) VALUES (?, ?, ?, 1, ?)"
             ).run([.text(assetId), .text(fileId), .text(memberRole(extensionWithDot)), .text("backfill")])
-            membership = assetId
-        }
-
-        let importOrder: Int64
-        if photo.migrationRowid != 0 {
-            importOrder = photo.migrationRowid
-        } else {
-            importOrder = Int64((try statements.statement(connection, "SELECT rowid FROM photos WHERE id = ?")
-                .get([.text(photo.id)])?[0].intValue) ?? 0)
         }
         _ = try statements.statement(connection, """
             INSERT INTO session_assets (session_id, asset_id, display_file_id, import_order, added_at)
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(session_id, asset_id) DO UPDATE SET display_file_id = excluded.display_file_id
           """).run([
-            .text(sessionId), .text(membership ?? ""), .text(fileId),
-            .int(importOrder), .text(timestamp),
+            .text(sessionId), .text(assetId), .text(fileId), .int(photo.rowid), .text(timestamp),
         ])
-        _ = try statements.statement(connection, "UPDATE assets SET status = ?, updated_at = ? WHERE id = ?")
-            .run([
-                .text(onlineStatus == "online" ? "active" : "offline_unverified"),
-                .text(timestamp), .text(membership ?? ""),
-            ])
         _ = try statements.statement(connection, "UPDATE photos SET asset_id = ?, asset_file_id = ? WHERE id = ?")
-            .run([.text(membership ?? ""), .text(fileId), .text(photo.id)])
+            .run([.text(assetId), .text(fileId), .text(photo.id)])
 
         let sidecarPath = TSPath.xmpSidecarPath(absolute)
         let bindingId = newUUIDString()

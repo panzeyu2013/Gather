@@ -140,6 +140,7 @@ public final class SessionWorkspace: Identifiable {
         isVisible = visible
         lifecycle = visible ? .active : .suspended
         guard !visible else { return }
+        _ = take(.exportRange)
         for page in Self.lifecycleOrder {
             pageModels[page]?.setVisible(false)
         }
@@ -158,6 +159,14 @@ public final class SessionWorkspace: Identifiable {
             // debug 用 assertionFailure 把「漏登记」暴露在第一次切页时。
             assertionFailure("SessionWorkspace 未登记页面 \(page.rawValue) 的生命周期模型")
             return
+        }
+        // 页签进入时消费一次，重复 onAppear 不覆盖用户手动调整的范围。
+        if page == .export, visible, !export.isPageVisible {
+            if case let .exportRange(intent)? = take(.exportRange) {
+                export.applyRangeIntent(intent)
+            } else {
+                export.clearTransientSelectedScope()
+            }
         }
         model.setVisible(visible)
     }
@@ -184,6 +193,10 @@ public final class SessionWorkspace: Identifiable {
 
     public func enqueue(_ intent: WorkspaceIntent) {
         guard lifecycle != .closed else { return }
+        if case let .exportRange(range) = intent, export.isPageVisible {
+            export.applyRangeIntent(range)
+            return
+        }
         pendingIntents[intent.kind] = intent
     }
 

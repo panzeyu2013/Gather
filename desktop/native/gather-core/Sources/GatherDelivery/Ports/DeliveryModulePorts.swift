@@ -1,18 +1,4 @@
-// desktop/native/gather-core/Sources/GatherDelivery/Ports/DeliveryModulePorts.swift
-// WP2b：模块适配器（替代 Coordinator 上 3 组共 14 个 public 转发方法）。
-//
-// 迁移前：DeliveryCoordinator 直接 conform CullingDeliveryPort / FaceKwDeliveryPort /
-// SimilarityDeliveryPort，14 个方法体全是「module 常量 + 一行转发」；同一组 5 个
-// 操作 × 3 个模块，60% 的公开面是复制。
-//
-// 迁移后：
-// - DeliveryEngine：交付引擎的 6 个通用操作（Confirm/Cleanup/Finalize/Mirror/
-//   MetadataSummary/Replay），Coordinator 是它的唯一生产实现；
-// - DeliveryModuleAdapter：模块适配器协议，只有 5 个方法 + module/capabilities/engine；
-//   模块差异（culling 有 finalize/metadataSummary，face/similarity 没有）由
-//   capabilities 显式表达，越权调用抛 unsupportedCapability；
-// - 旧 feature 端口协议与 14 个转发已删除；当前公开面只有上述两者。
-
+// 能力校验与模块选择由适配器负责，批次快照原样传给引擎。
 import Foundation
 import GatherPersistence
 import GatherProtocol
@@ -21,9 +7,10 @@ import GatherProtocol
 
 /// 交付引擎的通用操作（Coordinator 的模块无关公开面）。
 public protocol DeliveryEngine: Sendable {
-    func confirm(sessionId: String, module: DeliveryModule) throws -> DeliveryConfirmSummary
-    func cleanup(sessionId: String, module: DeliveryModule) async throws -> DeliveryCleanupSummary
-    func finalize(sessionId: String, module: DeliveryModule) async throws -> DeliveryFinalizeSummary
+    var reloadAckGateEnabled: Bool { get }
+    func confirm(sessionId: String, module: DeliveryModule, batch: DeliveryBatch?) throws -> DeliveryConfirmSummary
+    func cleanup(sessionId: String, module: DeliveryModule, batch: DeliveryBatch?) async throws -> DeliveryCleanupSummary
+    func finalize(sessionId: String, module: DeliveryModule, batch: DeliveryBatch?) async throws -> DeliveryFinalizeSummary
     func mirrorWriteback(
         sessionId: String,
         module: DeliveryModule,
@@ -34,6 +21,39 @@ public protocol DeliveryEngine: Sendable {
 }
 
 extension DeliveryCoordinator: DeliveryEngine {}
+
+public extension DeliveryEngine {
+    var reloadAckGateEnabled: Bool { true }
+}
+
+extension DeliveryModule {
+    /// 无独立 flush 命令的模块，允许用户通过清理重试待完成的文件操作。
+    var replaysBeforeCleanup: Bool { self == .faceKeyword || self == .similarity }
+}
+
+package extension DeliveryModuleAdapter {
+    /// 挑片、人脸关键词和相似度沿用同一组用户可见错误码。
+    func confirmSync(sessionId: String, batch: DeliveryBatch?) throws {
+        do {
+            let summary = try confirm(sessionId: sessionId, batch: batch)
+            if let blocker = summary.unconfirmedSessionIds.first {
+                throw DeliveryError.otherSessionNotConfirmed(sessionId: blocker)
+            }
+        } catch DeliveryCoordinatorError.confirmIncomplete {
+            throw DeliveryError.confirmIncomplete
+        } catch DeliveryCoordinatorError.reloadNotAcknowledged {
+            throw DeliveryError.confirmRequiresSync
+        }
+    }
+
+    func cleanupSync(sessionId: String, batch: DeliveryBatch?) async throws -> CleanupResult {
+        let summary = try await cleanup(sessionId: sessionId, batch: batch)
+        let conflicts = summary.conflictedXmpPaths.map {
+            MetadataWritebackFailure.from(DeliveryError.externallyModified, xmpPath: $0).description
+        }
+        return CleanupResult(deletedCount: summary.deletedCount, errors: summary.errors + conflicts)
+    }
+}
 
 // MARK: - 适配器
 
@@ -84,9 +104,9 @@ public protocol DeliveryModuleAdapter: Sendable {
     /// 旧端口（replayPendingDeliveries 等引擎级操作）的转发依赖；不暴露内部行。
     var engine: any DeliveryEngine { get }
 
-    func confirm(sessionId: String) throws -> DeliveryConfirmSummary
-    func cleanup(sessionId: String) async throws -> DeliveryCleanupSummary
-    func finalize(sessionId: String) async throws -> DeliveryFinalizeSummary
+    func confirm(sessionId: String, batch: DeliveryBatch?) throws -> DeliveryConfirmSummary
+    func cleanup(sessionId: String, batch: DeliveryBatch?) async throws -> DeliveryCleanupSummary
+    func finalize(sessionId: String, batch: DeliveryBatch?) async throws -> DeliveryFinalizeSummary
     func mirrorWriteback(
         sessionId: String,
         items: [DeliveryWritebackMirrorItem]
@@ -110,19 +130,19 @@ public struct CoordinatorDeliveryAdapter: DeliveryModuleAdapter {
         self.engine = engine
     }
 
-    public func confirm(sessionId: String) throws -> DeliveryConfirmSummary {
+    public func confirm(sessionId: String, batch: DeliveryBatch?) throws -> DeliveryConfirmSummary {
         try require(.confirm)
-        return try engine.confirm(sessionId: sessionId, module: module)
+        return try engine.confirm(sessionId: sessionId, module: module, batch: batch)
     }
 
-    public func cleanup(sessionId: String) async throws -> DeliveryCleanupSummary {
+    public func cleanup(sessionId: String, batch: DeliveryBatch?) async throws -> DeliveryCleanupSummary {
         try require(.cleanup)
-        return try await engine.cleanup(sessionId: sessionId, module: module)
+        return try await engine.cleanup(sessionId: sessionId, module: module, batch: batch)
     }
 
-    public func finalize(sessionId: String) async throws -> DeliveryFinalizeSummary {
+    public func finalize(sessionId: String, batch: DeliveryBatch?) async throws -> DeliveryFinalizeSummary {
         try require(.finalize)
-        return try await engine.finalize(sessionId: sessionId, module: module)
+        return try await engine.finalize(sessionId: sessionId, module: module, batch: batch)
     }
 
     public func mirrorWriteback(

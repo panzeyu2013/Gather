@@ -25,9 +25,9 @@ public struct MetadataTarget: Equatable, Sendable {
     }
 }
 
-public enum MetadataTargetPolicy {
+package enum MetadataTargetPolicy {
     /// - mode: 设置值（auto / sidecar / embedded），未知值按 sidecar 处理（保守）。
-    public static func resolve(
+    package static func resolve(
         photoPath: String,
         mode: String,
         sidecarExists: Bool,
@@ -43,7 +43,7 @@ public enum MetadataTargetPolicy {
         }
     }
 
-    public static func isJPEG(_ path: String) -> Bool {
+    package static func isJPEG(_ path: String) -> Bool {
         let ext = (path as NSString).pathExtension.lowercased()
         return ext == "jpg" || ext == "jpeg"
     }

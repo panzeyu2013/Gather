@@ -195,6 +195,7 @@ public final class PhotoRepo: Sendable {
     }
 
     private let connection: DBConnection
+    public var photoStoragePath: String? { connection.storagePath }
 
     func usesConnection(_ other: DBConnection) -> Bool { connection === other }
 

@@ -439,74 +439,17 @@ public final class SimilarityService {
     /// sim.confirm_sync：由 DeliveryCoordinator 确认（module=.similarity）。
     /// 错误码保持旧 UI 认得的 XMP_CONFIRM_INCOMPLETE / XMP_CONFIRM_REQUIRES_SYNC /
     /// XMP_CONFIRM_OTHER_SESSION_PENDING。
-    public func confirmSync(sessionId: String) async throws -> Bool {
-        _ = try confirmDelivery(sessionId: sessionId)
+    public func confirmSync(sessionId: String, batch: DeliveryBatch? = nil) async throws -> Bool {
+        try delivery.confirmSync(sessionId: sessionId, batch: batch)
         return true
     }
 
     /// sim.cleanup：由 DeliveryCoordinator 清理（module=.similarity）。
     /// 外部修改的交付标 conflict、不恢复、不删行；文件/DB 失败保留 intent。
     /// 破坏性确认门禁（Confirmed<T>）在 API 层，本方法只承接已确认的调用。
-    /// 本域没有 flush/retry_sync 命令，cleanup 是唯一重试入口，先回放未完成 intent。
-    public func cleanup(sessionId: String) async throws -> CleanupResult {
-        await replayPendingDeliveries(reason: "similarity cleanup", sessionId: sessionId)
-        let summary = try await delivery.cleanup(sessionId: sessionId)
-        return Self.cleanupResult(from: summary)
-    }
-
-    // MARK: - 交付（Cut 2 / S5c-2b-2）
-
-    /// confirm 的唯一出口：coordinator 错误 → 旧码。
-    private func confirmDelivery(sessionId: String) throws -> DeliveryConfirmSummary {
-        let summary: DeliveryConfirmSummary
-        do {
-            summary = try delivery.confirm(sessionId: sessionId)
-        } catch let error as DeliveryCoordinatorError {
-            switch error {
-            case .confirmIncomplete(let blockers):
-                GatherLogger.log(
-                    "similarity confirm blocked (\(sessionId)): " + blockers.joined(separator: ","),
-                    level: .warn
-                )
-                throw DeliveryError.confirmIncomplete
-            case .reloadNotAcknowledged:
-                throw DeliveryError.confirmRequiresSync
-            default:
-                throw error
-            }
-        }
-        if let blocker = summary.unconfirmedSessionIds.first {
-            // 本会话 confirmed_at 已先落地；交付留在 written 等对方确认（旧语义）。
-            throw DeliveryError.otherSessionNotConfirmed(sessionId: blocker)
-        }
-        return summary
-    }
-
-    /// DeliveryCleanupSummary → 旧 CleanupResult（协议/UI 契约不变）。
-    private static func cleanupResult(from summary: DeliveryCleanupSummary) -> CleanupResult {
-        var errors = summary.errors
-        for path in summary.conflictedXmpPaths {
-            errors.append(
-                MetadataWritebackFailure.from(
-                    DeliveryError.externallyModified,
-                    xmpPath: path
-                ).description
-            )
-        }
-        return CleanupResult(deletedCount: summary.deletedCount, errors: errors)
-    }
-
-    /// cleanup 前的 intent 回放（本域无 flush 命令）。失败只记日志：未完成的 intent
-    /// 仍由 cleanup 的 INTENT_PENDING 跳过保护，不会静默丢。
-    private func replayPendingDeliveries(reason: String, sessionId: String) async {
-        do {
-            let replay = try await delivery.engine.replay()
-            for error in replay.errors {
-                GatherLogger.log("\(reason) replay (\(sessionId)): \(error)", level: .warn)
-            }
-        } catch {
-            GatherLogger.log("\(reason) replay (\(sessionId)): \(error)", level: .warn)
-        }
+    /// 本域没有 flush/retry_sync 命令，cleanup 是唯一重试入口，通过批次校验后回放未完成 intent。
+    public func cleanup(sessionId: String, batch: DeliveryBatch? = nil) async throws -> CleanupResult {
+        return try await delivery.cleanupSync(sessionId: sessionId, batch: batch)
     }
 
     /// 镜像候选（旧写回行与 result 归一到同一形状，避免两套循环漂移）。

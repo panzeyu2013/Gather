@@ -296,9 +296,10 @@ public struct DeliveryStateWriter: Sendable {
     func deleteItems(
         xmpPath: String,
         module: DeliveryModule? = nil,
-        statuses: Set<DeliveryItemStatus> = [.pending, .failed]
+        statuses: Set<DeliveryItemStatus> = [.pending, .failed],
+        expected: DeliveryRow? = nil
     ) throws -> Int {
-        try repo.deleteItems(xmpPath: xmpPath, module: module, statuses: statuses)
+        try repo.deleteItems(xmpPath: xmpPath, module: module, statuses: statuses, expected: expected)
     }
 
     func updateItemAttributes(_ updates: [(itemId: Int64, attributes: [String: JSONValue])]) throws {

@@ -74,9 +74,9 @@ extension FaceKwService {
     /// S5c-2b-2 起由 DeliveryCoordinator 确认（module=.faceKeyword）：
     /// 门禁读 + 单事务推进；不再写 sessions.writeback_status（D-021）。
     /// 错误码保持旧 UI 认得的 XMP_CONFIRM_INCOMPLETE / XMP_CONFIRM_REQUIRES_SYNC /
-    /// XMP_CONFIRM_OTHER_SESSION_PENDING（见 confirmDelivery）。
-    public func confirmSync(sessionId: String) async throws -> Bool {
-        _ = try confirmDelivery(sessionId: sessionId)
+    /// XMP_CONFIRM_OTHER_SESSION_PENDING。
+    public func confirmSync(sessionId: String, batch: DeliveryBatch? = nil) async throws -> Bool {
+        try delivery.confirmSync(sessionId: sessionId, batch: batch)
         return true
     }
 
@@ -84,72 +84,11 @@ extension FaceKwService {
     ///
     /// S5c-2b-2 起由 DeliveryCoordinator 清理（module=.faceKeyword）：
     /// 外部修改的交付标 conflict、不恢复、不删行；文件/DB 失败保留 intent。
-    /// 本域没有 flush/retry_sync 命令，cleanup 是唯一的用户重试入口，因此先回放
-    /// 未完成的 intent（失败只记日志，不阻断本次清理）。
-    public func cleanup(sessionId: String, confirmed: Bool) async throws -> FaceKwCleanupResult {
+    /// 本域没有 flush/retry_sync 命令，cleanup 是唯一的用户重试入口，通过批次校验后回放未完成的 intent。
+    public func cleanup(sessionId: String, confirmed: Bool, batch: DeliveryBatch? = nil) async throws -> FaceKwCleanupResult {
         guard confirmed else { throw FaceKwServiceError.cleanupConfirmRequired }
-        await replayPendingDeliveries(reason: "face_kw cleanup", sessionId: sessionId)
-        let summary = try await delivery.cleanup(sessionId: sessionId)
-        return Self.cleanupResult(from: summary)
-    }
-
-    // MARK: - 交付（Cut 2 / S5c-2b-2）
-
-    /// confirm 的唯一出口：coordinator 错误 → 旧码。
-    private func confirmDelivery(sessionId: String) throws -> DeliveryConfirmSummary {
-        let summary: DeliveryConfirmSummary
-        do {
-            summary = try delivery.confirm(sessionId: sessionId)
-        } catch let error as DeliveryCoordinatorError {
-            switch error {
-            case .confirmIncomplete(let blockers):
-                // 旧码保持可读；阻断项进日志（UI 文案只认码值）。
-                GatherLogger.log(
-                    "face_kw confirm blocked (\(sessionId)): " + blockers.joined(separator: ","),
-                    level: .warn
-                )
-                throw DeliveryError.confirmIncomplete
-            case .reloadNotAcknowledged:
-                // §5.4-2：Capture One 未确认重载 → 旧 UI 认得的"还不能收口"码。
-                throw DeliveryError.confirmRequiresSync
-            default:
-                throw error
-            }
-        }
-        if let blocker = summary.unconfirmedSessionIds.first {
-            // 本会话 confirmed_at 已先落地；交付留在 written 等对方确认（旧语义）。
-            throw DeliveryError.otherSessionNotConfirmed(sessionId: blocker)
-        }
-        return summary
-    }
-
-    /// DeliveryCleanupSummary → 旧 FaceKwCleanupResult（协议/UI 契约不变）。
-    /// 外部修改冲突按路径回填 XMP_EXTERNALLY_MODIFIED（旧链路 throw externallyModified
-    /// 的同码文案），可重试失败保留在 errors。
-    private static func cleanupResult(from summary: DeliveryCleanupSummary) -> FaceKwCleanupResult {
-        var errors = summary.errors
-        for path in summary.conflictedXmpPaths {
-            errors.append(
-                MetadataWritebackFailure.from(
-                    DeliveryError.externallyModified,
-                    xmpPath: path
-                ).description
-            )
-        }
-        return FaceKwCleanupResult(deletedCount: summary.deletedCount, errors: errors)
-    }
-
-    /// cleanup 前的 intent 回放（本域无 flush 命令）。失败只记日志：
-    /// 未完成的 intent 仍由 cleanup 的 INTENT_PENDING 跳过保护，不会静默丢。
-    private func replayPendingDeliveries(reason: String, sessionId: String) async {
-        do {
-            let replay = try await delivery.engine.replay()
-            for error in replay.errors {
-                GatherLogger.log("\(reason) replay (\(sessionId)): \(error)", level: .warn)
-            }
-        } catch {
-            GatherLogger.log("\(reason) replay (\(sessionId)): \(error)", level: .warn)
-        }
+        let result = try await delivery.cleanupSync(sessionId: sessionId, batch: batch)
+        return FaceKwCleanupResult(deletedCount: result.deletedCount, errors: result.errors)
     }
 
     /// 写回执行结果 → 交付镜像（S5c-2b-2 过渡双写）。

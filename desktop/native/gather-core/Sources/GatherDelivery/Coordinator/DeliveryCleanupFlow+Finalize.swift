@@ -31,13 +31,13 @@ extension DeliveryCleanupFlow {
     /// 不再阻止"删自己的 item"，但会阻止删行/备份（retained 分支）。
     func finalize(
         sessionId: String,
-        module: DeliveryModule
+        module: DeliveryModule,
+        candidates: [DeliveryRow]
     ) async throws -> DeliveryFinalizeSummary {
         guard !sessionId.isEmpty else {
             throw DeliveryCoordinatorError.invalidArgument("sessionId 不能为空")
         }
         let startedAtMs = DeliveryTrace.nowMs()
-        let candidates = try summaryQuery.syncedCandidates(sessionId: sessionId, module: module)
         let backlog = try intents.pending()
         var activeIntents = Set(backlog.all.map(\.xmpPath))
         var totals = FinalizeStepOutcome()
@@ -487,7 +487,7 @@ extension DeliveryCleanupFlow {
         // 共享文件：只删本模块的 synced item（单事务、幂等），行与备份保留。
         do {
             _ = try writer.deleteItems(
-                xmpPath: current.xmpPath, module: module, statuses: [.synced])
+                xmpPath: current.xmpPath, module: module, statuses: [.synced], expected: current)
         } catch {
             var step = FinalizeStepOutcome()
             step.skipped = 1

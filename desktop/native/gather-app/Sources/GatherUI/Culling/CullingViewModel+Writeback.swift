@@ -138,78 +138,52 @@ extension CullingViewModel {
     ///
     /// 注入了协调器（C1RoundTripReloading）时走它的串行队列：手动点击不会与
     /// 后台的自动 reload 并发，也不会绕过失败抑制/观测。未注入时退回桥直连（旧行为）。
-    public func reloadCaptureOne() async {
+    public func reloadCaptureOne(batch: DeliveryBatch? = nil) async {
         do {
-            try await reloadCaptureOneThrowing()
+            try await reloadCaptureOneThrowing(batch: batch)
             notice = CullingNotice("Capture One 已重新加载元数据，现在可以确认同步")
             errorMessage = nil
-        } catch {
-            errorMessage = c1CommandError(error)
-        }
+        } catch { errorMessage = c1CommandError(error) }
     }
 
-    /// reload 的抛错版本（G9：元数据/模板写回页也走同一条串行队列）。
-    ///
-    /// 状态同步（reloadAcked 投影 + 领域广播）收在这里：手动按钮与元数据状态条
-    /// 共用同一实现，不会出现"按钮置位了但别的页面没收到"。错误统一转成
-    /// CommandError（调用方只需上屏，不再猜错误类型）。
-    func reloadCaptureOneThrowing() async throws {
+    func reloadCaptureOneThrowing(batch: DeliveryBatch?) async throws {
         do {
-            try await reloadMetadataThroughRoundTrip()
+            if let coordinator = captureOne as? any C1RoundTripReloading {
+                try await coordinator.reloadMetadata(sessionId: sessionId, batch: batch)
+            } else {
+                guard batch == nil else { throw GatherError(code: .C1_SCRIPT_FAILED) }
+                try await captureOne.reloadMetadata(sessionId: sessionId)
+                GatherEventCenter.shared.postC1SyncStatusChange(sessionId: sessionId)
+            }
         } catch {
+            await refreshSyncStatus()
             throw c1CommandError(error)
         }
-        // 桥接层已耐久写入 sessions.reload_acked_at；内存值只是投影，
-        // 随后 refreshSyncStatus 会从耐久字段重建（冷启动同样有效）。
-        reloadAcked = true
         clearC1AutoReloadFailure()
         postMetadataChange()
-        // 协调器统一广播脚本成功，直连桥需要在此补发。
-        if !(captureOne is any C1RoundTripReloading) {
-            GatherEventCenter.shared.postC1SyncStatusChange(sessionId: sessionId)
-        }
         await refreshSyncStatus()
     }
 
-    /// P0 / G2：reload 失败的人工兜底 —— 用户已在 C1 执行 Load Metadata，显式记 ack。
-    ///
-    /// 门禁语义是"Capture One 还没看到新值"；用户亲眼确认 C1 已加载后，
-    /// 这是解除 confirm/finalize 死锁（XMP_CONFIRM_REQUIRES_SYNC）的唯一出口。
-    public func acknowledgeManualReload() async {
+    public func acknowledgeManualReload(batch: DeliveryBatch? = nil) async {
         do {
-            try await acknowledgeManualReloadThrowing()
+            try await acknowledgeManualReloadThrowing(batch: batch)
             notice = CullingNotice(
                 "已记录：你在 Capture One 中手动加载了元数据，现在可以确认同步")
             errorMessage = nil
-        } catch {
-            errorMessage = c1CommandError(error)
-        }
+        } catch { errorMessage = c1CommandError(error) }
     }
 
-    /// 手动 ack 的抛错版本（G9 元数据状态条自己上屏错误）。
-    ///
-    /// 写的是 sessions.reload_acked_at（与脚本成功同一列），并广播给其它页面
-    ///（C1 状态胶囊/设置页都订阅 c1-sync-status）。
-    func acknowledgeManualReloadThrowing() async throws {
+    func acknowledgeManualReloadThrowing(batch: DeliveryBatch?) async throws {
         do {
-            _ = try await cullingAPI.acknowledgeManualReload(sessionId)
+            _ = try await cullingAPI.acknowledgeManualReload(sessionId, batch: batch)
         } catch {
+            await refreshSyncStatus()
             throw c1CommandError(error)
         }
-        reloadAcked = true
         clearC1AutoReloadFailure()
         postMetadataChange()
         GatherEventCenter.shared.postC1SyncStatusChange(sessionId: sessionId)
         await refreshSyncStatus()
-    }
-
-    /// reload 的唯一出口：协调器优先，桥直连兜底。
-    func reloadMetadataThroughRoundTrip() async throws {
-        if let coordinator = captureOne as? any C1RoundTripReloading {
-            try await coordinator.reloadMetadata(sessionId: sessionId)
-            return
-        }
-        try await captureOne.reloadMetadata(sessionId: sessionId)
     }
 
     /// 自动 reload 失败通知（`.c1AutoReloadFailed`，object 为 sessionId）的处理：
@@ -459,23 +433,24 @@ extension CullingViewModel {
         return selectedPhotoIds.subtracting(pageIds).count
     }
 
-    public func confirmSync() async {
+    public func confirmSync(batch: DeliveryBatch? = nil) async {
         do {
-            _ = try await cullingAPI.confirmSync(sessionId)
+            _ = try await cullingAPI.confirmSync(sessionId, batch: batch)
             notice = reloadAcked ? CullingNotice("已确认 Capture One 同步") : CullingNotice("已确认同步")
             postMetadataChange()
             await loadPage(reset: true)
         } catch {
+            await refreshSyncStatus()
             errorMessage = CommandError(error)
         }
     }
-    public func finalizeSync(confirmed: Bool) async {
+    public func finalizeSync(confirmed: Bool, batch: DeliveryBatch? = nil) async {
         guard confirmed else {
             errorMessage = CommandError.localized("结束同步必须先经确认")
             return
         }
         do {
-            let reference = try SessionReference(sessionId: sessionId)
+            let reference = try SessionReference(sessionId: sessionId, batch: batch)
             let summary = try await cullingAPI.finalizeSync(
                 Confirmed(reference, source: .userDialog)
             )
@@ -484,18 +459,19 @@ extension CullingViewModel {
             postMetadataChange()
             await loadPage(reset: true)
         } catch {
+            await refreshSyncStatus()
             errorMessage = CommandError(error)
         }
     }
     /// import 返回 CleanupResult：deletedCount 与逐条 errors 都必须呈现
     ///（旧实现丢弃返回值 → cleanup 标 conflict 后用户看不到任何原因）。
-    public func cleanup(confirmed: Bool, l10n: L10n) async {
+    public func cleanup(confirmed: Bool, l10n: L10n, batch: DeliveryBatch? = nil) async {
         guard confirmed else {
             errorMessage = CommandError.localized("清理备份必须先经确认")
             return
         }
         do {
-            let reference = try SessionReference(sessionId: sessionId)
+            let reference = try SessionReference(sessionId: sessionId, batch: batch)
             let result = try await cullingAPI.cleanup(
                 Confirmed(reference, source: .userDialog)
             )
@@ -523,6 +499,7 @@ extension CullingViewModel {
                 )
             }
         } catch {
+            await refreshSyncStatus()
             errorMessage = CommandError(error)
         }
     }

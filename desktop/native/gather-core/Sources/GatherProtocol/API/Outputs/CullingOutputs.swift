@@ -11,9 +11,11 @@ public struct CullingSyncStatus: Codable, Equatable, Sendable {
     public let summary: MetadataSyncSummary
     /// session.reload_acked_at；nil 表示尚未确认过外部重载。
     public let reloadAckedAt: String?
+    public let batch: DeliveryBatch?
 
-    public init(summary: MetadataSyncSummary, reloadAckedAt: String? = nil) {
+    public init(summary: MetadataSyncSummary, reloadAckedAt: String? = nil, batch: DeliveryBatch? = nil) {
         self.summary = summary
         self.reloadAckedAt = reloadAckedAt
+        self.batch = batch
     }
 }

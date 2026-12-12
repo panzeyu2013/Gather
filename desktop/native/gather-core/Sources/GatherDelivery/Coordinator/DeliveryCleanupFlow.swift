@@ -23,7 +23,6 @@ struct DeliveryCleanupFlow: Sendable {
     let deliveryRepo: DeliveryRepo
     let writer: DeliveryStateWriter
     let intents: DeliveryIntentStore
-    let summaryQuery: DeliverySummaryQuery
     let filePhase: DeliveryFilePhase
     let dbPhase: DeliveryDBPhase
     let resolvePhotoPath: DeliveryPhotoPathResolver

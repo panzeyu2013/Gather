@@ -25,7 +25,7 @@ public protocol SimilarityAPI: Sendable {
     func previewWriteback(_ input: SimilarityPreviewWritebackInput) async throws -> WritebackPreview
     func writebackItems(_ sessionId: String) async throws -> [WritebackItem]
     func writeback(_ input: Confirmed<SimilarityWritebackInput>) async throws -> WritebackResult
-    func confirmSync(_ sessionId: String) async throws -> Bool
+    func confirmSync(_ sessionId: String, batch: DeliveryBatch) async throws -> Bool
     func retryFailedWriteback(_ input: Confirmed<SessionReference>) async throws -> WritebackResult
     func cleanup(_ input: Confirmed<SessionReference>) async throws -> CleanupResult
 }

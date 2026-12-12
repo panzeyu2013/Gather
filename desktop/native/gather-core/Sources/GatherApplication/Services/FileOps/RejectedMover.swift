@@ -76,81 +76,53 @@ public final class RejectedMover: @unchecked Sendable {
         }
     }
 
+    func availableTarget(for item: RejectedMoveItem, in root: String) -> String {
+        let initial = TSPath.join(root, TSPath.basename(item.filepath))
+        if !fileManager.fileExists(atPath: initial), !fileManager.fileExists(atPath: TSPath.xmpSidecarPath(initial)) {
+            return initial
+        }
+        return PhotoFileOpsService.coexistingPath(target: initial)
+    }
+
+    /// 锁内只使用事先选定的目标。排队时若出现重名，不可换用未加锁的路径。
+    func move(_ item: RejectedMoveItem, to target: String) throws {
+        var actions: [PhotoFileAction] = []
+        try fileManager.createDirectory(atPath: TSPath.dirname(target), withIntermediateDirectories: true)
+        guard !fileManager.fileExists(atPath: TSPath.xmpSidecarPath(target)) else {
+            throw GatherError.invalidParameter(field: "target", reason: "目标已有侧车")
+        }
+        let files = try PhotoCompanions(paths: [item.filepath], manager: fileManager)
+        let sidecar = files.sidecar(for: item.filepath)
+        let shares = item.sharesSidecar || files.hasSibling(of: item.filepath, excluding: [item.filepath])
+        actions.append(try PhotoFileAction(item.filepath, target, photoId: item.photoId))
+        if let sidecar {
+            actions.append(try PhotoFileAction(
+                sidecar, TSPath.xmpSidecarPath(target), kind: shares ? .copy : .move))
+        }
+        try files.planBackups(
+            from: item.filepath, to: target, moveSidecar: !shares,
+            manager: fileManager, actions: &actions)
+        try PhotoMoveJournal.execute(actions, repo: photoRepo, manager: fileManager) {
+            if let relocate {
+                try relocate(item.photoId, item.filepath, target, shares)
+            } else {
+                try photoRepo.updateFilepath(photoId: item.photoId, filepath: target)
+            }
+        }
+    }
+
     public func move(items: [RejectedMoveItem], destinationRoot: String) -> RejectedMoveResult {
         var moved: [String] = []
         var newPaths: [String] = []
         var failed: [RejectedMoveFailure] = []
         for item in items {
-            var actions: [PhotoFileAction] = []
             do {
-                try fileManager.createDirectory(atPath: destinationRoot, withIntermediateDirectories: true)
-                let name = (item.filepath as NSString).lastPathComponent
-                let base = (name as NSString).deletingPathExtension
-                let ext = (name as NSString).pathExtension
-                let files = try PhotoCompanions(paths: [item.filepath], manager: fileManager)
-                let sidecar = files.sidecar(for: item.filepath)
-                let shares = item.sharesSidecar || files.hasSibling(of: item.filepath, excluding: [item.filepath])
-                // 同名冲突：加序号；照片与 sidecar 必须同时可用，绝不覆盖也绝不让
-                // sidecar 撞名导致照片已移走、元数据留在原地。
-                var target = (destinationRoot as NSString).appendingPathComponent(name)
-                var index = 2
-                while fileManager.fileExists(atPath: target)
-                    || fileManager.fileExists(atPath: TSPath.xmpSidecarPath(target)) {
-                    target = (destinationRoot as NSString)
-                        .appendingPathComponent(base + "-" + String(index) + "." + ext)
-                    index += 1
-                }
-                try fileManager.moveItem(atPath: item.filepath, toPath: target)
-                actions.append(PhotoFileAction(source: item.filepath, target: target, isCopy: false))
-
-                // sidecar 必须跟着走：只移照片会把 XMP 留在原目录，元数据与照片失联。
-                // 共享 sidecar（兄弟仍在工作区）必须复制：搬走会让留下的 RAW 失去 .xmp，
-                // Capture One 读到的是"无元数据"。
-                if let sidecar {
-                    let destSidecar = (target as NSString).deletingPathExtension + ".xmp"
-                    if shares {
-                        try fileManager.copyItem(atPath: sidecar, toPath: destSidecar)
-                    } else {
-                        try fileManager.moveItem(atPath: sidecar, toPath: destSidecar)
-                    }
-                    actions.append(PhotoFileAction(
-                        source: sidecar, target: destSidecar, isCopy: shares))
-                }
-
-                try files.moveBackups(
-                    from: item.filepath, to: target, moveSidecar: !shares,
-                    manager: fileManager, actions: &actions)
-
-                if let relocate {
-                    try relocate(item.photoId, item.filepath, target, shares)
-                } else {
-                    try photoRepo.updateFilepath(photoId: item.photoId, filepath: target)
-                }
+                let target = availableTarget(for: item, in: destinationRoot)
+                try move(item, to: target)
                 moved.append(item.photoId)
                 newPaths.append(target)
             } catch {
-                // 任一步失败（含 sidecar/登记）→ 把已产生的副作用全部撤销。
-                // 回滚本身失败时不能静默：文件会留在 _rejects、DB 仍指旧路径，
-                // 必须把"需人工恢复"的具体路径写进失败原因。
-                var rollbackErrors: [String] = []
-                for action in actions.reversed() {
-                    guard fileManager.fileExists(atPath: action.target) else { continue }
-                    do {
-                        if action.isCopy {
-                            try fileManager.removeItem(atPath: action.target)
-                        } else {
-                            try fileManager.moveItem(atPath: action.target, toPath: action.source)
-                        }
-                    } catch {
-                        rollbackErrors.append(
-                            "\(action.target) -> \(action.isCopy ? "删除副本" : action.source): \(error)")
-                    }
-                }
-                var message = String(describing: error)
-                if !rollbackErrors.isEmpty {
-                    message += "；回滚失败（文件可能留在 \(Self.folderName)，需人工恢复）："
-                        + rollbackErrors.joined(separator: " | ")
-                }
+                let message = String(describing: error)
                 failed.append(RejectedMoveFailure(photoId: item.photoId, message: message))
             }
         }

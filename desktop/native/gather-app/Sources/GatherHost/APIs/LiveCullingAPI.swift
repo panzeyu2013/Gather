@@ -1,36 +1,4 @@
-// desktop/native/gather-app/Sources/GatherHost/APIs/LiveCullingAPI.swift
-// Cut 1 / B3a：CullingAPI 的 Live 实现（19 个方法）。
-//
-// 对应命令（19 条）：culling.list_page / history / apply_history / update /
-// batch_update / decide_group / groups / summary / sync_status / reset /
-// writeback / flush / retry_sync / retry_failed_writeback / cleanup /
-// finalize_sync / confirm_sync（culling.decide / batch_decide 已按 R2/R3 删除，
-// 行为由 update / batchUpdate 覆盖）。
-//
-// 校验归属（与 CullingInputs 的分工）：
-// - scope 枚举、分页 limit/afterRowId、entries 数量与逐项字段、patch 非空与
-//   0...5 整数范围都在输入类型 init 里完成（§6.2 / D-012），本实现不重复实现；
-// - 只接收 sessionId 的方法（groups / summary / syncStatus / flush / retrySync /
-//   confirmSync）在这里补“非空白 + 长度上限”校验（对齐 LiveSessionAPI.get），
-//   失败统一 GatherError.invalidParameter；
-// - 5 个破坏性入口只接收 Confirmed<T>（reset / writeback / retryFailedWriteback /
-//   cleanup / finalizeSync），内部固定传 confirmed: true：类型层面已经保证
-//   “没有确认弹窗就写不出调用点”，实现不自行补确认、也不再解析 Bool（D-011）；
-// - 修订冲突、照片归属、历史顺序、写回与清理的编排仍由 CullingService 负责；
-//   本实现只做 CullingServiceError -> GatherError 的映射。revisionConflict 带上
-//   expected/current 参数（旧命令面 以 CODE::expected::current 传给 UI 插值，
-//   GatherError 改为结构化 params，UI 模板可继续插值）。
-//
-// 边界：
-// - 写回 / 清理 / 最终同步继续走 CullingService 现有接缝（Cut 2 的
-//   DeliveryCoordinator 再统一状态机），本文件不提前改语义（R6）；
-// - syncStatus 额外补 reloadAckedAt（旧命令面 在 JSON 层临时补的键），由
-//   SessionRepo 读 session.reload_acked_at，输出收敛为 CullingSyncStatus。
-// - Wave1（task-6）新增 acknowledgeManualReload：只写 reload-ack 列（G2 的
-//   "我已在 C1 手动 Load Metadata" 兜底），不伪造脚本成功，也不碰交付状态机。
-// - 非域错误（DBError 中已经写成错误码的 message）沿用 LiveAPIErrorMapping 的
-//   收敛口径；其余错误原样抛出（D-030 的通用文案兜底约定）。
-
+// 挑片 API。决策、交付、文件迁移分别由对应服务执行。此处校验输入和映射错误。
 import Foundation
 import GatherProtocol
 import GatherPersistence
@@ -345,9 +313,14 @@ public final class LiveCullingAPI: CullingAPI, @unchecked Sendable {
     public func syncStatus(_ sessionId: String) async throws -> CullingSyncStatus {
         let id = try LiveAPIInput.requireSessionId(sessionId)
         return try map {
-            let summary = try cullingService.syncStatus(sessionId: id)
-            let reloadAckedAt = try sessionRepo?.get(id: id)?.reloadAckedAt
-            return CullingSyncStatus(summary: summary, reloadAckedAt: reloadAckedAt)
+            guard let sessionRepo else {
+                return CullingSyncStatus(summary: try cullingService.syncStatus(sessionId: id))
+            }
+            return try sessionRepo.reloads.read(sessionId: id, automatic: cullingService.reloadAckGateEnabled) {
+                batch, ack in
+                CullingSyncStatus(summary: try cullingService.syncStatus(sessionId: id),
+                                  reloadAckedAt: ack, batch: batch)
+            }
         }
     }
 
@@ -457,14 +430,14 @@ public final class LiveCullingAPI: CullingAPI, @unchecked Sendable {
     public func cleanup(_ input: Confirmed<SessionReference>) async throws -> CleanupResult {
         let sessionId = input.value.sessionId
         return try await mapAsync {
-            try await cullingService.cleanup(sessionId: sessionId, confirmed: true)
+            try await cullingService.cleanup(sessionId: sessionId, confirmed: true, batch: LiveAPIInput.requireBatch(input.value.batch))
         }
     }
 
     public func finalizeSync(_ input: Confirmed<SessionReference>) async throws -> MetadataSyncSummary {
         let sessionId = input.value.sessionId
         return try await mapAsync {
-            try await cullingService.finalizeSync(sessionId: sessionId, confirmed: true)
+            try await cullingService.finalizeSync(sessionId: sessionId, confirmed: true, batch: LiveAPIInput.requireBatch(input.value.batch))
         }
     }
 
@@ -480,33 +453,29 @@ public final class LiveCullingAPI: CullingAPI, @unchecked Sendable {
         return try await mapAsync { try await cullingService.retrySync(sessionId: id) }
     }
 
-    /// 旧命令面 的 culling.confirm_sync 成功即 ok(true)；服务返回 void，这里收敛
-    /// 成 Bool（与 reset 同一惯例）。
-    public func confirmSync(_ sessionId: String) async throws -> Bool {
+    public func updateDelivery(_ sessionId: String, action: DeliveryBatch.Action) async throws -> Bool {
         let id = try LiveAPIInput.requireSessionId(sessionId)
         return try await mapAsync {
-            try await cullingService.confirmSync(sessionId: id)
+            switch action {
+            case .confirm(let batch):
+                try await cullingService.confirmSync(sessionId: id, batch: LiveAPIInput.requireBatch(batch))
+            case .manualReload(let batch):
+                return try reloads.acknowledgeManual(
+                    sessionId: id, batch: batch, automatic: cullingService.reloadAckGateEnabled)
+            case .setTarget(let target):
+                try reloads.setTarget(target, sessionId: id)
+            }
             return true
         }
     }
 
-    /// P0 / G2：手动 Load Metadata 的显式 ack（写 sessions.reload_acked_at）。
-    ///
-    /// 只写持久列、不触发 AppleScript：用户已在 C1 里执行 Load Metadata 是前提，
-    /// Gather 无法验证也不该假装验证——它是**用户声明**，用来解除 §5.4-2 的
-    /// reload-ack 死锁（DeliveryCoordinator.requireReloadAck 读同一列）。
-    /// 返回 false 只在会话不存在时可能出现（此时报 SESSION_NOT_FOUND，不写孤儿列）。
-    public func acknowledgeManualReload(_ sessionId: String) async throws -> Bool {
-        let id = try LiveAPIInput.requireSessionId(sessionId)
-        guard let sessionRepo else {
-            throw GatherError.invalidParameter(
-                field: "sessionRepo", reason: "手动重载确认未接线（缺少 sessionRepo）")
+    private var reloads: SessionReloadAckRepo {
+        get throws {
+            guard let sessionRepo else {
+                throw GatherError.invalidParameter(field: "sessionRepo", reason: "工作区交付未接线")
+            }
+            return sessionRepo.reloads
         }
-        let changed = try map {
-            try sessionRepo.setReloadAckedAt(sessionId: id, iso: nowISOString())
-        }
-        guard changed else { throw GatherError(code: .SESSION_NOT_FOUND) }
-        return true
     }
 
     /// Wave5 batch6 / R6：把本会话的淘汰判断在 C1 里表达为红标（只改 color tag）。

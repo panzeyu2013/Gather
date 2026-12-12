@@ -50,26 +50,3 @@ struct PendingSimilarityRetry: Identifiable {
         )
     }
 }
-
-/// 清理确认：范围 = 本次已写入的 XMP 项数。
-struct PendingSimilarityCleanup: Identifiable {
-    let writtenCount: Int
-
-    var id: String { "cleanup-\(writtenCount)" }
-
-    func scopeText(with l10n: L10n) -> String {
-        l10n.format(
-            "将恢复或移除本次相似度写回生成的 %lld 个临时 XMP 附属文件；只应在 Capture One 已加载元数据并确认同步后执行。取消不会改动任何文件。",
-            writtenCount
-        )
-    }
-}
-
-/// 确认同步：用户在弹窗中声明 Capture One 已完成 Load Metadata。
-struct PendingSimilarityConfirmSync: Identifiable {
-    var id: String { "confirm-sync" }
-
-    func scopeText(with l10n: L10n) -> String {
-        l10n("确认后 Gather 认为 Capture One 已读取 XMP 临时变更，之后才可执行清理。若尚未在 Capture One 中执行「加载元数据」，请取消。")
-    }
-}

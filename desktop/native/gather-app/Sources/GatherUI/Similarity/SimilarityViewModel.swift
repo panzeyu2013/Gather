@@ -5,40 +5,11 @@
 //       组大小/分组模式/isAnalyzing 草稿语义）+ api/similarity.ts（sim.* 命令形状）
 //       + utils/c1-sync-controls.ts（三按钮状态机门控，2.3.5 P1）
 //
-// 差异说明（有意）：
-// - TS 的 jobs:progress 推送 → 分析期间轮询 jobs.list（1s，测试可注入），
-//   进度相位经 progressPhaseLabel 映射中文（progress.* 键值）；
-// - 挂载恢复（重启后残留 running 任务）经轮询首帧识别并续传进度；
-// - 关键词写回面板复用 sim.preview_writeback/sim.writeback 的预览、确认、
-//   C1 reload ack 和失败重试链，选择集合仍对齐 onResultAdopted 清空语义；
-// - TS 的「重新加载并确认」拆成两步（loadMetadata → confirmSync），按钮可用性
-//   经 c1-sync-controls.ts 的 deriveSyncControls 移植实现；
-// - 同步状态视图（TS captureOneApi.syncState）无现成路由命令，改经
-//   sim.writeback_items 统计模块 outbox 行推导；reload ack（sessions.reload_acked_at）
-//   路由侧不可读，以本地标记近似（reloadMetadata 成功置位、新写回活动复位，
-//   与 DB clearReloadAck 语义一致），服务端 requireReloadAck 仍兜底。
-//
-// Cut 1 / B4b：ViewModel 的领域依赖迁移到 any SimilarityAPI（10 个方法）+
-// any JobAPI（进度轮询只消费 jobs.list）；不再由本类型直接发 sim.* 命令。
-// - 破坏性入口 writeback/retry/cleanup 只构造 Confirmed<T>(source: .userDialog)；
-// - 错误统一以 CommandError（码/参数/诊断）落地，文案在 View 渲染期经 L10n 解析；
-// - refreshSyncState() 保留同步签名（SimilarityView 的同步事件回调调用），
-//   内部调度异步 writebackItems；load()/写回动作则 await 同一实现；
-// - B8.4：旧 provider 构造器与适配器已删除，生产 RootView 只注入
-//   AppServices.similarity + AppServices.job。
-//
-// Cut 4 / 4c-2h：1021 行 -> 5 文件（行为不变）。本文件只放：
-// 类型（同步视图 / 三按钮门控 / 写回提示）+ 全部存储状态 + 装配 init +
-// 结果参数指纹 + 可见性 / 关闭。行为按域拆到四个 extension：
-//   +Load（加载与恢复 / 两路轮询）/ +Analysis（参数 / 分析 / 重聚类 / 采纳 / 选择）/
-//   +Writeback（预览 / 写回 / 重试 / 确认同步 / 清理）/ +Sync（同步状态机与门控）。
-// 跨文件 extension 需要写回的属性 setter 由 private(set) 放宽为 internal(set)，
-// 声明、默认值、注释与文案逐字未动——行为不变。
+// 关键词状态按模块聚合，交付批次与重载回执从工作区同步状态读取。
 import Foundation
 import GatherProtocol
 
 /// 同步状态视图（state + 尚未确认的 written 计数）。
-/// reload ack 路由侧不可读，由 SimilarityViewModel 本地标记提供。
 public struct SimilaritySyncView: Equatable {
     /// TS: state（CaptureOneSyncState 枚举；nil 表示尚未加载）。
     public let state: CaptureOneSyncState?
@@ -189,6 +160,8 @@ public final class SimilarityViewModel: SessionPageModel {
     var syncStateRequestID = 0
     /// Cut 3 / 3b-3（E-17）：只持 Protocol 能力面（CaptureOneBridging）。
     let captureOne: any CaptureOneBridging
+    let deliveryAPI: (any CullingAPI)?
+    var delivery: KeywordDelivery?
 
     public internal(set) var phase: Phase = .idle
     public internal(set) var result: SimilarityResult?
@@ -222,8 +195,7 @@ public final class SimilarityViewModel: SessionPageModel {
     public internal(set) var notice: SimilarityNotice?
     /// TS: syncView（C1SyncStateView；nil = 尚未加载 → 保守全禁用）。
     public internal(set) var syncView: SimilaritySyncView?
-    /// reload ack 本地近似：reloadMetadata 成功后置位，新写回活动复位
-    /// （对齐 DB clearReloadAck：新写入使会话 reload-ack 失效）。
+    var syncedKeywordCount = 0
     public internal(set) var reloadAcked = false
     public var writebackKeywords = ""
     /// 草稿参数（TS similarityStore：阈值/组大小/分组模式）。
@@ -278,7 +250,8 @@ public final class SimilarityViewModel: SessionPageModel {
         pollInterval: Duration = .seconds(1),
         resultPollInterval: Duration = .seconds(2),
         tierDebounceDelay: Duration = .milliseconds(300),
-        captureOne: any CaptureOneBridging
+        captureOne: any CaptureOneBridging,
+        deliveryAPI: (any CullingAPI)? = nil
     ) {
         self.sessionId = sessionId
         self.similarity = similarity
@@ -287,6 +260,7 @@ public final class SimilarityViewModel: SessionPageModel {
         self.resultPollInterval = resultPollInterval
         self.tierDebounceDelay = tierDebounceDelay
         self.captureOne = captureOne
+        self.deliveryAPI = deliveryAPI
     }
 
     // MARK: - 可见性 / 关闭（Cut 4 / 4a-2b）

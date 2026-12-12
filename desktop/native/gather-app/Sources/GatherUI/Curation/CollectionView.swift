@@ -1,14 +1,4 @@
-// desktop/native/gather-app/Sources/GatherUI/Curation/CollectionView.swift
-// P1 下一波 §3.8.1 / §3.8.3：集合内容视图 + 跨工作区重复视图。
-//
-// 集合视图的排序契约（与 CollectionRepo 对应）：
-// - 网格顺序 = collection_items.position 升序，**没有排序控件**（手动集合的顺序
-//   是用户资产，不能被"按日期"覆盖）；
-// - ⌘↑/⌘↓ 与拖放都只发"移到某张之前/之后"，服务端正常只写 1 行 position；
-// - 视图不做本地乐观重排：移动成功后重新拉取（顺序真相只在库里，避免双真相）。
-//
-// 视图模型由视图自己从环境端口构造（宿主只需注入 CurationServices），
-// 这样 Library 侧栏只需要传一个摘要，不必持有任何 VM 生命周期。
+// 集合按手动位置展示。移动和移除由服务端提交，成功后重新读取。
 import SwiftUI
 import AppKit
 import GatherProtocol
@@ -20,7 +10,8 @@ import GatherProtocol
 final class CollectionViewModel {
     private let album: any AlbumAPI
 
-    private(set) var collection: CollectionSummary
+    let collection: CollectionSummary
+    private var generation = 0
     private(set) var items: [CollectionMember] = []
     private(set) var isLoading = false
     private(set) var isMutating = false
@@ -35,13 +26,22 @@ final class CollectionViewModel {
         self.collection = collection
     }
 
+    func matches(_ summary: CollectionSummary) -> Bool {
+        collection.id == summary.id && collection.sessionId == summary.sessionId
+    }
+
     func load() async {
+        generation &+= 1
+        let request = generation
         isLoading = true
-        defer { isLoading = false }
+        defer { if request == generation { isLoading = false } }
         do {
-            items = try await album.collectionItems(collection.id)
+            let members = try await album.collectionItems(collection.id)
+            guard request == generation, !Task.isCancelled else { return }
+            items = members
             actionError = nil
         } catch {
+            guard request == generation, !Task.isCancelled else { return }
             actionError = CommandError(error)
         }
     }
@@ -148,8 +148,11 @@ struct CollectionView: View {
 
     var body: some View {
         Group {
-            if let model {
-                CollectionContent(model: model, onClose: onClose)
+            if let model, model.matches(collection) {
+                CollectionContent(model: model, title: collection.name, onClose: onClose)
+                    .id([collection.sessionId, collection.id])
+            } else if services.album != nil {
+                ProgressView()
             } else {
                 GatherEmptyState(
                     icon: "square.stack.3d.up.slash",
@@ -158,8 +161,9 @@ struct CollectionView: View {
                 )
             }
         }
-        .task {
-            if model == nil, let album = services.album {
+        .task(id: [collection.sessionId, collection.id]) {
+            guard let album = services.album, !Task.isCancelled else { return }
+            if model?.matches(collection) != true {
                 model = CollectionViewModel(album: album, collection: collection)
             }
             await model?.load()
@@ -170,6 +174,7 @@ struct CollectionView: View {
 /// 内容子视图：只读模型 + 调用方法（不需要 @Bindable）。
 private struct CollectionContent: View {
     let model: CollectionViewModel
+    let title: String
     let onClose: () -> Void
 
     @Environment(\.languageStore) private var languageStore
@@ -226,7 +231,7 @@ private struct CollectionContent: View {
 
     private var header: some View {
         HStack(spacing: GatherMetrics.Space.s) {
-            Label(model.collection.name, systemImage: "square.stack.3d.up.fill")
+            Label(title, systemImage: "square.stack.3d.up.fill")
                 .font(GatherFont.sectionTitle)
             Text(l10n.format("%lld 张", model.items.count))
                 .font(GatherFont.label)

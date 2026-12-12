@@ -16,6 +16,35 @@ struct AssetRepoTests {
 
     // ─────────────────────────── backfillSession ───────────────────────────
 
+    @Test("同路径跨卷时优先选择最近记录，大库追加不扫描全部资产")
+    func backfillAcrossVolumes() throws {
+        let (db, repo) = try makeRepo()
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let large = ProcessInfo.processInfo.environment["GATHER_IMPORT_PERF"] == "1"
+        let count = large ? 100_000 : 16
+        let added = large ? 128 : 3
+        try db.exec("""
+            WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n < \(count))
+            INSERT INTO asset_files (id,volume_id,normalized_path,filename,created_at,updated_at)
+            SELECT 'f' || n, 'volume-' || (n % 8), '/archive/' || n, n || '.jpg', '', '' FROM ids
+            """)
+        try db.transaction {
+            for i in 1...added {
+                try insertPhoto(db, id: "p\(i)", sessionId: "s1", filepath: dir + "/\(i).jpg")
+            }
+            _ = try db.prepare("""
+                UPDATE asset_files SET normalized_path = ?, updated_at = id WHERE id IN ('f1', 'f2')
+                """).run([.text(TSPath.resolve(dir + "/1.jpg"))])
+        }
+        let start = ContinuousClock.now
+        let result = try repo.backfillSession("s1")
+        if large { print("GATHER_IMPORT_PERF rows=\(count) volumes=8 added=\(added) elapsed=\(ContinuousClock.now - start)") }
+        #expect(result.migrated == Int64(added))
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM asset_files") == count + added - 1)
+        #expect(try db.prepare("SELECT asset_file_id FROM photos WHERE id = 'p1'").get()?[0].textValue == "f2")
+    }
+
     @Test func backfillSessionMigratesPhotosAndCreatesRawJpegCandidate() throws {
         let (db, repo) = try makeRepo()
         let dir = try makeTempDir()

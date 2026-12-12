@@ -1,19 +1,12 @@
-// desktop/native/gather-app/Sources/GatherUI/Export/ExportView.swift
-// Cut 4 / 4c-2f：导出页壳（原 671-1190 行）。只保留 5 个状态、装配 init、Form
-// 五段顺序与接线顺序（逐字未动）；@FocusState 以 Binding 下传；五段见 +*.swift。
-// 会话页迁移（M1）：窗口 chrome / 页签 / 返回 / 页面级可见性交给 GatherSessionPage
-// （它在内部经 environment 的 navigator 路由）；本页只需 navigator 之外的环境动作——
-// C1 胶囊的「去设置」用 openSettings。
+// 会话持有导出模型。入口范围在 SessionWorkspace.setPageVisible 同步消费。
 import SwiftUI
 import GatherProtocol
 
 public struct ExportView: View {
-    /// 由外壳注入（N04：跨页签保留导出草稿），或本页自建（独立预览/测试）。
     /// 计划重算去抖任务（D-9）。
     @State private var planDebounceTask: Task<Void, Never>?
 
-    @State private var viewModel: ExportViewModel
-    /// 所属会话工作区（Cut 4 / 4a-2c）：入口意图 .exportRange 在 .task 里 take。
+    private var viewModel: ExportViewModel { workspace.export }
     private let workspace: SessionWorkspace
     /// 非空即弹确认；confirmed 载荷只在确认分支写出（UI 不得自证确认）。
     @State private var pendingExport: ExportConfirmation?
@@ -22,18 +15,8 @@ public struct ExportView: View {
     /// B8.2e：仅 C1 状态胶囊宿主需要；导出/会话域本身已全部走类型化 API。
     private let culling: any CullingAPI
 
-    /// 生产装配（Cut 4 / 4a-2a-2）：VM 来自会话工作区（workspace.export）。
-    /// 同一工作区的导出草稿（目录/格式/命名/范围/预览）在切换页签后原样恢复，
-    /// 外壳不再缓存/替换 ViewModel。
-    ///
-    /// Cut 4 / 4a-2c：删除 rangeIntent / 兼容 init / 独立 init；入口意图由页面
-    /// 在 .task 里从 workspace.take(.exportRange) 消费。
-    ///
-    /// 会话页迁移（M1）：页面只接 workspace + culling；返回 / 页签 / 图库入口从
-    /// environment 的 navigator 取，设置从 environment 的 openSettings 取。
     package init(workspace: SessionWorkspace, culling: any CullingAPI) {
         self.workspace = workspace
-        _viewModel = State(initialValue: workspace.export)
         self.culling = culling
     }
 
@@ -103,12 +86,7 @@ public struct ExportView: View {
         }
         .task {
             await viewModel.loadSessionName()
-            // N05 / 4a-2c：入口意图取出即清（挑片成果 → 默认保留片）。
-            if case let .exportRange(intent)? = workspace.take(.exportRange) {
-                viewModel.applyRangeIntent(intent)
-            } else {
-                viewModel.clearTransientSelectedScope()
-            }
+            guard !Task.isCancelled else { return }
             await viewModel.refreshPlan()
         }
         // F04 + N03：任何影响导出计划的参数变化都重算计划

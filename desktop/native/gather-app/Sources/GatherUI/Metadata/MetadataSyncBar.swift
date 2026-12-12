@@ -28,7 +28,7 @@ struct MetadataRemovalRequest {
     func isCurrent(_ latest: MetadataDeliveryState) -> Bool {
         let controls = MetadataSyncControls(latest)
         guard action == .cleanup ? controls.canClean : controls.canFinalize else { return false }
-        return latest.synced == snapshot.synced && latest.rows == snapshot.rows
+        return latest.batch == snapshot.batch && latest.synced == snapshot.synced && latest.rows == snapshot.rows
     }
 }
 
@@ -64,8 +64,57 @@ struct MetadataSyncRequests {
 }
 
 struct MetadataSyncBarC1Actions {
-    let reload: @MainActor () async throws -> Void
-    let acknowledgeManualLoad: @MainActor () async throws -> Void
+    let reload: @MainActor (DeliveryBatch?) async throws -> Void
+    let acknowledgeManualLoad: @MainActor (DeliveryBatch?) async throws -> Void
+    let setTarget: @MainActor (DeliveryBatch.Target) async throws -> Void
+}
+
+extension MetadataSyncBarC1Actions {
+    @MainActor init(culling: CullingViewModel) {
+        self.init(reload: culling.reloadCaptureOneThrowing,
+                  acknowledgeManualLoad: culling.acknowledgeManualReloadThrowing,
+                  setTarget: culling.changeDeliveryTarget)
+    }
+}
+
+struct DeliveryTargetPicker: View {
+    let batch: DeliveryBatch
+    let change: @MainActor (DeliveryBatch.Target) async -> Void
+    @Environment(\.languageStore) private var languageStore
+    private var l10n: L10n { languageStore?.l10n ?? L10n(language: .zhCN) }
+
+    var body: some View {
+        Picker(l10n("工作区交付目标"), selection: Binding(
+            get: { batch.target },
+            set: { target in
+                guard target != batch.target else { return }
+                Task { await change(target) }
+            }
+        )) {
+            Text(l10n("自动（按 Capture One 安装状态）")).tag(DeliveryBatch.Target.automatic)
+            Text(l10n("仅文件夹")).tag(DeliveryBatch.Target.folder)
+            Text(verbatim: "Capture One").tag(DeliveryBatch.Target.captureOne)
+        }
+        .pickerStyle(.menu)
+        .controlSize(.small)
+    }
+}
+
+struct KeywordReloadMenu: View {
+    let canRunScript: Bool
+    let reload: @MainActor (_ acknowledgeOnly: Bool) async -> Void
+    @Environment(\.languageStore) private var languageStore
+    private var l10n: L10n { languageStore?.l10n ?? L10n(language: .zhCN) }
+
+    var body: some View {
+        Menu(l10n("Capture One 重新加载")) {
+            if canRunScript {
+                Button(l10n("在 Capture One 中加载元数据")) { Task { await reload(false) } }
+            }
+            Button(l10n("我已在 Capture One 手动加载元数据")) { Task { await reload(true) } }
+        }
+        .fixedSize()
+    }
 }
 
 struct MetadataSyncBar: View {
@@ -85,9 +134,7 @@ struct MetadataSyncBar: View {
     @MainActor private var effectiveC1Actions: MetadataSyncBarC1Actions? {
         if let c1Actions { return c1Actions }
         guard let culling = workspace?.culling, culling.sessionId == sessionId else { return nil }
-        return MetadataSyncBarC1Actions(
-            reload: { try await culling.reloadCaptureOneThrowing() },
-            acknowledgeManualLoad: { try await culling.acknowledgeManualReloadThrowing() })
+        return MetadataSyncBarC1Actions(culling: culling)
     }
 
     var body: some View {
@@ -146,6 +193,12 @@ private struct MetadataSyncPanel: View {
             .font(GatherFont.label)
             .disabled(requests.isBusy)
             if let state {
+                if let batch = state.batch, let c1Actions {
+                    DeliveryTargetPicker(batch: batch) { target in
+                        await perform(readAfter: true) { try await c1Actions.setTarget(target) }
+                    }
+                    .disabled(requests.isBusy)
+                }
                 Text(summary(state))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -212,20 +265,22 @@ private struct MetadataSyncPanel: View {
                 .font(.caption)
                 .foregroundStyle(GatherTheme.warningText)
             if let c1Actions {
-                Button(l10n("在 Capture One 中加载元数据")) {
-                    Task { await load(c1Actions.reload) }
+                if state.batch?.reloadable != false {
+                    Button(l10n("在 Capture One 中加载元数据")) {
+                        Task { await load(state, c1Actions.reload) }
+                    }
+                    .gatherButton(.secondary, size: .small)
+                    .help(l10n("在 Capture One 当前集合中加载本次写回的照片"))
                 }
-                .gatherButton(.secondary, size: .small)
-                .help(l10n("在 Capture One 当前集合中加载本次写回的照片"))
                 Button(l10n("我已在 Capture One 手动加载元数据")) {
-                    Task { await load(c1Actions.acknowledgeManualLoad) }
+                    Task { await load(state, c1Actions.acknowledgeManualLoad) }
                 }
                 .gatherButton(.secondary, size: .small)
                 .help(l10n("在 Capture One 手动执行 Load Metadata 后点击；记录重载确认，解除确认/结束同步的门禁"))
             }
         }
         if controls.canConfirm {
-            Button(l10n("确认同步")) { Task { await confirm() } }
+            Button(l10n("确认同步")) { Task { await confirm(state) } }
                 .gatherButton(.secondary, size: .small)
         }
         if controls.canFinalize {
@@ -251,7 +306,7 @@ private struct MetadataSyncPanel: View {
             let fetched = try await api.syncState(sessionId)
             guard !Task.isCancelled, requests.accepts(token) else { return }
             if let state, resultText != nil,
-               state.requiresReloadAck != fetched.requiresReloadAck || state.rows != fetched.rows {
+               state.batch != fetched.batch || state.requiresReloadAck != fetched.requiresReloadAck || state.rows != fetched.rows {
                 resultText = nil
             }
             state = fetched
@@ -281,15 +336,15 @@ private struct MetadataSyncPanel: View {
         if requests.endAction() || readAfter || errorText != nil { await refresh() }
     }
 
-    private func load(_ action: @MainActor () async throws -> Void) async {
-        guard let state, MetadataSyncControls(state).needsReload else { return }
-        await perform(readAfter: true) { try await action() }
+    private func load(_ snapshot: MetadataDeliveryState, _ action: @MainActor (DeliveryBatch?) async throws -> Void) async {
+        guard MetadataSyncControls(snapshot).needsReload else { return }
+        await perform(readAfter: true) { try await action(snapshot.batch) }
     }
 
-    private func confirm() async {
-        guard let state, MetadataSyncControls(state).canConfirm else { return }
+    private func confirm(_ snapshot: MetadataDeliveryState) async {
+        guard MetadataSyncControls(snapshot).canConfirm else { return }
         await perform(readAfter: false) {
-            let reference = try SessionReference(sessionId: sessionId)
+            let reference = try SessionReference(sessionId: sessionId, batch: snapshot.batch)
             let updated = try await api.confirmSync(Confirmed(reference, source: .userDialog))
             postMetadataChange()
             self.state = updated
@@ -315,7 +370,7 @@ private struct MetadataSyncPanel: View {
             switch request.action {
             case .cleanup:
                 let summary = try await api.cleanupRetention(Confirmed(
-                    MetadataCleanupInput(sessionId: sessionId, ignoreReloadAck: true), source: .userDialog))
+                    MetadataCleanupInput(sessionId: sessionId, ignoreReloadAck: true, batch: request.snapshot.batch), source: .userDialog))
                 postMetadataChange()
                 resultText = counts(summary.deleted, summary.retained, summary.skipped)
                 if let first = summary.errors.first {
@@ -323,7 +378,7 @@ private struct MetadataSyncPanel: View {
                     GatherLogger.log("metadata.cleanup errors: \(summary.errors.joined(separator: " | "))", level: .warn)
                 }
             case .finalize:
-                let reference = try SessionReference(sessionId: sessionId)
+                let reference = try SessionReference(sessionId: sessionId, batch: request.snapshot.batch)
                 let updated = try await api.finalizeSync(Confirmed(reference, source: .userDialog))
                 postMetadataChange()
                 state = updated

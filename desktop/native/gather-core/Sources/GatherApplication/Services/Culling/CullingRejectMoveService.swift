@@ -1,13 +1,4 @@
-// desktop/native/gather-core/Sources/GatherApplication/Services/Culling/CullingRejectMoveService.swift
-// 淘汰移出的**锁内执行**（#2 S3 剩余部分）。
-//
-// 规划（校验/资产展开/sharesSidecar/目标目录）在 RejectedMovePlanner（纯函数）；
-// 这里只做「逐张进 XMPFileLock → RejectedMover.move → 失败隔离 → 重算 photo_count」。
-//
-// 为什么现在能下沉：之前依赖 `any PhotoRepository` 在 @Sendable 闭包里捕获，
-// 而它不是 Sendable，只能给本类型加 @unchecked——预算 60/60 没有余量。
-// #6 前置把 PhotoRepository 声明成 Sendable 后（实现只有 connection 一个存储属性），
-// 本类型可以是真的 Sendable。
+// 按计划逐张锁住源和目标照片及其侧车，单项失败不阻断其他照片。
 import Foundation
 import GatherProtocol
 import GatherPersistence
@@ -40,21 +31,22 @@ public struct CullingRejectMoveService: Sendable {
         var newPaths: [String] = []
         var failures: [MetadataApplyFailureDTO] = []
         for item in plan.items {
-            let one: RejectedMoveResult
+            let target = mover.availableTarget(for: item, in: plan.destination)
             do {
-                one = try await withFileLock(path: item.filepath) {
-                    mover.move(items: [item], destinationRoot: plan.destination)
+                if let fileLock {
+                    let paths = [item.filepath, target]
+                    try await fileLock.run(paths: paths + paths.map(TSPath.xmpSidecarPath)) {
+                        try mover.move(item, to: target)
+                    }
+                } else {
+                    try mover.move(item, to: target)
                 }
+                moved.append(item.photoId)
+                newPaths.append(target)
             } catch {
                 failures.append(MetadataApplyFailureDTO(
                     photoId: item.photoId, message: String(describing: error)))
-                continue
             }
-            moved.append(contentsOf: one.moved)
-            newPaths.append(contentsOf: one.newPaths)
-            failures.append(contentsOf: one.failed.map {
-                MetadataApplyFailureDTO(photoId: $0.photoId, message: $0.message)
-            })
         }
         // 有照片移出成功才重算；失败项不改变可见集合。
         // 重算走单条 UPDATE … = (SELECT COUNT(*) …)：算与写原子完成。
@@ -68,13 +60,5 @@ public struct CullingRejectMoveService: Sendable {
         }
         return CullingMoveRejectedResult(
             moved: moved, newPaths: newPaths, skipped: plan.skipped, failed: failures)
-    }
-
-    private func withFileLock<T: Sendable>(
-        path: String,
-        _ body: @Sendable () throws -> T
-    ) async throws -> T {
-        guard let fileLock else { return try body() }
-        return try await fileLock.run(paths: [path, TSPath.xmpSidecarPath(path)]) { try body() }
     }
 }

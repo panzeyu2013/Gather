@@ -342,32 +342,34 @@ extension DeliveryRepo {
     /// 返回实际删除行数。
     @discardableResult
     public func deleteItems(
-        xmpPath: String,
-        module: DeliveryModule? = nil,
-        statuses: Set<DeliveryItemStatus> = [.pending, .failed]
+        xmpPath: String, module: DeliveryModule? = nil,
+        statuses: Set<DeliveryItemStatus> = [.pending, .failed], expected: DeliveryRow? = nil
     ) throws -> Int {
-        _ = try normalizedPath(xmpPath)
-        guard !statuses.isEmpty else { return 0 }
-        return try connection.transaction {
+        try connection.transaction {
             try deleteItemsInTransaction(
-                xmpPath: xmpPath, module: module, statuses: statuses)
+                xmpPath: xmpPath, module: module, statuses: statuses, expected: expected)
         }
     }
 
-    /// 事务内变体（WP2b）：调用方已持有 connection.transaction 时使用，不另开 savepoint。
-    ///
-    /// 目前唯一调用方是 DeliveryDBPhase 的 retainForeign 分支：只清本模块 item
-    /// 与 intent.finish 必须同事务，避免「item 已删、intent 未收尾」。
     @discardableResult
     public func deleteItemsInTransaction(
-        xmpPath: String,
-        module: DeliveryModule? = nil,
+        xmpPath: String, module: DeliveryModule? = nil,
         statuses: Set<DeliveryItemStatus> = [.pending, .failed]
+    ) throws -> Int {
+        try deleteItemsInTransaction(xmpPath: xmpPath, module: module, statuses: statuses, expected: nil)
+    }
+
+    private func deleteItemsInTransaction(
+        xmpPath: String, module: DeliveryModule?, statuses: Set<DeliveryItemStatus>, expected: DeliveryRow?
     ) throws -> Int {
         let path = try normalizedPath(xmpPath)
         guard !statuses.isEmpty else { return 0 }
         guard let delivery = try get(path) else {
             throw DeliveryRepoError.rowNotFound(xmpPath: path)
+        }
+        // 共享文件可能已重新写入，同名同状态也不能删除另一次交付的条目。
+        if let expected, expected != delivery {
+            throw DeliveryRepoError.invalidArgument("交付已变化，请刷新后重试")
         }
         var sql = "DELETE FROM delivery_items WHERE delivery_id = ?"
         var values: [DBValue?] = [.int(delivery.id)]

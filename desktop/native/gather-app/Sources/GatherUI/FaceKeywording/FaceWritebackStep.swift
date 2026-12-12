@@ -205,13 +205,10 @@ extension FaceKeywordingView {
         .gatherCard()
     }
 
-    /// TS WritebackReport actions（StepWriteback.tsx:205-226）：预览生成后即
-    /// 可见，无需等待写回结果。重试失败项仅在存在失败项时显示；清理备份
-    /// 仅在确认同步后显示（旧版 onCleanup = syncConfirmed ? handleCleanup
-    /// : undefined，WritebackReport.tsx:86-95）。help 只描述动作本身，
-    /// 前置条件写在可见文案里（.help 在禁用按钮上不会显示）。
+    /// 确认弹窗保留打开时的批次与备份范围。
     private var reportActionsRow: some View {
-        VStack(alignment: .leading, spacing: GatherMetrics.Space.s) {
+        let count = viewModel.writebackResult?.written ?? 0
+        return VStack(alignment: .leading, spacing: GatherMetrics.Space.s) {
             HStack(spacing: GatherMetrics.Space.s) {
                 if let result = viewModel.writebackResult, !result.failedItems.isEmpty {
                     Button(l10n("重试失败项")) {
@@ -220,33 +217,39 @@ extension FaceKeywordingView {
                         )
                     }
                     .gatherButton(.tertiary, size: .small)
-                    .disabled(viewModel.isWritingBack)
                     .help(l10n.format("重新写入 %lld 个失败项", result.failedItems.count))
                 }
-                Button(l10n("Capture One 重新加载")) { Task { await viewModel.reloadCaptureOne() } }
-                    .gatherButton(.tertiary, size: .small)
-                    .disabled(viewModel.isWritingBack)
-                    .help(l10n("让 Capture One 重新读取已写入的元数据"))
-                Button(l10n("确认同步")) { pendingConfirmSync = PendingFaceConfirmSync() }
-                    .gatherButton(.secondary, size: .small)
-                    .disabled(viewModel.isWritingBack)
-                    .help(l10n("结清本次写回，之后才可清理备份"))
-                if viewModel.isSyncConfirmed {
-                    Button(role: .destructive) {
-                        pendingCleanup = PendingFaceCleanup(writtenCount: viewModel.writebackResult?.written ?? 0)
-                    } label: {
-                        Text(l10n("清理备份"))
+                if let delivery = viewModel.delivery {
+                    let batch = delivery.batch
+                    if !delivery.ready, !batch.revisions.isEmpty {
+                        KeywordReloadMenu(canRunScript: batch.reloadable) { manual in
+                            await viewModel.reloadCaptureOne(batch: batch, acknowledgeOnly: manual)
+                        }
                     }
-                    .gatherButton(.destructive, size: .small)
-                    .disabled(viewModel.isWritingBack)
-                    .help(l10n("删除本次写回生成的 XMP 备份文件"))
+                    Button(l10n("确认同步")) { pendingConfirmSync = PendingKeywordDelivery(batch: batch) }
+                        .gatherButton(.secondary, size: .small)
+                        .disabled(!delivery.ready || batch.revisions.isEmpty || viewModel.isSyncConfirmed)
+                        .help(l10n("结清本次写回，之后才可清理备份"))
+                    if viewModel.isSyncConfirmed {
+                        Button(l10n("清理备份"), role: .destructive) {
+                            pendingCleanup = PendingKeywordDelivery(batch: batch, cleanupCount: count)
+                        }
+                        .gatherButton(.destructive, size: .small)
+                        .help(l10n("删除本次写回生成的 XMP 备份文件"))
+                    }
                 }
             }
+            .disabled(viewModel.isWritingBack)
             if !viewModel.isSyncConfirmed {
                 Text(l10n("「清理备份」会在确认同步后开放。"))
                     .font(GatherFont.secondary)
                     .foregroundStyle(.secondary)
             }
+        }
+        .task(id: deliveryRevision) { await viewModel.refreshDelivery() }
+        .onReceive(GatherEventChannel.c1SyncStatus.publisher) { session in
+            guard session == viewModel.sessionId else { return }
+            deliveryRevision &+= 1
         }
     }
 }

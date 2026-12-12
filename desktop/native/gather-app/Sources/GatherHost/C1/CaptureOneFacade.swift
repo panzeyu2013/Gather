@@ -30,7 +30,7 @@ final class CaptureOneBridgeFacade: CaptureOneBridging, C1RoundTripReloading, C1
 
     nonisolated var c1Installed: Bool { c1InstalledSnapshot }
 
-    // MARK: CaptureOneBridging（reloadMetadata 同时满足 C1RoundTripReloading 的同签名要求）
+    // MARK: CaptureOneBridging
 
     func selectedPhotoPaths() async throws -> [String] {
         try await coordinator.selectedPhotoPaths()
@@ -65,8 +65,8 @@ final class CaptureOneBridgeFacade: CaptureOneBridging, C1RoundTripReloading, C1
 
     // MARK: C1RoundTripReloading
 
-    func noteDeliveryStateChanged(sessionId: String) {
-        coordinator.noteDeliveryStateChanged(sessionId: sessionId)
+    func reloadMetadata(sessionId: String, batch: DeliveryBatch?) async throws {
+        try await coordinator.reloadMetadata(sessionId: sessionId, batch: batch)
     }
 
     func currentAutoReloadFailure() -> C1AutoReloadFailure? {

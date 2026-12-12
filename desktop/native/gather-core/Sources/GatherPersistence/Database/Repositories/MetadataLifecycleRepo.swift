@@ -38,7 +38,7 @@ public struct MetadataRetentionCandidate: Sendable {
     public var xmpPath: String { row.xmpPath }
     package let row: MetadataLifecycleRow
     public let firstSessionId: String
-    public let needsReload: Bool
+    package let unackedTarget: DeliveryBatch.Target?
 }
 
 /// 交付状态投影的一行（一个交付 × 一个模块；调用方按 xmpPath 聚合）。
@@ -88,10 +88,8 @@ public final class MetadataLifecycleRepo: Sendable {
         )
         """
 
-    /// 仅回收完全确认并已过期的元数据交付。其他模块仍有条目时保留共享备份。
-    ///
-    /// - Parameter sessionId: 会话作用域（nil = 全库）；作用域内的 LIMIT 就是
-    ///   "本会话的前 N 条"，不会再被其它会话的更早候选挤掉。
+    /// 限制会话后再分页。delivery_intents.xmp_path 非空且没有路径索引，
+    /// 用非关联子查询每页构建一次排除集，避免每条离线交付都重扫意图历史。
     public func expiredCandidates(
         cutoff: String,
         limit: Int,
@@ -101,10 +99,11 @@ public final class MetadataLifecycleRepo: Sendable {
         var sql = """
             SELECT d.id, d.xmp_path, d.revision, d.updated_at, d.backup_path,
                    (SELECT MIN(ds.session_id) FROM delivery_sessions ds WHERE ds.delivery_id = d.id),
-                   EXISTS (
-                       SELECT 1 FROM delivery_sessions ds LEFT JOIN sessions s ON s.id = ds.session_id
-                       WHERE ds.delivery_id = d.id AND COALESCE(s.reload_acked_at, '') = ''
-                   )
+                   (SELECT MAX(CASE COALESCE(t.value, 'automatic')
+                                     WHEN 'folder' THEN 0 WHEN 'automatic' THEN 1 ELSE 2 END)
+                    FROM delivery_sessions ds LEFT JOIN sessions s ON s.id = ds.session_id
+                    LEFT JOIN app_settings t ON t.key = '\(SessionReloadAckRepo.targetPrefix)' || ds.session_id
+                    WHERE ds.delivery_id = d.id AND COALESCE(s.reload_acked_at, '') = '')
             FROM deliveries d
             WHERE d.status = 'synced' AND d.lease_owner = ''
               AND d.updated_at <= ?
@@ -113,10 +112,7 @@ public final class MetadataLifecycleRepo: Sendable {
                 SELECT 1 FROM delivery_sessions ds
                 WHERE ds.delivery_id = d.id AND ds.confirmed_at = ''
               )
-              AND NOT EXISTS (
-                SELECT 1 FROM delivery_intents i
-                WHERE i.xmp_path = d.xmp_path AND i.phase <> 'applied'
-              )
+              AND d.xmp_path NOT IN (SELECT xmp_path FROM delivery_intents WHERE phase <> 'applied')
               AND NOT EXISTS (
                 SELECT 1 FROM delivery_items di
                 WHERE di.delivery_id = d.id
@@ -151,7 +147,8 @@ public final class MetadataLifecycleRepo: Sendable {
             let snapshot = MetadataLifecycleRow(
                 id: id, xmpPath: path, revision: revision, updatedAt: updated, backupPath: backup)
             return MetadataRetentionCandidate(
-                row: snapshot, firstSessionId: row[5].textValue ?? "", needsReload: row[6].intValue != 0)
+                row: snapshot, firstSessionId: row[5].textValue ?? "",
+                unackedTarget: row[6].intValue == 2 ? .captureOne : (row[6].intValue == 1 ? .automatic : nil))
         }
     }
 
@@ -165,7 +162,7 @@ public final class MetadataLifecycleRepo: Sendable {
                 AND d.lease_owner = '' AND d.attempt_count = 0
                 AND d.backup_path = '' AND d.original_target_absent = 0
                 AND NOT EXISTS (SELECT 1 FROM delivery_items di WHERE di.delivery_id = d.id)
-                AND NOT EXISTS (SELECT 1 FROM delivery_intents i WHERE i.xmp_path = d.xmp_path)
+                AND d.xmp_path NOT IN (SELECT xmp_path FROM delivery_intents)
             """
         var values: [DBValue?] = [.text(cutoff)]
         if let sessionId {
@@ -220,27 +217,22 @@ public final class MetadataLifecycleRepo: Sendable {
     // MARK: - 状态投影 / 备份统计
 
     /// 本会话里带 metadata/template item 的交付（按模块展开；调用方去重聚合）。
+    /// SQLite 用 CROSS JOIN 固定先查会话、再按交付查条目，避免按模块扫描全库。
+    /// 未完成计数仍覆盖同一交付上的所有模块，包括其他会话的条目。
     public func projections(sessionId: String) throws -> [MetadataLifecycleProjection] {
         try connection.prepare("""
             SELECT d.xmp_path, d.status, d.updated_at, di.module,
-                   COALESCE(items.failed_count, 0) AS failed_items,
-                   COALESCE(items.pending_count, 0) AS pending_items,
+                   (SELECT COUNT(*) FROM delivery_items WHERE delivery_id = d.id AND status = 'failed'),
+                   (SELECT COUNT(*) FROM delivery_items WHERE delivery_id = d.id AND status = 'pending'),
                    d.backup_path
-            FROM deliveries d
-            JOIN delivery_sessions ds ON ds.delivery_id = d.id
-            JOIN delivery_items di ON di.delivery_id = d.id
+            FROM delivery_sessions ds
+            JOIN deliveries d ON d.id = ds.delivery_id
+            CROSS JOIN delivery_items di ON di.delivery_id = d.id
             JOIN photos p ON p.id = di.photo_id
-            LEFT JOIN (
-              SELECT delivery_id,
-                     SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
-                     SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count
-              FROM delivery_items
-              GROUP BY delivery_id
-            ) items ON items.delivery_id = d.id
             WHERE ds.session_id = ?
               AND di.module IN ('metadata', 'template')
               AND p.session_id = ?
-            ORDER BY d.id ASC
+            ORDER BY ds.delivery_id ASC
             """).query([.text(sessionId), .text(sessionId)]).compactMap { row in
                 guard let xmpPath = row[0].textValue, !xmpPath.isEmpty else { return nil }
                 return MetadataLifecycleProjection(

@@ -2,13 +2,6 @@ import Foundation
 import GatherProtocol
 import GatherDelivery
 
-/// 每成功一次移动或复制就登记一次，之后的任意一步抛错都能撤回之前的动作。
-struct PhotoFileAction {
-    let source: String
-    let target: String
-    let isCopy: Bool
-}
-
 /// 按物理目录和文件名查找伴随文件。工作区外的变体也可能使用同一份侧车。
 struct PhotoCompanions {
     private var sidecars: [String: String] = [:]
@@ -55,7 +48,7 @@ struct PhotoCompanions {
         return photos[key]?.contains { !paths.contains($0) } ?? false
     }
 
-    func moveBackups(
+    func planBackups(
         from source: String, to target: String, moveSidecar: Bool,
         manager: FileManager, actions: inout [PhotoFileAction]
     ) throws {
@@ -72,8 +65,7 @@ struct PhotoCompanions {
                     throw RejectedMover.MoveError.backupConflict(destination)
                 }
                 _ = try DeliveryBackupPath.validate(xmpPath: old, backupPath: original)
-                try manager.moveItem(atPath: original, toPath: destination)
-                actions.append(PhotoFileAction(source: original, target: destination, isCopy: false))
+                actions.append(try PhotoFileAction(original, destination))
             }
         }
     }

@@ -254,6 +254,7 @@ struct LibraryCurationHost<Browse: View>: View {
             content
         }
         // 从集合切回文件夹页签 = 结束集合浏览，回到图库网格（否则页签与内容不一致）。
+        .onChange(of: sessionId) { _, _ in selection = nil }
         .onChange(of: sidebarTab) { _, tab in
             if tab == .folders { selection = nil }
         }
@@ -299,7 +300,7 @@ struct LibraryCurationHost<Browse: View>: View {
                     onIngestFolder: onIngestFolder
                 )
             case .collections:
-                CollectionSidebar(sessionId: sessionId, selection: $selection)
+                CollectionSidebar(sessionId: sessionId, selection: $selection).id(sessionId)
             }
         }
         .frame(minWidth: 208, idealWidth: 228, maxWidth: 300)
@@ -310,8 +311,10 @@ struct LibraryCurationHost<Browse: View>: View {
     private var content: some View {
         if let selection {
             switch selection {
-            case .collection(let summary):
+            case .collection(let summary) where summary.sessionId == sessionId:
                 CollectionView(collection: summary) { self.selection = nil }
+            case .collection:
+                browse
             case .crossWorkspaceDuplicates:
                 CrossWorkspaceDuplicatesView { self.selection = nil }
             }

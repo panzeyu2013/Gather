@@ -480,3 +480,40 @@ private func checkScopedLimit(foreignCount: Int, foreignAge: Double, ownAge: Dou
         "被别的会话引用的备份不能当孤儿删")
     #expect(fileManager.fileExists(atPath: foreignOrphan), "作用域外的目录不扫")
 }
+
+/// 退役交付、多个离线卷和相同更新时间叠加。日常用小规模，GATHER_OFFLINE_PERF=1 跑大样本。
+@Test func retentionPagesAcrossOfflineVolumes() async throws {
+    let fixture = try MetadataDeliveryFixture()
+    defer { fixture.cleanup() }
+    let large = ProcessInfo.processInfo.environment["GATHER_OFFLINE_PERF"] == "1"
+    let count = large ? 20_000 : 24
+    let intents = large ? 4_000 : 6
+    let ts = "2025-02-01T01:02:03.000Z"
+    // 镜像历史库中大量已完成的意图，保留第一条未完成的意图以验证排除条件。
+    try fixture.db.exec("""
+        WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < \(intents))
+        INSERT INTO delivery_intents(kind, xmp_path, phase, created_at, updated_at)
+        SELECT 'cleanup', 'historical-' || n, 'applied', '\(ts)', '\(ts)' FROM seq;
+        """)
+    _ = try fixture.db.prepare("""
+        WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < ?)
+        INSERT INTO deliveries(xmp_path, status, original_target_absent, created_at, updated_at)
+        SELECT ? || '/volume-' || (n % 8) || '/' || n || '.xmp', 'synced', 1, ?, ? FROM seq
+        """).run([.int(Int64(count)), .text(fixture.dir), .text(ts), .text(ts)])
+    let pending = try fixture.seedDelivery(photoId: "defer", confirm: true)
+    let ready = try fixture.seedDelivery(photoId: "available", confirm: true)
+    _ = try fixture.db.prepare("UPDATE deliveries SET updated_at = ?").run([.text(ts)])
+    _ = try fixture.db.prepare("""
+        INSERT INTO delivery_intents(kind, xmp_path, phase, created_at, updated_at)
+        VALUES ('cleanup', ?, 'prepared', ?, ?)
+        """).run([.text(pending.xmpPath), .text(ts), .text(ts)])
+    let start = ContinuousClock.now
+    let result = await fixture.retention.run(policy: .init(
+        batchLimit: large ? 200 : 4, includeOrphanBackups: false))
+    if large { print("GATHER_OFFLINE_PERF rows=\(count) intents=\(intents) elapsed=\(ContinuousClock.now - start)") }
+    #expect(result.errors.isEmpty)
+    #expect(result.skipped == count)
+    #expect(result.deletedDeliveries == 1)
+    #expect(try fixture.repo.get(ready.xmpPath) == nil)
+    #expect(try fixture.repo.get(pending.xmpPath) != nil)
+}

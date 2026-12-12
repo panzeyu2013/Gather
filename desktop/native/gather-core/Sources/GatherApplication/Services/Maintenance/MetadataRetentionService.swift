@@ -132,15 +132,31 @@ public struct MetadataRetentionService: Sendable {
     ///   别把后台回收锁进某一个会话）；非 nil = 只处理与该会话关联的交付。
     public func run(
         policy: MetadataRetentionPolicy,
-        sessionId: String? = nil
+        sessionId: String? = nil,
+        batch: DeliveryBatch? = nil
     ) async -> MetadataRetentionResult {
         guard policy.isEnabled, !Task.isCancelled else { return MetadataRetentionResult() }
         // 只有显式 nil 可触发全库维护。会话 ID 错误时不能扩大清理范围。
         if let sessionId, sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return MetadataRetentionResult(errors: ["INVALID_PARAM: sessionId"])
         }
+        if let batch {
+            do {
+                guard let sessionId, policy.retentionDays == 0 else {
+                    return MetadataRetentionResult(errors: ["INVALID_PARAM: batch"])
+                }
+                try coordinator.reloads.read(sessionId: sessionId, automatic: coordinator.reloadAckGateEnabled) {
+                    current, _ in
+                    guard current == batch else {
+                        throw GatherError.invalidParameter(field: "batch", reason: "交付批次或目标已变化，请刷新后重试")
+                    }
+                }
+            } catch {
+                return MetadataRetentionResult(errors: [String(describing: error)])
+            }
+        }
         let limit = max(1, policy.batchLimit)
-        var result = await retainExpired(policy: policy, limit: limit, sessionId: sessionId)
+        var result = await retainExpired(policy: policy, limit: limit, sessionId: sessionId, batch: batch)
         if policy.retentionDays > 0, !Task.isCancelled {
             let cutoff = isoString(now().addingTimeInterval(-Self.emptyRowMinimumAgeSeconds))
             do {
@@ -171,7 +187,8 @@ public struct MetadataRetentionService: Sendable {
     private func retainExpired(
         policy: MetadataRetentionPolicy,
         limit: Int,
-        sessionId: String?
+        sessionId: String?,
+        batch: DeliveryBatch?
     ) async -> MetadataRetentionResult {
         var result = MetadataRetentionResult()
         let cutoff = isoString(now().addingTimeInterval(-Double(max(0, policy.retentionDays)) * 86_400))
@@ -185,7 +202,12 @@ public struct MetadataRetentionService: Sendable {
                 for candidate in candidates {
                     guard remaining > 0, !Task.isCancelled else { return result }
                     result.scanned += 1
-                    let blocked = !policy.ignoreReloadAck && candidate.needsReload && coordinator.reloadAckGateEnabled
+                    if let batch, batch.revisions[candidate.row.id] != candidate.row.revision {
+                        result.skipped += 1
+                        continue
+                    }
+                    let blocked = !policy.ignoreReloadAck &&
+                        candidate.unackedTarget?.requiresReload(coordinator.reloadAckGateEnabled) == true
                     guard !blocked, FileManager.default.fileExists(atPath: candidate.xmpPath) else {
                         result.skipped += 1
                         continue
@@ -235,6 +257,7 @@ public struct MetadataRetentionService: Sendable {
         let fileManager = FileManager.default
         let cutoff = now().addingTimeInterval(-Self.orphanBackupMinimumAgeSeconds)
         for root in roots.sorted() {
+            guard !Task.isCancelled else { return }
             let entries: [String]
             do {
                 entries = try fileManager.contentsOfDirectory(atPath: root)
@@ -243,7 +266,7 @@ public struct MetadataRetentionService: Sendable {
                 continue
             }
             for name in entries {
-                let full = TSPath.normalize((root as NSString).appendingPathComponent(name))
+                guard !Task.isCancelled else { return }
                 // P1-4：锚定式判定。只有"名字能反推出 <xmp> 且通过 validate 的关系
                 // 校验"的受控备份（.gather-backup-/.gather-header-）才进备份口径；
                 // 崩溃残留的 .<photo>.gather-embedded-<uuid> 照片拷贝走独立口径
@@ -258,14 +281,19 @@ public struct MetadataRetentionService: Sendable {
                     && DeliveryBackupPath.isRecoverableEmbeddedTemp(
                         name: name, inDirectory: root)
                 guard isBackup || isEmbeddedTemp else { continue }
+                let full = TSPath.normalize((root as NSString).appendingPathComponent(name))
                 // 备份在 DB 里有引用就绝不删；临时文件不进 deliveries.backup_path，
                 // 这条判断对它恒为"无引用"（同一个删除守卫，不额外开岔路）。
                 guard !referenced.contains(XMPBackupNaming.fold(full)) else { continue }
                 do {
                     let size: Int64?
                     if let backupTarget {
-                        size = try await coordinator.withUnclaimedBackupTarget(backupTarget) {
-                            try Self.removeAgedOrphan(path: full, cutoff: cutoff)
+                        size = try await coordinator.withUnclaimedBackupTarget(backupTarget) { storage in
+                            // 回滚中断后目标锁已释放，备份在新路径上可能只有搬迁日志能认领。
+                            if let storage, try FileVersion.existing(at: PhotoMoveJournal.location(storage).path) != nil {
+                                return nil
+                            }
+                            return try Self.removeAgedOrphan(path: full, cutoff: cutoff)
                         }
                     } else {
                         size = try Self.removeAgedOrphan(path: full, cutoff: cutoff)
@@ -277,6 +305,8 @@ public struct MetadataRetentionService: Sendable {
                         result.embeddedTempsDeleted += 1
                     }
                     result.backupBytesFreed += size
+                } catch is CancellationError {
+                    return
                 } catch {
                     let code = isBackup
                         ? "METADATA_RETENTION_ORPHAN_DELETE_FAILED: "

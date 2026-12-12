@@ -1,32 +1,10 @@
-// desktop/native/gather-app/Sources/GatherUI/Culling/C1RoundTripPorts.swift
-// C1 往返端口与相关值类型（§3.10）。
-//
-// #6 S1b：这批类型原本与 CullingViewModel 的写回扩展挤在 +Writeback.swift 开头，
-// 其中两个是 public 协议（Host 侧的 C1RoundTripCoordinator 要实现它们）。搬出来
-// 是为了让写回扩展只留下 VM 的方法体。
-//
-// 顺带删除一个空的 Notification.Name 扩展（通道名已迁到 GatherEventCenter，#11 之后
-// 它只剩注释，是零引用的死声明）。
 import Foundation
 import GatherProtocol
 
-// MARK: - C1 往返端口（§3.10）
-//
-// UI 只声明能力面，不 import GatherHost：生产的 C1RoundTripCoordinator 在 Host 侧
-// 实现这两个端口（并同时是 `any CaptureOneBridging` 的纯委托），组合根把它当
-// `captureOne` 传给 CullingViewModel —— 这样手动 reload 与自动 reload 共用同一条
-// 串行队列，互相不会打架。
-
-/// 自动 reload 端口（Host 的 C1RoundTripCoordinator 实现）。
-///
-/// @MainActor：协调器是主线程状态机（定时器/队列都在主 actor），
-/// 非隔离的同步方法无法满足 @MainActor 协议要求，故整条端口声明在主 actor 上。
+/// 页面只提交用户所见批次的重载请求，自动重载由宿主订阅交付事件。
 @MainActor
 public protocol C1RoundTripReloading: AnyObject {
-    /// 手动 reload（按钮）：与自动 reload 共用串行队列。
-    func reloadMetadata(sessionId: String) async throws
-    /// 交付状态变化：内部 debounce（1.5s）+ 合并 + 串行。
-    func noteDeliveryStateChanged(sessionId: String)
+    func reloadMetadata(sessionId: String, batch: DeliveryBatch?) async throws
     /// 最近一次自动 reload 失败（nil = 无）；UI 读它显示非阻塞提示。
     func currentAutoReloadFailure() -> C1AutoReloadFailure?
     func clearAutoReloadFailure()

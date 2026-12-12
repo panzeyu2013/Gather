@@ -1,13 +1,6 @@
-// desktop/native/gather-core/Sources/GatherPersistence/Database/Repositories/SessionRepo.swift
-// TS 源: desktop/src/main/db/repositories/session.repo.ts
 import Foundation
 
-/// sessions 表行（V1：10 个物理列 + 派生的 analysis_status）。
-///
-/// S5c-2b-3b-2b-3：writeback_status / import_source / failed_writeback_count 三列
-/// 已随 V1 删除。写回态与失败计数由 deliveries / delivery_items 聚合派生
-/// （D-021，见 SessionService.toSessionData），import_source 无替代列。
-/// 行映射按列名解码（R1-09）：缺列 / 类型不符显式失败，不按位置读串列。
+/// 列名解码。分析状态由任务派生，写回状态由交付记录派生。
 public struct SessionRow: Equatable, Sendable {
     public let id: String
     public let name: String
@@ -43,10 +36,6 @@ public final class SessionRepo: Sendable {
         self.connection = connection
     }
 
-    /// 会话行的显式投影：analysis_status 已删列，分析状态**派生**自
-    /// analysis_jobs（方案 A：job 表是唯一真相源，无"读列再回退"的双读）。
-    /// running = 存在 queued/running/cancelling/interrupted；否则最近终态
-    /// succeeded→done / failed→failed / cancelled→cancelled；无行 → idle。
     static let projectionSQL = """
         SELECT id, name, status,
           CASE
@@ -75,18 +64,11 @@ public final class SessionRepo: Sendable {
         """
 
     public func get(id: String) throws -> SessionRow? {
-        guard let row = try connection.prepare("\(Self.projectionSQL) WHERE id = ?")
-            .getNamed([.text(id)]) else {
-            return nil
-        }
-        return try SessionRow(row: row)
+        try connection.prepare("\(Self.projectionSQL) WHERE id = ?")
+            .getNamed([.text(id)]).map(SessionRow.init(row:))
     }
 
-    /// 建会话行（V1 列集）。
-    ///
-    /// - Parameter source: 旧 import_source 的调用方契约。V1 已删该列且无替代
-    ///   （schema-v1-draft 删列表），保留参数只为调用方签名不变；不再落库，
-    ///   也不伪造一列。
+    /// source 保留给旧调用方，当前结构不存储导入来源。
     public func create(name: String, source: String, sourcePath: String = "", truncatedImport: Bool = false) throws -> SessionRow {
         _ = source
         let id = newUUIDString()
@@ -98,20 +80,22 @@ public final class SessionRepo: Sendable {
     }
 
     @discardableResult
-    public func delete(id: String) throws -> Bool {
-        let changes = try connection.prepare("DELETE FROM sessions WHERE id = ?").run([.text(id)])
-        return changes > 0
-    }
+    public func delete(id: String) throws -> Bool { try deleteMany(ids: [id]) > 0 }
 
     public func deleteMany(ids: [String]) throws -> Int {
-        let deleteStmt = try connection.prepare("DELETE FROM sessions WHERE id = ?")
-        try connection.transaction {
-            for sid in ids {
-                _ = try deleteStmt.run([.text(sid)])
+        let deleteSession = try connection.prepare("DELETE FROM sessions WHERE id = ?")
+        let deleteTarget = try connection.prepare("DELETE FROM app_settings WHERE key = ?")
+        return try connection.transaction {
+            var deleted = 0
+            for id in ids {
+                deleted += try deleteSession.run([.text(id)])
+                _ = try deleteTarget.run([.text(SessionReloadAckRepo.targetPrefix + id)])
             }
+            return deleted
         }
-        return ids.count
     }
+
+    public var reloads: SessionReloadAckRepo { SessionReloadAckRepo(connection: connection) }
 
     public func deleteSimilarityDataBySession(sessionId: String) throws {
         _ = try connection.prepare("DELETE FROM similarity_results WHERE session_id = ?").run([.text(sessionId)])
@@ -119,10 +103,7 @@ public final class SessionRepo: Sendable {
     }
 
     public func list() throws -> [SessionRow] {
-        // 排序语义（显式决策）："分析也是会话活动" —— 取最近一次分析 job 的
-        // updated_at 与会话自身 updated_at 的较大者，保住"分析完成把会话顶到
-        // 最前"（delete updateAnalysisStatus 曾顺带写 sessions.updated_at 的
-        // 副作用不能再悄悄丢失）。同刻按 rowid 兜底，顺序确定。
+        // 最近的分析任务也算会话活动，同刻按 rowid 排序。
         let rows = try connection.prepare("""
             \(Self.projectionSQL)
             ORDER BY MAX(
@@ -135,17 +116,14 @@ public final class SessionRepo: Sendable {
 
     @discardableResult
     public func updateName(id: String, name: String) throws -> Bool {
-        let changes = try connection.prepare("UPDATE sessions SET name = ?, updated_at = ? WHERE id = ?")
-            .run([.text(name), .text(nowISOString()), .text(id)])
-        return changes > 0
+        try connection.prepare("UPDATE sessions SET name = ?, updated_at = ? WHERE id = ?")
+            .run([.text(name), .text(nowISOString()), .text(id)]) > 0
     }
 
     /// P1-3：只更新工作区根目录；不触发扫描。
     public func updateSourcePath(id: String, path: String) throws -> Bool {
-        let changes = try connection.prepare(
-            "UPDATE sessions SET source_path = ?, updated_at = ? WHERE id = ?"
-        ).run([.text(path), .text(nowISOString()), .text(id)])
-        return changes > 0
+        try connection.prepare("UPDATE sessions SET source_path = ?, updated_at = ? WHERE id = ?")
+            .run([.text(path), .text(nowISOString()), .text(id)]) > 0
     }
 
     public func updateStatus(id: String, status: String) throws {
@@ -158,11 +136,7 @@ public final class SessionRepo: Sendable {
             .run([.int(Int64(count)), .text(nowISOString()), .text(id)])
     }
 
-    /// 原子重算 photo_count（可见口径）：COUNT 与 UPDATE 在同一条语句里完成，
-    /// 避免「先 COUNT 再 UPDATE」两条语句之间被并发写入插进过期计数。
-    ///
-    /// 用于事务外触发的重算（淘汰移出后）；事务内的写入点仍直接用
-    /// updatePhotoCount 与扫描/导入共享同一事务。
+    /// 在一条语句中重算可见照片，避免并发写入覆盖新计数。
     @discardableResult
     public func refreshPhotoCount(id: String) throws -> Bool {
         let changes = try connection.prepare("""
@@ -177,9 +151,8 @@ public final class SessionRepo: Sendable {
 
     @discardableResult
     public func setReloadAckedAt(sessionId: String, iso: String) throws -> Bool {
-        let changes = try connection.prepare("UPDATE sessions SET reload_acked_at = ?, updated_at = ? WHERE id = ?")
-            .run([.text(iso), .text(nowISOString()), .text(sessionId)])
-        return changes > 0
+        try connection.prepare("UPDATE sessions SET reload_acked_at = ?, updated_at = ? WHERE id = ?")
+            .run([.text(iso), .text(nowISOString()), .text(sessionId)]) > 0
     }
 
     public func getIndexSeq(id: String) throws -> Int {
@@ -202,27 +175,19 @@ public final class SessionRepo: Sendable {
         try connection.transaction {
             _ = try connection.prepare("UPDATE sessions SET index_seq = index_seq + 1, updated_at = ? WHERE id = ?")
                 .run([.text(nowISOString()), .text(id)])
-            let row = try connection.prepare("SELECT index_seq FROM sessions WHERE id = ?").get([.text(id)])
-            return Int(row?[0].intValue ?? 0)
+            return try getIndexSeq(id: id)
         }
     }
 
-    /// WP3b-1（SessionService 下沉）：资产孤儿化委托 AssetRepo（同一连接，
-    /// 处于调用方事务内，SQL 不在 Application 重复）。
     public func markOrphanedAssets() throws {
         try AssetRepo(connection: connection).markOrphanedAssets()
     }
 
-    /// WP3b-1（WorkspaceStatus 下沉）：最近一次成功分析 run。
-    /// 旧实现由 WorkspaceStatusService.latestOkRun 内联 SQL；口径逐字保留：
-    /// status='ok'，ORDER BY id DESC，LIMIT 1。
     public func latestAnalysisRun(sessionId: String, kind: String) throws -> AnalysisRunRecord? {
         guard let row = try connection.prepare("""
-            SELECT kind, index_seq, finished_at
-            FROM analysis_runs
+            SELECT kind, index_seq, finished_at FROM analysis_runs
             WHERE session_id = ? AND kind = ? AND status = 'ok'
-            ORDER BY id DESC
-            LIMIT 1
+            ORDER BY id DESC LIMIT 1
           """).get([.text(sessionId), .text(kind)]) else { return nil }
         return AnalysisRunRecord(
             kind: row[0].textValue ?? "",

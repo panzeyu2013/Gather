@@ -8,7 +8,7 @@ import Foundation
 import GatherProtocol
 import GatherUI
 
-extension CaptureOneBridge {
+extension CaptureOneBridge: C1BatchReloadingBridge {
     public func selectedPhotoPaths() async throws -> [String] {
         let appName = try await captureOneApplicationName()
         let output = try await runAppleScript(Self.selectedVariantsScript(appName: appName))
@@ -55,7 +55,11 @@ extension CaptureOneBridge {
 
     /// 重载实际写盘的照片快照。当前选中项只用于没有待交付照片的手动操作。
     public func reloadMetadata(sessionId: String) async throws {
-        let plan = try prepareReload(sessionId)
+        try await reloadMetadata(sessionId: sessionId, batch: nil)
+    }
+
+    func reloadMetadata(sessionId: String, batch: DeliveryBatch?) async throws {
+        let plan = try prepareReload(sessionId, batch)
         let appName = try await captureOneApplicationName()
         if plan.targets.isEmpty {
             let output = try await runAppleScript(Self.reloadMetadataScript(appName: appName))

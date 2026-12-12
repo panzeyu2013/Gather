@@ -13,13 +13,13 @@ extension DeliveryCleanupFlow {
     /// 已有未完成 intent 的交付会被跳过（由 replay() 统一重试，避免重复 prepare）。
     func cleanup(
         sessionId: String,
-        module: DeliveryModule
+        module: DeliveryModule,
+        candidates: [DeliveryRow]
     ) async throws -> DeliveryCleanupSummary {
         guard !sessionId.isEmpty else {
             throw DeliveryCoordinatorError.invalidArgument("sessionId 不能为空")
         }
         let startedAtMs = DeliveryTrace.nowMs()
-        let candidates = try summaryQuery.cleanupCandidates(sessionId: sessionId, module: module)
         let backlog = try intents.pending()
         var activeIntents = Set(backlog.all.map(\.xmpPath))
 
@@ -37,7 +37,7 @@ extension DeliveryCleanupFlow {
             }
             // 重新读一次，避免候选查询与文件阶段之间状态漂移。
             guard let current = try deliveryRepo.get(candidate.xmpPath),
-                  current.id == candidate.id,
+                  MetadataLifecycleRow(current) == MetadataLifecycleRow(candidate),
                   DeliveryStateMachine.isCleanupCandidate(current.typedStatus)
             else {
                 skippedCount += 1
@@ -68,7 +68,7 @@ extension DeliveryCleanupFlow {
                 // 只清本模块 item，交付保留给其它模块收尾；绝不恢复/删除文件。
                 do {
                     let removed = try writer.deleteItems(
-                        xmpPath: current.xmpPath, module: module, statuses: [.synced])
+                        xmpPath: current.xmpPath, module: module, statuses: [.synced], expected: current)
                     skippedCount += 1
                     errors.append(
                         "XMP_CLEANUP_RETAINED_FOREIGN_ITEMS: \(current.xmpPath) "

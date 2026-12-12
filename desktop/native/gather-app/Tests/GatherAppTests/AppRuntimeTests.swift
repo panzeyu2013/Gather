@@ -185,6 +185,40 @@ struct AppRuntimeTests {
         }
     }
 
+    @Test("维护与关键词回填仅启动一次，退出取消两者并等待最后一次数据库访问")
+    func shutdownDrainsMaintenance() async throws {
+        try await withAppRuntimeFixture { fixture in
+            let runtime = fixture.runtime
+            let gate = AsyncGate()
+            let cancelled = LockedBox(0)
+            let work: @Sendable () async -> Void = {
+                await withTaskCancellationHandler {
+                    await gate.wait()
+                } onCancel: {
+                    cancelled.lock.withLock { cancelled[dynamicMember: \.self] += 1 }
+                }
+                #expect(Task.isCancelled)
+                #expect(!runtime.db.isClosed)
+            }
+            #expect(!runtime.startMaintenance(retention: work, keywordBackfill: work))
+            try runtime.start()
+            #expect(runtime.startMaintenance(retention: work, keywordBackfill: work))
+            #expect(!runtime.startMaintenance(retention: work, keywordBackfill: work))
+            let running = await waitUntilCondition { gate.waitingCount == 2 }
+            #expect(running)
+            let shutdown = Task { await runtime.shutdown() }
+            let stopping = await waitUntilCondition {
+                cancelled.lock.withLock { cancelled[dynamicMember: \.self] == 2 }
+            }
+            #expect(stopping)
+            #expect(!runtime.db.isClosed)
+            gate.release()
+            await shutdown.value
+            #expect(runtime.db.isClosed)
+            #expect(!runtime.startMaintenance(retention: work, keywordBackfill: work))
+        }
+    }
+
     @Test("start：jobService.start 之后回放 delivery_intents（applied 终态被清扫）")
     func startReplaysDeliveryIntents() async throws {
         try await withAppRuntimeFixture { fixture in

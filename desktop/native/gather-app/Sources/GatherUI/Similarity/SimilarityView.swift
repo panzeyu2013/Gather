@@ -44,8 +44,8 @@ package struct SimilarityView: View {
     /// 破坏性动作的待确认上下文：非空即弹确认框；命令只在确认分支发出。
     @State var pendingWriteback: PendingSimilarityWriteback?
     @State var pendingRetry: PendingSimilarityRetry?
-    @State var pendingCleanup: PendingSimilarityCleanup?
-    @State var pendingConfirmSync: PendingSimilarityConfirmSync?
+    @State var pendingCleanup: PendingKeywordDelivery?
+    @State var pendingConfirmSync: PendingKeywordDelivery?
 
     /// 生产装配（Cut 4 / 4a-2a-2）：VM 来自会话工作区（workspace.similarity），
     /// 外壳不再维护 similarity 单槽；轮询仍由 VM 的 setVisible 启停。
@@ -133,16 +133,16 @@ package struct SimilarityView: View {
             title: l10n("确认清理 XMP 临时变更？"),
             confirmLabel: { _ in l10n("清理") },
             message: { $0.scopeText(with: l10n) },
-            onConfirm: { _ in Task { await viewModel.cleanupKeywordWriteback(confirmed: true) } },
+            onConfirm: { job in Task { await viewModel.cleanupKeywordWriteback(confirmed: true, batch: job.batch) } },
             onCancel: { _ in viewModel.reportCancellation(LocalizedText("清理 XMP 临时变更")) }
         )
         .gatherDestructiveConfirm(
             pending: $pendingConfirmSync,
-            title: l10n("确认同步 Capture One？"),
+            title: l10n("确认同步"),
             confirmLabel: { _ in l10n("确认同步") },
             message: { $0.scopeText(with: l10n) },
-            onConfirm: { _ in Task { await viewModel.confirmSync() } },
-            onCancel: { _ in viewModel.reportCancellation(LocalizedText("确认同步 Capture One")) }
+            onConfirm: { job in Task { await viewModel.confirmSync(batch: job.batch) } },
+            onCancel: { _ in viewModel.reportCancellation(LocalizedText("确认同步")) }
         )
     }
 }

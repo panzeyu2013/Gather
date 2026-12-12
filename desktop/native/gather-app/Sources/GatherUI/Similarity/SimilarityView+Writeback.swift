@@ -67,7 +67,9 @@ extension SimilarityView {
                 .gatherButton(.secondary)
                 .disabled(!viewModel.canPreviewWriteback)
             }
-            Text(l10n("写入后在 Capture One 中选择这些照片，执行「图像 → 加载元数据」；确认关键词已进入目录后，再点击「确认同步」和「清理」。"))
+            Text(viewModel.delivery?.batch.requiresReload == true
+                ? l10n("写入后在 Capture One 中选择这些照片，执行「图像 → 加载元数据」；确认关键词已进入目录后，再点击「确认同步」和「清理」。")
+                : l10n("结清本次写回，之后才可清理备份"))
                 .font(GatherFont.secondary)
                 .foregroundStyle(.secondary)
             if let notice = viewModel.notice {
@@ -150,6 +152,7 @@ extension SimilarityView {
     /// 写回结果（TS WritebackReport：三色统计卡 + 失败项列表 + 门控操作行）。
     private func writebackReport(_ result: WritebackResult) -> some View {
         let controls = viewModel.syncControls
+        let cleanupCount = viewModel.syncedKeywordCount
         return VStack(alignment: .leading, spacing: 10) {
             // 同步状态文案（TS syncStatusCopy）。
             Text(l10n.format("同步状态：%@", l10n.resolve(controls.statusText)))
@@ -176,34 +179,28 @@ extension SimilarityView {
                     .gatherButton(.tertiary)
                     .disabled(viewModel.isSyncBusy)
                 }
-                // 确认同步：仅 c1Read + 已写入 + ack（或 safeToCleanup）可用。
-                Button(l10n("确认同步")) {
-                    pendingConfirmSync = PendingSimilarityConfirmSync()
+                if let batch = viewModel.delivery?.batch {
+                    // 确认同步：仅 c1Read + 已写入 + ack（或 safeToCleanup）可用。
+                    Button(l10n("确认同步")) {
+                        pendingConfirmSync = PendingKeywordDelivery(batch: batch)
+                    }
+                    .gatherButton(.secondary)
+                    .disabled(viewModel.isSyncBusy || !controls.canConfirmSync)
+                    .help(controls.confirmHint.map { l10n.resolve($0) } ?? "")
+                    // 清理：仅 safeToCleanup 可用。
+                    Button(l10n("清理"), role: .destructive) {
+                        pendingCleanup = PendingKeywordDelivery(batch: batch, cleanupCount: cleanupCount)
+                    }
+                    .gatherButton(.destructive)
+                    .disabled(viewModel.isSyncBusy || !controls.canCleanup)
+                    .help(controls.cleanupHint.map { l10n.resolve($0) } ?? "")
                 }
-                .gatherButton(.secondary)
-                .disabled(viewModel.isSyncBusy || !controls.canConfirmSync)
-                .help(controls.confirmHint.map { l10n.resolve($0) } ?? "")
-                // 清理：仅 safeToCleanup 可用。
-                Button(l10n("清理"), role: .destructive) {
-                    pendingCleanup = PendingSimilarityCleanup(writtenCount: viewModel.syncView?.written ?? 0)
-                }
-                .gatherButton(.destructive)
-                .disabled(viewModel.isSyncBusy || !controls.canCleanup)
-                .help(controls.cleanupHint.map { l10n.resolve($0) } ?? "")
             }
-            // 两步流第一步：加载元数据（TS reloadRow + loadHint）。
-            HStack(spacing: GatherMetrics.Space.m) {
-                Button(l10n("在 Capture One 中加载元数据")) {
-                    Task { await viewModel.loadMetadataInCaptureOne() }
+            if let delivery = viewModel.delivery, !delivery.ready, !delivery.batch.revisions.isEmpty {
+                KeywordReloadMenu(canRunScript: controls.canLoadMetadata) { manual in
+                    await viewModel.loadMetadataInCaptureOne(batch: delivery.batch, acknowledgeOnly: manual)
                 }
-                .gatherButton(.secondary)
-                .disabled(viewModel.isSyncBusy || !controls.canLoadMetadata)
-                .help(controls.loadHint.map { l10n.resolve($0) } ?? "")
-                Text(controls.canLoadMetadata
-                    ? l10n("先在 Capture One 中 Load Metadata，再返回 Gather 确认同步")
-                    : (controls.loadHint.map { l10n.resolve($0) } ?? ""))
-                    .font(GatherFont.secondary)
-                    .foregroundStyle(.secondary)
+                .disabled(viewModel.isSyncBusy)
             }
         }
     }

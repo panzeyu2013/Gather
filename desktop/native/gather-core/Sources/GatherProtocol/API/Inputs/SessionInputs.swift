@@ -142,16 +142,20 @@ public struct SessionSetSourceRootInput: Decodable, Sendable, Equatable {
 public struct SessionReference: Decodable, Sendable, Equatable {
     public let sessionId: String
 
-    public init(sessionId: String) throws {
+    public let batch: DeliveryBatch?
+
+    public init(sessionId: String, batch: DeliveryBatch? = nil) throws {
+        self.batch = batch
         self.sessionId = try APIValidation.nonBlank(sessionId, field: "sessionId", maxLength: 128)
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        try self.init(sessionId: try container.decode(String.self, forKey: .sessionId))
+        try self.init(sessionId: container.decode(String.self, forKey: .sessionId),
+                      batch: container.decodeIfPresent(DeliveryBatch.self, forKey: .batch))
     }
 
     private enum CodingKeys: String, CodingKey {
-        case sessionId
+        case sessionId, batch
     }
 }

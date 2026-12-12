@@ -61,6 +61,7 @@ struct B8SimilarityState {
     var writebackInputs: [Confirmed<SimilarityWritebackInput>] = []
     var retryInputs: [Confirmed<SessionReference>] = []
     var confirmCalls: [String] = []
+    var confirmBatches: [DeliveryBatch] = []
     var cleanupInputs: [Confirmed<SessionReference>] = []
 }
 
@@ -161,10 +162,11 @@ final class B8SimilarityAPIStub: SimilarityAPI, @unchecked Sendable {
         return result
     }
 
-    func confirmSync(_ sessionId: String) async throws -> Bool {
+    func confirmSync(_ sessionId: String, batch: DeliveryBatch) async throws -> Bool {
         try await delayIfNeeded()
         let (error, result): ((any Error)?, Bool) = box.lock.withLock {
             box.confirmCalls.append(sessionId)
+            box.confirmBatches.append(batch)
             return (box.confirmError, box.confirmResult)
         }
         if let error { throw error }

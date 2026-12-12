@@ -68,10 +68,10 @@ public final class CullingSyncService {
     ///
     /// 门禁与 confirmSync 一致：Capture One 未 ack reload 时抛旧码
     /// XMP_CONFIRM_REQUIRES_SYNC（DeliveryError.confirmRequiresSync）。
-    public func finalizeSync(sessionId: String, confirmed: Bool) async throws -> MetadataSyncSummary {
+    public func finalizeSync(sessionId: String, confirmed: Bool, batch: DeliveryBatch? = nil) async throws -> MetadataSyncSummary {
         guard confirmed else { throw CullingServiceError.finalizeConfirmRequired }
         do {
-            let finalized = try await delivery.finalize(sessionId: sessionId)
+            let finalized = try await delivery.finalize(sessionId: sessionId, batch: batch)
             // 逐交付失败保留在 intent 里可重试；旧返回类型没有 errors 位，至少必须进日志
             //（禁止静默吞掉 XMP_FINALIZE_* —— 与 cleanup 的错误可见性同一纪律）。
             for error in finalized.errors {
@@ -285,8 +285,8 @@ public final class CullingSyncService {
     /// - 未 ack reload（§5.4-2）→ XMP_CONFIRM_REQUIRES_SYNC；
     /// - 跨会话未确认 → XMP_CONFIRM_OTHER_SESSION_PENDING:<sessionId>
     ///   （本会话 confirmed_at 已先落地，交付留在 written 等对方确认）。
-    public func confirmSync(sessionId: String) async throws {
-        _ = try confirmDelivery(sessionId: sessionId)
+    public func confirmSync(sessionId: String, batch: DeliveryBatch? = nil) async throws {
+        try delivery.confirmSync(sessionId: sessionId, batch: batch)
     }
 
     /// TS: culling.cleanup（confirmed 必须为 true，否则
@@ -297,54 +297,11 @@ public final class CullingSyncService {
     /// 旧的「metadataSync.cleanup + writeback.cleanup 两路合并」已移除；
     /// S5c-2b-1 起 writeback 结果也已镜像到 delivery_items（过渡双写），
     /// 旧表和 execute 执行器在 S5c-2b-3 删除。
-    public func cleanup(sessionId: String, confirmed: Bool) async throws -> CleanupResult {
+    public func cleanup(sessionId: String, confirmed: Bool, batch: DeliveryBatch? = nil) async throws -> CleanupResult {
         guard confirmed else { throw CullingServiceError.writebackCleanupConfirmRequired }
-        let summary = try await delivery.cleanup(sessionId: sessionId)
-        return Self.cleanupResult(from: summary)
+        return try await delivery.cleanupSync(sessionId: sessionId, batch: batch)
     }
 
-    /// culling 确认的唯一出口（confirm 门禁错误 → 旧码；finalize 走同一 coordinator）。
-    private func confirmDelivery(sessionId: String) throws -> DeliveryConfirmSummary {
-        let summary: DeliveryConfirmSummary
-        do {
-            summary = try delivery.confirm(sessionId: sessionId)
-        } catch let error as DeliveryCoordinatorError {
-            if case .confirmIncomplete(let blockers) = error {
-                // 旧码保持可读；阻断项进日志（UI 文案只认码值）。
-                GatherLogger.log(
-                    "culling confirm blocked (\(sessionId)): " + blockers.joined(separator: ","),
-                    level: .warn
-                )
-                throw DeliveryError.confirmIncomplete
-            }
-            if case .reloadNotAcknowledged = error {
-                // §5.4-2：Capture One 未确认重载 → 旧 UI 认得的"还不能收口"码。
-                throw DeliveryError.confirmRequiresSync
-            }
-            throw error
-        }
-        if let blocker = summary.unconfirmedSessionIds.first {
-            throw DeliveryError.otherSessionNotConfirmed(sessionId: blocker)
-        }
-        return summary
-    }
-
-    /// DeliveryCleanupSummary → 旧 CleanupResult（协议/UI 契约不变）。
-    /// - errors 原样保留（可重试失败，intent 已保留）；
-    /// - 外部修改冲突按路径回填 XMP_EXTERNALLY_MODIFIED（旧链路 throw
-    ///   externallyModified 产生的同码文案），用户仍能看到哪些 sidecar 被改过。
-    private static func cleanupResult(from summary: DeliveryCleanupSummary) -> CleanupResult {
-        var errors = summary.errors
-        for path in summary.conflictedXmpPaths {
-            errors.append(
-                MetadataWritebackFailure.from(
-                    DeliveryError.externallyModified,
-                    xmpPath: path
-                ).description
-            )
-        }
-        return CleanupResult(deletedCount: summary.deletedCount, errors: errors)
-    }
     /// culling 写回计划：决策集 → 每照片的目标属性。
     /// 评分/色标的值来自唯一真相源 photo_metadata_cache。
     /// Wave5 / N6：target=.keyword 不再往计划里放任何条目（不再生成 culling:* 关键词）。

@@ -852,17 +852,17 @@ struct FaceKwClusterCommandTests {
 /// DeliveryEngine 替身：WP2c 起服务只经 adapter.engine.replay() 触达引擎；
 /// 其余操作不经过它，空摘要保持接口完整。
 private struct EmptyDeliveryEngine: DeliveryEngine {
-    func confirm(sessionId: String, module: DeliveryModule) throws -> DeliveryConfirmSummary {
+    func confirm(sessionId: String, module: DeliveryModule, batch: DeliveryBatch?) throws -> DeliveryConfirmSummary {
         DeliveryConfirmSummary(
             scope: .module, confirmedLinks: 0, deliveriesSynced: 0, itemsSynced: 0,
             unconfirmedSessionIds: [])
     }
 
-    func cleanup(sessionId: String, module: DeliveryModule) async throws -> DeliveryCleanupSummary {
+    func cleanup(sessionId: String, module: DeliveryModule, batch: DeliveryBatch?) async throws -> DeliveryCleanupSummary {
         DeliveryCleanupSummary(deletedCount: 0, conflictedCount: 0, skippedCount: 0, errors: [])
     }
 
-    func finalize(sessionId: String, module: DeliveryModule) async throws -> DeliveryFinalizeSummary {
+    func finalize(sessionId: String, module: DeliveryModule, batch: DeliveryBatch?) async throws -> DeliveryFinalizeSummary {
         DeliveryFinalizeSummary(deletedCount: 0, skippedCount: 0, errors: [])
     }
 
@@ -928,7 +928,7 @@ private final class FakeFaceKwDelivery: DeliveryModuleAdapter, @unchecked Sendab
         return _mirrorItems
     }
 
-    func confirm(sessionId: String) throws -> DeliveryConfirmSummary {
+    func confirm(sessionId: String, batch: DeliveryBatch?) throws -> DeliveryConfirmSummary {
         lock.lock()
         _confirmCalls.append(sessionId)
         lock.unlock()
@@ -936,7 +936,7 @@ private final class FakeFaceKwDelivery: DeliveryModuleAdapter, @unchecked Sendab
         return confirmResult
     }
 
-    func cleanup(sessionId: String) async throws -> DeliveryCleanupSummary {
+    func cleanup(sessionId: String, batch: DeliveryBatch?) async throws -> DeliveryCleanupSummary {
         appendCleanupCall(sessionId)
         return cleanupResult
     }
@@ -958,7 +958,7 @@ private final class FakeFaceKwDelivery: DeliveryModuleAdapter, @unchecked Sendab
     }
 
     // face-keyword 不具备这两个能力：显式抛越权错误（与生产适配器同语义）。
-    func finalize(sessionId: String) async throws -> DeliveryFinalizeSummary {
+    func finalize(sessionId: String, batch: DeliveryBatch?) async throws -> DeliveryFinalizeSummary {
         throw DeliveryModuleAdapterError.unsupportedCapability(
             module: module, capability: .finalize)
     }

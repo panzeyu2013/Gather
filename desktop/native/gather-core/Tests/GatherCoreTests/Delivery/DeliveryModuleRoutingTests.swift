@@ -35,7 +35,7 @@ private final class RecordingDeliveryEngine: DeliveryEngine, @unchecked Sendable
         lock.withLock { storage.append(Call(operation: operation, module: module)) }
     }
 
-    func confirm(sessionId: String, module: DeliveryModule) throws -> DeliveryConfirmSummary {
+    func confirm(sessionId: String, module: DeliveryModule, batch: DeliveryBatch?) throws -> DeliveryConfirmSummary {
         record("confirm", module: module)
         return DeliveryConfirmSummary(
             scope: .module, confirmedLinks: 0, deliveriesSynced: 0,
@@ -43,13 +43,13 @@ private final class RecordingDeliveryEngine: DeliveryEngine, @unchecked Sendable
         )
     }
 
-    func cleanup(sessionId: String, module: DeliveryModule) async throws -> DeliveryCleanupSummary {
+    func cleanup(sessionId: String, module: DeliveryModule, batch: DeliveryBatch?) async throws -> DeliveryCleanupSummary {
         record("cleanup", module: module)
         return DeliveryCleanupSummary(
             deletedCount: 0, conflictedCount: 0, skippedCount: 0, errors: [])
     }
 
-    func finalize(sessionId: String, module: DeliveryModule) async throws -> DeliveryFinalizeSummary {
+    func finalize(sessionId: String, module: DeliveryModule, batch: DeliveryBatch?) async throws -> DeliveryFinalizeSummary {
         record("finalize", module: module)
         return DeliveryFinalizeSummary(deletedCount: 0, skippedCount: 0, errors: [])
     }
@@ -86,11 +86,11 @@ struct DeliveryModuleAdapterTests {
         let engine = RecordingDeliveryEngine()
         for module in [DeliveryModule.culling, .faceKeyword, .similarity] {
             let adapter = CoordinatorDeliveryAdapter(engine: engine, module: module)
-            _ = try adapter.confirm(sessionId: "s1")
-            _ = try await adapter.cleanup(sessionId: "s1")
+            _ = try adapter.confirm(sessionId: "s1", batch: nil)
+            _ = try await adapter.cleanup(sessionId: "s1", batch: nil)
             _ = try adapter.mirrorWriteback(sessionId: "s1", items: [])
             if module == .culling {
-                _ = try await adapter.finalize(sessionId: "s1")
+                _ = try await adapter.finalize(sessionId: "s1", batch: nil)
                 _ = try adapter.metadataSummary(sessionId: "s1")
             }
         }
@@ -125,7 +125,7 @@ struct DeliveryModuleAdapterTests {
         await #expect(throws: DeliveryModuleAdapterError.unsupportedCapability(
             module: .faceKeyword, capability: .finalize
         )) {
-            _ = try await face.finalize(sessionId: "s1")
+            _ = try await face.finalize(sessionId: "s1", batch: nil)
         }
         #expect(throws: DeliveryModuleAdapterError.unsupportedCapability(
             module: .faceKeyword, capability: .metadataSummary
@@ -140,9 +140,9 @@ struct DeliveryModuleAdapterTests {
         let adapter: any DeliveryModuleAdapter = CoordinatorDeliveryAdapter(
             engine: engine, module: .culling)
 
-        _ = try adapter.confirm(sessionId: "s1")
-        _ = try await adapter.cleanup(sessionId: "s1")
-        _ = try await adapter.finalize(sessionId: "s1")
+        _ = try adapter.confirm(sessionId: "s1", batch: nil)
+        _ = try await adapter.cleanup(sessionId: "s1", batch: nil)
+        _ = try await adapter.finalize(sessionId: "s1", batch: nil)
         _ = try adapter.mirrorWriteback(sessionId: "s1", items: [])
         _ = try adapter.metadataSummary(sessionId: "s1")
         _ = try await adapter.engine.replay()
@@ -160,15 +160,15 @@ struct DeliveryModuleAdapterTests {
         let engine = RecordingDeliveryEngine()
         let face: any DeliveryModuleAdapter = CoordinatorDeliveryAdapter(
             engine: engine, module: .faceKeyword)
-        _ = try face.confirm(sessionId: "s1")
-        _ = try await face.cleanup(sessionId: "s1")
+        _ = try face.confirm(sessionId: "s1", batch: nil)
+        _ = try await face.cleanup(sessionId: "s1", batch: nil)
         _ = try face.mirrorWriteback(sessionId: "s1", items: [])
         _ = try await face.engine.replay()
 
         let similarity: any DeliveryModuleAdapter = CoordinatorDeliveryAdapter(
             engine: engine, module: .similarity)
-        _ = try similarity.confirm(sessionId: "s1")
-        _ = try await similarity.cleanup(sessionId: "s1")
+        _ = try similarity.confirm(sessionId: "s1", batch: nil)
+        _ = try await similarity.cleanup(sessionId: "s1", batch: nil)
         _ = try similarity.mirrorWriteback(sessionId: "s1", items: [])
         _ = try await similarity.engine.replay()
 

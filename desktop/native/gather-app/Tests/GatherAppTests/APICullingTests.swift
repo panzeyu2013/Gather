@@ -738,10 +738,14 @@ struct APICullingTests {
         let delivery = try fixture.seedSyncedDelivery(
             photoId: photoId, filepath: "/shoot/a.jpg")
 
+        let batch = try await fixture.api.syncStatus(fixture.sessionId).batch
+        await #expect(throws: GatherError.self) {
+            try await fixture.api.finalizeSync(Confirmed(SessionReference(sessionId: fixture.sessionId), source: .test))
+        }
         let unacked: Error?
         do {
             _ = try await fixture.api.finalizeSync(
-                Confirmed(SessionReference(sessionId: fixture.sessionId), source: .test)
+                Confirmed(SessionReference(sessionId: fixture.sessionId, batch: batch), source: .test)
             )
             unacked = nil
         } catch {
@@ -752,7 +756,7 @@ struct APICullingTests {
 
         try fixture.ackReload()
         let summary = try await fixture.api.finalizeSync(
-            Confirmed(SessionReference(sessionId: fixture.sessionId), source: .test)
+            Confirmed(SessionReference(sessionId: fixture.sessionId, batch: batch), source: .test)
         )
         #expect(summary.synced == 0)
         #expect(summary.items.isEmpty)
@@ -790,8 +794,10 @@ struct APICullingTests {
             xmpPath: delivery.xmpPath, photoId: photoId, module: .culling, status: .written)
         _ = try repo.linkSession(xmpPath: delivery.xmpPath, sessionId: fixture.sessionId)
 
+        let batch = try await fixture.api.syncStatus(fixture.sessionId).batch
+        await #expect(throws: GatherError.self) { try await fixture.api.confirmSync(fixture.sessionId) }
         do {
-            _ = try await fixture.api.confirmSync(fixture.sessionId)
+            _ = try await fixture.api.confirmSync(fixture.sessionId, batch: batch)
             Issue.record("未 ack reload 时 confirmSync 必须失败")
         } catch let error as DeliveryError {
             #expect(error == .confirmRequiresSync)
@@ -805,7 +811,7 @@ struct APICullingTests {
         )
 
         try fixture.ackReload()
-        let confirmed = try await fixture.api.confirmSync(fixture.sessionId)
+        let confirmed = try await fixture.api.confirmSync(fixture.sessionId, batch: batch)
         #expect(confirmed)
         let synced = try #require(try repo.get(delivery.xmpPath))
         #expect(synced.typedStatus == .synced)

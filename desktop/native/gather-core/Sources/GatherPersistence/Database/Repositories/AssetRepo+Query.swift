@@ -1,7 +1,3 @@
-// desktop/native/gather-core/Sources/GatherPersistence/Database/Repositories/AssetRepo+Query.swift
-// 源：AssetRepo.swift（HEAD c4aa5b5）；纯拆分（query/row mapping），SQL 逐字未改。
-// 访问级：connection 为 internal；共享 helper 的放宽见 AssetRepo.swift 头部记账。
-
 import Foundation
 import GatherProtocol
 
@@ -9,27 +5,6 @@ import GatherProtocol
 public struct AssetFileRefRow {
     public let id: String
     public let normalizedPath: String
-}
-
-/// 回填扫描的照片行（SELECT rowid AS migration_rowid, *）。
-public struct PhotoBackfillRow {
-    public let migrationRowid: Int64
-    public let id: String
-    public let sessionId: String
-    public let filepath: String
-    public let filename: String
-    public let checksum: String
-    public let status: String
-
-    public init(row: DBRow) {
-        migrationRowid = row[0].intValue ?? 0
-        id = row[1].textValue ?? ""
-        sessionId = row[2].textValue ?? ""
-        filepath = row[3].textValue ?? ""
-        filename = row[4].textValue ?? ""
-        checksum = row[5].textValue ?? ""
-        status = row[8].textValue ?? ""
-    }
 }
 
 /// 链接候选行（listCandidates 的 SELECT 列清单）。
@@ -86,14 +61,6 @@ public struct CandidateLiteRow {
     public let leftFileId: String
     public let rightFileId: String
     public let status: String
-}
-
-/// createRawJpegCandidates 的文件行（extension 为 Swift 关键字，命名改为 fileExtension）。
-public struct RawJpegFileRow {
-    public let id: String
-    public let filename: String
-    public let normalizedPath: String
-    public let fileExtension: String
 }
 
 /// backfillSession 的结果。

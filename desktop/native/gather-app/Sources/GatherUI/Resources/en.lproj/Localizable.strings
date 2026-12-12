@@ -2947,3 +2947,9 @@
 "Capture One 已有同名集合，请为本次交接使用其他相册名称。" = "A Capture One collection with that name already exists. Choose another album name.";
 "写回 %lld 星 · %@" = "Write %lld stars · %@";
 "同名相册的变体与当前预检不一致。请切换到该相册重新预检，或使用新相册名称。" = "The existing album’s variants differ from the preview. Check variants from that album or choose a new album name.";
+"照片搬迁未完成，已暂停新的搬迁和后台清理。请连接原磁盘并重启。若仍有提示，请核对记录 %@ 和原始文件。" = "A photo move is incomplete. Further moves and background cleanup are paused. Reconnect the drive and restart. If this persists, check the log at %@ and the original files.";
+"工作区交付目标" = "Workspace delivery target";
+"自动（按 Capture One 安装状态）" = "Automatic (use Capture One if installed)";
+"仅文件夹" = "Folder only";
+"将恢复或移除 %lld 个已确认同步的关键词附属文件。取消不会改动任何文件。" = "Restore or remove %lld synced keyword sidecars. Cancelling leaves all files unchanged.";
+"已写入 XMP，等待确认" = "XMP written, awaiting confirmation";
