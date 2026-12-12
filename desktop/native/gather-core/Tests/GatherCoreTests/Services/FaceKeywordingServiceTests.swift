@@ -388,7 +388,7 @@ struct FaceKwAnalyzeFlowTests {
             try await harness.service.analyze(
                 sessionId: harness.sessionId, detectorPath: "det.onnx", encoderPath: "enc.onnx")
         }
-        #expect(try await waitUntilCondition { entered.value })
+        #expect(await waitUntilCondition { entered.value })
         harness.service.cancel(sessionId: harness.sessionId)
         gate.release()
 
@@ -1773,7 +1773,7 @@ struct FaceKwStageBoundaryTests {
             try await harness.service.analyze(
                 sessionId: harness.sessionId, detectorPath: "det.onnx", encoderPath: "enc.onnx")
         }
-        #expect(try await waitUntilCondition { entered.value })
+        #expect(await waitUntilCondition { entered.value })
         harness.service.cancel(sessionId: harness.sessionId)
         gate.signal()
         let result = try await task.value
@@ -1840,7 +1840,7 @@ struct FaceKwStageBoundaryTests {
             try await harness.service.analyze(
                 sessionId: harness.sessionId, detectorPath: "det.onnx", encoderPath: "enc.onnx")
         }
-        #expect(try await waitUntilCondition { entered.value })
+        #expect(await waitUntilCondition { entered.value })
 
         // 取 3 次最小值以降低调度抖动；旧实现把聚类放在 connection.transaction 内，
         // 这里的读会一直阻塞到 gate 释放（> 1 s），断言会硬失败。

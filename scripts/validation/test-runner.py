@@ -109,6 +109,9 @@ fi
         run("app", script=script, TEST_TIMEOUT="0", status=2)
     summary = "✔ Test run with 10 tests in 1 suite passed after 1 second."
     run("core", script=ci, GATHER_FULL_TESTS="1", SUMMARY=summary)
+    warning = "Fixture.swift:10:4: warning: unused value\n    |    `- warning: unused value\n"
+    output = run("app", script=ci, SUMMARY=warning * 4 + warning.replace(":10:", ":11:") + summary)
+    expect("warnings=2" in output, output)
     for incomplete in ("", "➜ Test fixture() skipped.\n" + summary):
         run("core", script=ci, GATHER_FULL_TESTS="1", SUMMARY=incomplete, status=1)
 

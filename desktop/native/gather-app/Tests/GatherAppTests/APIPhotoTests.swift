@@ -502,9 +502,10 @@ struct APIPhotoTests {
         let fixture = try PhotoAPIFixture()
         let sessionId = try fixture.makeSession()
         try fixture.addPhotos(sessionId, ["/tmp/gather-p1.cr3", "/tmp/gather-p2.cr3"])
-        try fixture.db.prepare(
+        let updated = try fixture.db.prepare(
             "UPDATE photos SET status = 'missing' WHERE filename = 'gather-p2.cr3'"
         ).run([])
+        try #require(updated == 1)
 
         let byName = try await fixture.photoAPI.select(
             PhotoSelectionQuery(sessionId: sessionId, search: "p1", limit: 10))

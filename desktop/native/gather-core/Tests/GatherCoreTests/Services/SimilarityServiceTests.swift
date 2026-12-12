@@ -672,7 +672,7 @@ struct SimilarityCancellationTests {
         }
 
         let task = Task { try await harness.service.analyze(sessionId: harness.sessionId) }
-        let advanced = try await waitUntilCondition {
+        let advanced = await waitUntilCondition {
             state.lock.withLock { state.thirdStarted }
         }
         slow.continuation.finish()
@@ -1059,7 +1059,7 @@ struct SimilarityReclusterJobTests {
         let reclusterTask = Task {
             try await harness2.service.recluster(sessionId: harness2.sessionId, threshold: 4, minGroupSize: 2)
         }
-        #expect(try await waitUntilCondition { blocked.value })
+        #expect(await waitUntilCondition { blocked.value })
         await #expect(throws: SimilarityServiceError.analysisRunning) {
             try await harness2.service.analyze(sessionId: harness2.sessionId)
         }

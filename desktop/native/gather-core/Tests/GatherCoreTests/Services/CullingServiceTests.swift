@@ -1165,8 +1165,9 @@ struct CullingPaginationTests {
         #expect(page.assets.map(\.photo.id) == ["pair-raw"])
         #expect(page.startRepresentativeId == "pair-raw")
         #expect(page.total == 3)
+        let cursor = try #require(page.nextCursor)
         let following = try harness.service.listPage(CullingPageQuery(
-            sessionId: "session", scope: .all, cursor: try #require(page.nextCursor), limit: 1))
+            sessionId: "session", scope: .all, cursor: cursor, limit: 1))
         #expect(following.assets.map(\.photo.id) == ["last"])
         #expect(following.startRepresentativeId == nil)
     }

@@ -77,8 +77,16 @@ run_swift_batch() {
         build=$wall
         if [ -n "$test_s" ]; then build=$((wall - ${test_s%%.*})); fi
         [ "$build" -lt 0 ] && build=0
-        echo "== ${package##*/} 摘要：wall=${wall}s test=${test_s:-?}s build=${build}s warnings=$(grep -c 'warning:' "$TEST_RUN_LOG" || true)"
-        grep 'warning:' "$TEST_RUN_LOG" | head -20 || true
+        # Swift 按编译单元重复输出诊断。按完整位置和消息去重，忽略源代码下方的重复提示。
+        awk -v summary="== ${package##*/} 摘要：wall=${wall}s test=${test_s:-?}s build=${build}s" '
+            /(^|: )warning: / && !seen[$0]++ {
+                if (++count <= 20) first[count] = $0
+            }
+            END {
+                print summary " warnings=" (count + 0)
+                for (i = 1; i <= count && i <= 20; i++) print first[i]
+            }
+        ' "$TEST_RUN_LOG"
     fi
     tail -20 "$TEST_RUN_LOG"
     if [ "${GATHER_FULL_TESTS:-0}" = 1 ]; then

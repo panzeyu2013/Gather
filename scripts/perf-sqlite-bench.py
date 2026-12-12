@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""perf-sqlite-bench.py — 合成照片库上的热点 SQL 基准（性能审计 R3 开发工具，非 CI 门禁）。
+"""perf-sqlite-bench.py — 合成照片库上的热点 SQL 基准（CI 仅校验可执行性，不按耗时判定）。
 
 用途
-  - 从 SchemaCurrent 的**真实 DDL** 建库（55 表 / 86 显式索引 / 81 外键，与生产同构），
+  - 从 SchemaCurrent 的**真实 DDL** 建库并核对结构计数，
     用固定 seed 生成确定性的合成数据（默认 5k 照片），对热点查询跑 warm+median 计时，
     并打印 EXPLAIN QUERY PLAN。
   - --compare 额外跑「改动前 SQL 变体」，输出 A/B 与加速比（用于 DISTINCT / 分块 prepare
@@ -49,16 +49,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DB_DIR = REPO_ROOT / "desktop/native/gather-core/Sources/GatherPersistence/Database"
-DDL_FILES = [
-    DB_DIR / "Schema/SchemaCurrent+DDLCore.swift",
-    DB_DIR / "Schema/SchemaCurrent+DDLDomain.swift",
-    DB_DIR / "Schema/SchemaCurrent+DDLIndexes.swift",
-    DB_DIR / "SchemaCurrent.swift",
-    DB_DIR / "Schema/SchemaCurrent+DDLWorkbench.swift",
-]
-# 生产 createSQL 的拼接顺序（SchemaCurrent.swift:167-171）：
-#   ddlCore + ddlDomain + ddlIndexes + addendumDDL + workbenchDDL
-EXPECTED_TABLES, EXPECTED_INDEXES, EXPECTED_FKS = 55, 86, 81
+SCHEMA = DB_DIR / "SchemaCurrent.swift"
 ID_TIME = "2026-11-17T00:00:00.000Z"
 
 
@@ -66,26 +57,34 @@ def session_count(rows: int) -> int:
     """合成会话数：默认每会话约 5000 张（>=2），单会话规模足够触发列表排序成本。"""
     return max(2, rows // 5000)
 
-MULTILINE = re.compile(r'"""\n(.*?)\n\s*"""', re.DOTALL)
+
+def extract_ddl() -> tuple[str, tuple[int, ...]]:
+    """只拼接 SchemaCurrent.ddl 引用的常量，忽略同文件中的迁移 SQL。"""
+    main = SCHEMA.read_text(encoding="utf-8")
+    expression = re.search(r'static let ddl:\s*String\s*=\s*(.+?)(?=\n\s*\n|\n\s*///)', main, re.S)
+    if not expression:
+        raise SystemExit("perf-sqlite-bench: cannot find SchemaCurrent.ddl")
+    sources = [main] + [p.read_text(encoding="utf-8")
+                        for p in sorted((DB_DIR / "Schema").glob("SchemaCurrent+DDL*.swift"))]
+    literal = re.compile(r'static let (\w+)(?::\s*String)?\s*=\s*"""\n(.*?)\n\s*"""', re.S)
+    parts = {key: sql for source in sources for key, sql in literal.findall(source)}
+    names = [s.strip() for s in expression.group(1).split("+") if s.strip() != r'"\n"']
+    counts = dict(re.findall(r'expected(\w+)Count:\s*Int\s*=\s*(\d+)', main))
+    try:
+        ddl = "\n".join(parts[name] for name in names)
+        expected = tuple(int(counts[key]) for key in ("Table", "Column", "ExplicitIndex", "ForeignKey"))
+    except KeyError as error:
+        raise SystemExit(f"perf-sqlite-bench: unknown schema constant {error}") from error
+    return ddl, expected
 
 
-def extract_ddl() -> str:
-    parts = []
-    for path in DDL_FILES:
-        text = path.read_text(encoding="utf-8")
-        m = MULTILINE.search(text)
-        if not m:
-            raise SystemExit(f"perf-sqlite-bench: no multiline DDL literal in {path}")
-        parts.append(m.group(1))
-    return "\n".join(parts)
-
-
-def schema_facts(conn: sqlite3.Connection) -> tuple[int, int, int]:
+def schema_facts(conn: sqlite3.Connection) -> tuple[int, int, int, int]:
     q = lambda sql: conn.execute(sql).fetchall()
     tables = [r[0] for r in q("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
     indexes = q("SELECT count(*) FROM sqlite_master WHERE type='index' AND sql IS NOT NULL")[0][0]
     fks = sum(len(q(f"PRAGMA foreign_key_list({t})")) for t in tables)
-    return len(tables), indexes, fks
+    columns = sum(len(table_columns(conn, t)) for t in tables)
+    return len(tables), columns, indexes, fks
 
 
 def parse_checks(ddl: str) -> dict[str, dict[str, list]]:
@@ -117,11 +116,11 @@ def table_columns(conn: sqlite3.Connection, table: str):
 
 
 class Seeder:
-    def __init__(self, conn: sqlite3.Connection, rows: int, seed: int):
+    def __init__(self, conn: sqlite3.Connection, rows: int, seed: int, ddl: str):
         self.conn = conn
         self.rows = rows
         self.rng = random.Random(seed)
-        self.allowed = parse_checks(extract_ddl())
+        self.allowed = parse_checks(ddl)
 
     # ---- 通用行构建：显式语义列 + 其余 NOT NULL 无默认列按类型补 ----
     def insert(self, table: str, count: int, overrides):
@@ -613,7 +612,7 @@ def main(argv: list[str]) -> int:
     if args.rows < 100:
         raise SystemExit("perf-sqlite-bench: --rows 至少 100")
 
-    ddl = extract_ddl()
+    ddl, expected = extract_ddl()
     tmpdir = None
     db_path = None
     if args.file_db:
@@ -630,13 +629,12 @@ def main(argv: list[str]) -> int:
         conn = sqlite3.connect(":memory:")
         db_label = "memory"
     conn.executescript(ddl)
-    tables, indexes, fks = schema_facts(conn)
-    if (tables, indexes, fks) != (EXPECTED_TABLES, EXPECTED_INDEXES, EXPECTED_FKS):
-        raise SystemExit(
-            f"perf-sqlite-bench: schema drift: tables={tables} indexes={indexes} fks={fks} "
-            f"(expected {EXPECTED_TABLES}/{EXPECTED_INDEXES}/{EXPECTED_FKS})")
+    actual = schema_facts(conn)
+    if actual != expected:
+        raise SystemExit(f"perf-sqlite-bench: schema drift: {actual} (expected {expected})")
+    tables, columns, indexes, fks = actual
     t0 = time.perf_counter()
-    Seeder(conn, args.rows, args.seed).seed()
+    Seeder(conn, args.rows, args.seed, ddl).seed()
     seed_ms = (time.perf_counter() - t0) * 1000.0
 
     # 应用 --pragma（例如 mmap_size=268435456）；在查询测量前生效，打印实际读回值。
@@ -701,7 +699,7 @@ def main(argv: list[str]) -> int:
     if args.json:
         print(json.dumps({"rows": args.rows, "seed": args.seed, "repeats": args.repeats,
                           "file_db": args.file_db,
-                          "schema": {"tables": tables, "indexes": indexes, "fks": fks},
+                          "schema": {"tables": tables, "columns": columns, "indexes": indexes, "fks": fks},
                           "seed_ms": round(seed_ms, 1), "pragmas": applied_pragmas,
                           "queries": results,
                           "compare": ab, "compare_no_order": ab2,
@@ -711,7 +709,7 @@ def main(argv: list[str]) -> int:
         return 0
 
     print(f"perf-sqlite-bench: rows={args.rows} seed={args.seed} repeats={args.repeats} db={db_label}")
-    print(f"schema: tables={tables} indexes={indexes} fks={fks}（与 SchemaCurrent.expected* 一致）")
+    print(f"schema: tables={tables} columns={columns} indexes={indexes} fks={fks}（与 SchemaCurrent.expected* 一致）")
     print(f"seed: {seed_ms:.0f} ms（确定性合成数据）")
     for entry in applied_pragmas:
         print(f"pragma: {entry['pragma']} {entry['before']} -> {entry['after']}")

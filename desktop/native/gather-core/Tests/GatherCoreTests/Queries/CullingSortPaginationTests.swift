@@ -78,9 +78,10 @@ struct CullingSortPaginationTests {
             let page = try query.pageSorted(
                 sessionId: "s", scope: .all, filter: .init(), similarity: nil, sort: sort, cursor: nil,
                 limit: 4, startAtPhotoId: anchor)
+            let cursor = try #require(page.cursor)
             let following = try query.pageSorted(
                 sessionId: "s", scope: .all, filter: .init(), similarity: nil, sort: sort,
-                cursor: try #require(page.cursor), limit: 4)
+                cursor: cursor, limit: 4)
             #expect(page.rows.map(\.id) == Array(ids[7..<11]))
             #expect(following.rows.map(\.id) == Array(ids[11..<15]))
         }

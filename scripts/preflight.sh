@@ -85,6 +85,7 @@ run self-test:profile-tests         ./scripts/profile-tests.sh --self-test
 run self-test:test-shard            ./scripts/test-shard.sh --self-test
 run self-test:test-ram              python3 ./scripts/lib/test_ram.py --self-test
 run self-test:test-runner           ./scripts/validation/test-runner.py
+run self-test:sqlite-bench          python3 scripts/perf-sqlite-bench.py --rows 100 --repeats 1
 
 if [ "$WITH_WARNINGS" = 1 ]; then
   echo "== Sources 告警（需要构建，-warnings-as-errors）"

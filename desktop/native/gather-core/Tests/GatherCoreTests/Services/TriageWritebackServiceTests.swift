@@ -74,7 +74,7 @@ struct TriageWritebackServiceTests {
         #expect(restored.rating == 0)
         #expect(restored.keywords == ["old"])
         #expect(restored.triageSignal == nil, "撤销必须清空私有信号")
-        #expect(try batches.get(id: "b1")?.undone == true)
+        #expect(batches.get(id: "b1")?.undone == true)
     }
 
     @Test("部分失败：批次快照只保留写成的照片，undo 不回带没写过的照片")
@@ -294,7 +294,7 @@ struct TriageWritebackServiceTests {
         mutations.failKeywordDeltaFor = [p1]
         let undone = try await service.undo(batchId: "b1")
         #expect(undone.failed.map(\.photoId) == [p1])
-        #expect(try batches.get(id: "b1")?.undone == false, "有失败时不得标记已撤销")
+        #expect(batches.get(id: "b1")?.undone == false, "有失败时不得标记已撤销")
     }
 
     @Test("undo 星级守卫：写回后人工改成 5★，undo 跳过而不清回 0（P0 / A2）")
@@ -340,7 +340,7 @@ struct TriageWritebackServiceTests {
         let undone = try await service.undo(batchId: "b1")
         #expect(undone.skipped == [photoId], "星级已被改动 → 跳过")
         #expect(xmp.attributes(path).rating == 5, "人工 5★ 不得被 undo 清回 0")
-        #expect(try batches.get(id: "b1")?.undone == true, "跳过不是失败：批次应标记已撤销")
+        #expect(batches.get(id: "b1")?.undone == true, "跳过不是失败：批次应标记已撤销")
     }
 
     @Test("undo 星级守卫：盘上仍是本批写入值时正常还原（P0 / A2）")

@@ -144,8 +144,8 @@ struct LibraryPackageServiceTests {
         #expect(rating?[0].intValue == 5)
         let keywords = try db.prepare(
             "SELECT keywords FROM photo_metadata_cache WHERE photo_id = 'p1'"
-        ).get([])
-        #expect((keywords?[0].textValue ?? "").contains("日落"))
+        ).get([])?[0].textValue ?? ""
+        #expect(keywords.contains("日落"))
         // 集合成员保留（映射到新集合 id）。
         guard let newCollection = report.collectionIDMap[collection.id] else {
             Issue.record("集合映射缺失")

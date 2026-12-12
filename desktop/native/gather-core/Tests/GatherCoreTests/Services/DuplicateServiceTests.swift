@@ -532,7 +532,7 @@ struct DuplicateScanTests {
             await boundedOutcome(of: busyThreshold) == .busy,
             "同会话不同阈值应立刻抛 DUPLICATE_SCAN_BUSY；超时 = 单飞键忽略阈值"
         )
-        #expect(try await DuplicateServiceError.scanBusy.gatherCode == .DUPLICATE_SCAN_BUSY)
+        #expect(DuplicateServiceError.scanBusy.gatherCode == .DUPLICATE_SCAN_BUSY)
 
         // 同参数 → 与在飞扫描共享同一结果（不触发第二次扫描）。
         let secondTask = Task {

@@ -117,7 +117,7 @@ struct MetadataTemplateServiceIOTests {
         #expect(restored?.title == "旧标题")
         #expect(restored?.caption == "旧说明")
         #expect(restored?.copyrightNotice == nil, "原本不存在的字段必须清空（完整回滚）")
-        #expect(try fx.batches.get(id: applied.batchId)?.undone == true)
+        #expect(fx.batches.get(id: applied.batchId)?.undone == true)
     }
 
     @Test("模板只填部分联系人成员：apply 走成员级合并，不删 sidecar 其它成员")

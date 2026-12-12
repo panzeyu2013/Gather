@@ -81,6 +81,8 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
   全局状态套件，也能避免并发干扰。app 指定过滤条件后仍默认并行。
   `--no-parallel` 或 `TEST_SERIAL=1` 让每个包单批串行执行。`--num-workers` 只传给并行批。
   在 Linux 或 macOS 上运行 `./scripts/validation/test-runner.py` 可自测分批和参数，无需 Swift。
+- 本地预检与 CI 用 100 张合成照片运行一次 `scripts/perf-sqlite-bench.py`，验证建库、结构计数和热点查询。
+  此项检查不限定耗时。运行 `python3 scripts/perf-sqlite-bench.py --rows 5000 --compare` 可查看性能对照。
 - **一次性测试文件默认使用内存卷**。本地和 CI 的 Swift 测试入口复用 `scripts/lib/test_ram.py`。
   它在 macOS 上创建 256 MiB 的 APFS RAM 卷并隐藏挂载，向子进程传递
   `TMPDIR`、`TMP`、`TEMP` 和 `GATHER_TEMP_ROOT`。嵌套入口复用当前卷。
@@ -119,6 +121,8 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
   并按固定 SHA-256 校验。常规 PR 不下载样本。手动运行工作流仍用于发版。
   对至少 1 GiB 的主库文件，备份专用连接将 `VACUUM INTO` 输出的页大小设为至少 16 KiB，
   减少大字段的溢出页。主库页大小保持不变，恢复后沿用副本的页大小。
+  扫描本地大库时，专用连接可按需映射约 2 GiB。对于刚生成且至少 1 GiB 的本地副本，
+  SHA-256 与 SQLite 只读检查并行，全部通过后才发布。恢复前仍串行复核。
   两个包的 CI 作业并行，包内串行，以避免阻塞型锁耗尽
   小型 macOS runner 的协作线程池。
 - CI 的编译检查与测试都设置 `GATHER_STRICT_SOURCES=1`，让 SwiftPM 复用生产模块的编译结果。
