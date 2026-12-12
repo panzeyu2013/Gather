@@ -37,6 +37,11 @@ public enum ClusterGraphPipeline {
             workspace.setComponents([component])
             if entries.count >= minGroupSize { workspace.setGroups([component]) }
             onProgress?(entries.count, entries.count)
+        } else if threshold == 0, table.width == 8 {
+            let components = table.identicalComponents()
+            workspace.setComponents(components)
+            workspace.setGroups(components.filter { $0.count >= minGroupSize })
+            if !entries.isEmpty { onProgress?(entries.count, entries.count) }
         } else if entries.count <= maxBitsetEntries {
             let graph = HashNeighborhoodGraph(
                 table: table, threshold: threshold, onProgress: onProgress)
@@ -61,7 +66,7 @@ public enum ClusterGraphPipeline {
 
         return ClusterGraphOutcome(
             result: result(from: workspace, ids: ids),
-            state: state(from: workspace, entries: entries),
+            state: state(from: workspace, entries: entries, ids: ids),
             usedStreaming: entries.count > maxBitsetEntries
         )
     }
@@ -83,7 +88,7 @@ public enum ClusterGraphPipeline {
         let ids = entries.map { entry in entry.photoId }
         let table = try HashGraphTable(hashes: entries.map { entry in entry.hash })
         let unique = Set(thresholds).sorted()
-        let unresolved = Array(unique.prefix { $0 < table.pairDistanceUpperBound })
+        var unresolved = Array(unique.prefix { $0 < table.pairDistanceUpperBound })
         var byThreshold: [Int: ClusterResult] = [:]
         if unresolved.count < unique.count {
             let complete = ids.count >= minGroupSize
@@ -92,6 +97,10 @@ public enum ClusterGraphPipeline {
             for tier in unique.dropFirst(unresolved.count) { byThreshold[tier] = complete }
         }
 
+        if unresolved.last == 0, table.width == 8 {
+            unresolved.removeLast()
+            byThreshold[0] = result(from: table.identicalComponents().filter { $0.count >= minGroupSize }, ids: ids)
+        }
         if unresolved.isEmpty {
             onProgress?(entries.count, entries.count)
         } else if entries.count <= maxBitsetEntries {
@@ -263,14 +272,12 @@ public enum ClusterGraphPipeline {
     }
 
     private static func result(from groups: [[Int]], ids: [String]) -> ClusterResult {
-        let groupIDs = groups.map { group in group.map { node in ids[node] } }
-        let grouped = Set(groupIDs.flatMap { $0 })
-        let ungrouped = ids.filter { id in !grouped.contains(id) }
-        return ClusterResult(groups: groupIDs, ungrouped: ungrouped)
+        var workspace = ClusterWorkspace(nodeCount: ids.count)
+        workspace.setGroups(groups)
+        return result(from: workspace, ids: ids)
     }
 
-    private static func state(from workspace: ClusterWorkspace, entries: [HashEntry]) -> ClusterState {
-        let ids = entries.map { entry in entry.photoId }
+    private static func state(from workspace: ClusterWorkspace, entries: [HashEntry], ids: [String]) -> ClusterState {
         var hashes: [String: String] = [:]
         hashes.reserveCapacity(entries.count)
         for entry in entries { hashes[entry.photoId] = entry.hash }

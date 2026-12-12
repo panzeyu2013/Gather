@@ -59,10 +59,7 @@ public struct HashGraphTable: Sendable {
     }
 
     /// 两个节点下标的汉明距离。前提：0 <= a, b < count（width == 8 时 words.count == count）。
-    /// 朴素写法：width == 8 只做 xor + popcount，逐字节冷路径见下；两条路径都保留
-    /// 数组下标自带的边界检查（越界即 trap，不换成 withUnsafeBufferPointer）。
-    ///
-    /// 图的边枚举在循环前选择定宽索引或直接扫描。
+    /// 64 位哈希只需异或和置位计数，宽哈希走逐字节路径。
     @inline(__always)
     public func distance(_ a: Int, _ b: Int) -> Int {
         if width == 8 { return (words[a] ^ words[b]).nonzeroBitCount }
@@ -94,12 +91,17 @@ public struct HashGraphTable: Sendable {
     ) {
         let step = max(512, count / 50)
         if threshold == 0, width == 8 {
-            // 零距离只可能出现在同一桶里；同值按原始输入顺序枚举一次。
-            var prior: [UInt64: [Int]] = [:]
+            // 同值节点用下标串联，避免为每个不同的哈希单独分配数组。
+            var latest = Dictionary<UInt64, Int>(minimumCapacity: count)
+            var previous = [Int](repeating: -1, count: count)
             for (b, word) in words.enumerated() {
                 if (b + 1) % step == 0 || b + 1 == count { onProgress?(b + 1, count) }
-                if let matches = prior[word] { for a in matches { body(a, b, 0) } }
-                prior[word, default: []].append(b)
+                guard var a = latest.updateValue(b, forKey: word) else { continue }
+                previous[b] = a
+                while a >= 0 {
+                    body(a, b, 0)
+                    a = previous[a]
+                }
             }
             return
         }
@@ -108,24 +110,17 @@ public struct HashGraphTable: Sendable {
             return
         }
 
-        if width == 8 {
-            for first in 0..<count {
-                if (first + 1) % step == 0 || first + 1 == count {
-                    onProgress?(first + 1, count)
-                }
+        for first in 0..<count {
+            if (first + 1) % step == 0 || first + 1 == count { onProgress?(first + 1, count) }
+            if width == 8 {
                 let word = words[first]
                 for second in (first + 1)..<count {
                     let distance = (word ^ words[second]).nonzeroBitCount
                     if distance <= threshold { body(first, second, distance) }
                 }
-            }
-        } else {
-            for first in 0..<count {
-                if (first + 1) % step == 0 || first + 1 == count {
-                    onProgress?(first + 1, count)
-                }
+            } else {
                 for second in (first + 1)..<count {
-                    let distance = self.distance(first, second)
+                    let distance = byteWiseDistance(first, second)
                     if distance <= threshold { body(first, second, distance) }
                 }
             }
@@ -260,21 +255,23 @@ public struct HashGraphTable: Sendable {
         }
 
         mutating func finish() -> (degrees: [Int], components: [[Int]]) {
-            (degrees, HashGraphTable.componentsFromUnionFind(&parent, count: degrees.count))
+            (degrees, HashGraphTable.components(count: degrees.count) { findRoot($0, &parent) })
         }
     }
 
-    /// 并查集 -> 规范序分量（成员升序、分量按首成员升序，与 componentsImpl 一致）。
-    private static func componentsFromUnionFind(
-        _ parent: inout [Int], count: Int
-    ) -> [[Int]] {
-        // 按首个成员出现的顺序归并（i 升序 => 成员升序、分量按首成员升序）。
-        var segmentByRoot: [Int: Int] = [:]
-        segmentByRoot.reserveCapacity(64)
+    /// 零距离分量内每对都相邻。直接按解码后的字分组，免去稠密分量的逐边展开。
+    func identicalComponents() -> [[Int]] {
+        precondition(width == 8)
+        return Self.components(count: count) { words[$0] }
+    }
+
+    /// 按首个成员出现的顺序归并，分量和成员均保持输入顺序。
+    private static func components<Key: Hashable>(count: Int, key: (Int) -> Key) -> [[Int]] {
+        var segmentByRoot = Dictionary<Key, Int>(minimumCapacity: min(64, count))
         var components: [[Int]] = []
         components.reserveCapacity(64)
         for node in 0..<count {
-            let root = findRoot(node, &parent)
+            let root = key(node)
             if let segment = segmentByRoot[root] {
                 components[segment].append(node)
             } else {

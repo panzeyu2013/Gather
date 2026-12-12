@@ -290,6 +290,26 @@ struct ClusterGraphFixtureGoldenTests {
 
 @Suite("ClusterGraphPipeline 多档与模式分发")
 struct ClusterGraphPipelineEntryPointTests {
+    @Test("零距离按哈希数值分组，保留交错成员、孤立点和多档顺序", arguments: [0, 8192])
+    func exactMatchesInInputOrder(limit: Int) throws {
+        let hashes = ["a", "00", "0A", "ff", "A", "0", "0000"]
+        let entries = hashes.enumerated().map { HashEntry(photoId: "p\($0.offset)", hash: $0.element) }
+        let groups = [["p0", "p2", "p4"], ["p1", "p5", "p6"]]
+        let single = try ClusterGraphPipeline.run(
+            entries: entries, threshold: 0, minGroupSize: 3, maxBitsetEntries: limit)
+        let state = try #require(single.state)
+        #expect(state.components == groups + [["p3"]])
+        #expect(state.groups == groups)
+        #expect(single.result.groups == groups)
+        #expect(single.result.ungrouped == ["p3"])
+        let tiers = try ClusterGraphPipeline.runTiers(
+            entries: entries, thresholds: [0, -1, 64, 0], minGroupSize: 3, maxBitsetEntries: limit)
+        #expect(tiers[0] == single.result)
+        #expect(tiers[1].ungrouped == entries.map(\.photoId))
+        #expect(tiers[2].groups == [entries.map(\.photoId)])
+        #expect(tiers[3] == single.result)
+    }
+
     @Test("多档度数与升序邻域均等于直接逐对判定，覆盖重复、乱序与宽哈希", arguments: [
         ["0", "000", "1", "b", "B", "FFFFFFFFFFFFFFFF"],
         ["0", "000", "1", "b", "B", "1ffffffffffffffff", "ffffffffffffffffffff"],
