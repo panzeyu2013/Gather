@@ -57,18 +57,19 @@ func queryInsertCache(
     rating: Int? = nil,
     label: String? = nil,
     cameraMake: String? = nil,
-    keywords: String = "[]"
+    keywords: String = "[]",
+    dateTaken: String? = nil
 ) throws {
     _ = try db.prepare("""
         INSERT INTO photo_metadata_cache
-          (photo_id, session_id, camera_make, rating, label, keywords, cached_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+          (photo_id, session_id, camera_make, rating, label, keywords, date_taken, cached_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
     """).run([
         .text(photoId), .text(sessionId),
         cameraMake.map { DBValue.text($0) } ?? .null,
         rating.map { DBValue.int(Int64($0)) } ?? .null,
         label.map { DBValue.text($0) } ?? .null,
-        .text(keywords),
+        .text(keywords), dateTaken.map(DBValue.text) ?? .null,
     ])
 }
 
@@ -76,13 +77,14 @@ func queryInsertDecision(
     _ db: DBConnection,
     sessionId: String,
     photoId: String,
-    decision: String
+    decision: String,
+    source: String = "manual"
 ) throws {
     _ = try db.prepare("""
         INSERT INTO culling_decisions
-          (session_id, photo_id, group_id, decision, updated_at)
-        VALUES (?, ?, 'ungrouped', ?, '2026-01-01T00:00:00.000Z')
-    """).run([.text(sessionId), .text(photoId), .text(decision)])
+          (session_id, photo_id, group_id, decision, decision_source, updated_at)
+        VALUES (?, ?, 'ungrouped', ?, ?, '2026-01-01T00:00:00.000Z')
+    """).run([.text(sessionId), .text(photoId), .text(decision), .text(source)])
 }
 
 @discardableResult

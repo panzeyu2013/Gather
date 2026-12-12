@@ -16,6 +16,62 @@
 # <<< usage
 set -euo pipefail
 
+# test.sh 只加载此入口的批次执行函数。无日志/超时选项时继续直接输出，
+# 指定选项时同一轮所有批次共用日志，首批截断旧内容，后续追加。
+TEST_RUN_LOG=""
+run_swift_batch() {
+    local package="$1" arg timeout
+    shift
+    local -a cmd=(swift test --package-path "$package" --explicit-target-dependency-import-check error)
+    # Swift Testing 6.2 会忽略带等号的过滤参数。两种写法统一传两个参数。
+    for arg in "$@"; do
+        case "$arg" in
+            --filter=*|--skip=*) cmd+=("${arg%%=*}" "${arg#*=}") ;;
+            *) cmd+=("$arg") ;;
+        esac
+    done
+    if [ -z "${TEST_TIMEOUT:-}" ] && [ -z "${TEST_LOG:-}" ]; then
+        "${cmd[@]}"
+        return
+    fi
+    timeout="${TEST_TIMEOUT:-1200}"
+    if [[ ! "$timeout" =~ ^[1-9][0-9]*$ ]] || ! [ "$timeout" -le 2147483647 ]; then
+        echo "TEST_TIMEOUT 必须是正整数秒（当前 '$timeout'）" >&2
+        exit 2
+    fi
+    # Perl 的 exec 失败时会返回，必须显式报错，否则缺失 Swift 会被判为测试成功。
+    cmd=(perl -e 'alarm shift; exec @ARGV or die "error: exec $ARGV[0]: $!\n"' "$timeout" "${cmd[@]}")
+    if [ "${RUN_SWIFT_TESTS_DRY_RUN:-0}" = "1" ]; then
+        printf '%q ' "${cmd[@]}"
+        printf '\n'
+        return
+    fi
+
+    if [ -z "$TEST_RUN_LOG" ]; then
+        TEST_RUN_LOG="${TEST_LOG:-}"
+        if [ -z "$TEST_RUN_LOG" ]; then
+            TEST_RUN_LOG="$(mktemp "${TMPDIR:-/tmp}/.gather-tests.XXXXXX")"
+        fi
+        : >"$TEST_RUN_LOG"
+    else
+        printf '\n===== %s =====\n' "${package##*/}" >>"$TEST_RUN_LOG"
+    fi
+    echo "== ${package##*/} tests（日志：${TEST_RUN_LOG}；看门狗：${timeout}s）"
+    if ! "${cmd[@]}" >>"$TEST_RUN_LOG" 2>&1; then
+        echo "::error::${package##*/} tests failed or timed out（日志：${TEST_RUN_LOG}）"
+        echo "=== failures ==="
+        grep -nE '✘|recorded an issue|^error:' "$TEST_RUN_LOG" | head -40 || true
+        echo "=== tail ==="
+        tail -120 "$TEST_RUN_LOG"
+        exit 1
+    fi
+    tail -20 "$TEST_RUN_LOG"
+}
+
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    return
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
@@ -41,52 +97,14 @@ if [ "$#" -gt 0 ]; then
 fi
 
 TEST_TIMEOUT="${TEST_TIMEOUT:-1200}"
-case "$TEST_TIMEOUT" in
-    ''|*[!0-9]*)
-        echo "run-swift-tests.sh: TEST_TIMEOUT 必须是正整数秒（当前 '$TEST_TIMEOUT'）" >&2
-        exit 2
-        ;;
-esac
-
-# 完整命令数组；bash 3.2 空数组在 set -u 下不能裸展开 "${arr[@]}"，
-# 用 ${arr[@]+"…"} 守卫（本脚本数组恒非空，仅注释说明口径）。
-CMD=(perl -e 'alarm shift; exec @ARGV' "$TEST_TIMEOUT" swift test \
-    --package-path "$PKG" --explicit-target-dependency-import-check error)
-if [ "${TEST_PARALLEL:-0}" = "1" ]; then
-    CMD+=(--parallel)
-else
-    CMD+=(--no-parallel)
+if [ -z "${TEST_LOG:-}" ] && [ -n "${RUNNER_TEMP:-}" ]; then
+    TEST_LOG="$RUNNER_TEMP/gather-${TARGET}-tests.log"
 fi
-# 可选事件流透传：TEST_EVENT_STREAM 非空才追加，默认命令逐字节不变。
 if [ -n "${TEST_EVENT_STREAM:-}" ]; then
-    CMD+=(--event-stream-output-path "$TEST_EVENT_STREAM")
+    set -- --event-stream-output-path "$TEST_EVENT_STREAM" "$@"
 fi
-if [ "$#" -gt 0 ]; then
-    CMD+=("$@")
-fi
-
-if [ "${RUN_SWIFT_TESTS_DRY_RUN:-0}" = "1" ]; then
-    printf '%q ' "${CMD[@]}"
-    printf '\n'
-    exit 0
-fi
-
-# 日志：显式 TEST_LOG 优先；CI 有 RUNNER_TEMP 时落固定路径供失败上传；否则 mktemp。
-if [ -n "${TEST_LOG:-}" ]; then
-    LOG="$TEST_LOG"
-elif [ -n "${RUNNER_TEMP:-}" ]; then
-    LOG="$RUNNER_TEMP/gather-${TARGET}-tests.log"
+if [ "${TEST_PARALLEL:-0}" = "1" ]; then
+    run_swift_batch "$PKG" --parallel "$@"
 else
-    LOG="$(mktemp "${TMPDIR:-/tmp}/gather-${TARGET}-tests.XXXXXX")"
+    run_swift_batch "$PKG" --no-parallel "$@"
 fi
-
-echo "== gather-${TARGET} tests（日志：${LOG}；看门狗：${TEST_TIMEOUT}s）"
-if ! "${CMD[@]}" >"$LOG" 2>&1; then
-    echo "::error::gather-${TARGET} tests failed or timed out"
-    echo "=== failures ==="
-    grep -nE '✘|recorded an issue|^error:' "$LOG" | head -40 || true
-    echo "=== tail ==="
-    tail -120 "$LOG"
-    exit 1
-fi
-tail -20 "$LOG"

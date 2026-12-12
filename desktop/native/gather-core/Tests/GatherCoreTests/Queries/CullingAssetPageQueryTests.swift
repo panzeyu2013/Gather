@@ -2,7 +2,7 @@
 // CullingAssetPageQuery 的 SQL 边界（真实 SQLite）。
 // 服务层 CullingPaginationTests 已覆盖端到端装配；这里只钉 Query 的 SQL 契约：
 // 整组装配/严格游标、空数组与 false 选项不下推、COALESCE 兜底、冲突交付作用域、
-// similarity 成员+首选行、800 参数分块边界。
+// similarity 成员+首选行、大页展开。
 
 import Foundation
 import Testing
@@ -145,7 +145,7 @@ struct CullingAssetPageQueryBoundaryTests {
         #expect(try query.countSimilarity(sessionId: "s", similarity: .latest) == 2)
     }
 
-    @Test("资产行装配跨 800 参数分块边界：801 个资产一次取回")
+    @Test("大页展开不受旧版 800 参数分块边界限制：801 个资产一次取回")
     func assetMaterializationChunkBoundary() throws {
         let db = try makeQueryTestDB()
         try queryInsertSession(db, id: "s")

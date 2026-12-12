@@ -408,7 +408,8 @@ struct TraceLoggingTests {
         defer { db.close() }
         let repo = AnalysisJobRepo(connection: db)
         let service = JobService(repo: repo, heartbeatIntervalMs: 60_000, weightBudget: 2)
-        let gate = TraceGate()
+        let gate = AsyncGate()
+        defer { gate.release() }
         service.registerExecutor(type: .duplicateScan, weight: 1) { _, _ in
             await gate.wait()
             return "late"
@@ -421,11 +422,11 @@ struct TraceLoggingTests {
             scopeType: "session",
             scopeId: "wp7b-trace-running-cancel",
             dedupeKey: "wp7b-trace-running-cancel"))
-        await waitUntil { (try? repo.get(job.id)?.status == .running) ?? false }
+        #expect(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
         #expect(try repo.get(job.id)?.status == .running)
 
         #expect(try service.cancel(job.id))
-        gate.open()
+        gate.release()
         do {
             let _: String? = try await service.waitForResult(jobId: job.id, timeoutMs: 2_000)
             Issue.record("取消后 waitForResult 应抛 JobCancelledError")
@@ -470,8 +471,7 @@ struct TraceLoggingTests {
             scopeType: "session",
             scopeId: "wp7b-trace-stop",
             dedupeKey: "wp7b-trace-stop"))
-        await waitUntil { (try? repo.get(job.id)?.status == .running) ?? false }
-        #expect(try repo.get(job.id)?.status == .running)
+        #expect(try await waitUntilCondition { try repo.get(job.id)?.status == .running })
 
         await service.stop()
 
@@ -498,7 +498,8 @@ struct TraceLoggingTests {
         defer { db.close() }
         let repo = AnalysisJobRepo(connection: db)
         let service = JobService(repo: repo, heartbeatIntervalMs: 60_000, weightBudget: 2)
-        let gate = TraceGate()
+        let gate = AsyncGate()
+        defer { gate.release() }
         service.registerExecutor(type: .outputRun, weight: 1) { _, _ in
             await gate.wait()
             return "late"
@@ -511,14 +512,14 @@ struct TraceLoggingTests {
             scopeType: "session",
             scopeId: "wp7b-trace-lease",
             dedupeKey: "wp7b-trace-lease"))
-        await waitUntil { (try? repo.get(job.id)?.status == .running) ?? false }
+        #expect(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
         #expect(try repo.get(job.id)?.status == .running)
 
         // 模拟对端接管（等价于 recoverStale 后由新进程持有租约）：本执行器的
         // 条件 UPDATE 全部未命中，finishMiss 必须留下 warn trace。
         _ = try db.prepare("UPDATE analysis_jobs SET lease_owner = ? WHERE id = ?")
             .run([.text("peer-process"), .text(job.id)])
-        gate.open()
+        gate.release()
 
         do {
             let _: String? = try await service.waitForResult(jobId: job.id, timeoutMs: 2_000)
@@ -745,15 +746,6 @@ struct TraceLoggingTests {
 
     // MARK: - helpers
 
-    /// 条件等待：满足即返回；超时由调用方断言（轮询 10ms）。
-    private func waitUntil(timeoutMs: Int64 = 4_000, _ condition: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
-        while Date() < deadline {
-            if condition() { return }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-    }
-
     /// P2-8 脱敏断言：trace 行只允许 basename#hash，不得出现绝对路径/主目录。
     private func expectNoPathLeak(_ lines: [String], _ forbidden: [String]) {
         for line in lines {
@@ -763,34 +755,5 @@ struct TraceLoggingTests {
             #expect(!line.contains("/v/wp7b-trace"), Comment(rawValue: "trace 泄漏 fixture 目录: " + line))
             #expect(!line.contains(NSHomeDirectory()), Comment(rawValue: "trace 泄漏用户主目录: " + line))
         }
-    }
-}
-
-/// continuation 门：让执行器在测试选定时点返回（JobServiceTests.Gate 的简化版）。
-private final class TraceGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuations: [CheckedContinuation<Void, Never>] = []
-    private var openFlag = false
-
-    func wait() async {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if openFlag {
-                lock.unlock()
-                continuation.resume()
-            } else {
-                continuations.append(continuation)
-                lock.unlock()
-            }
-        }
-    }
-
-    func open() {
-        lock.lock()
-        openFlag = true
-        let waiting = continuations
-        continuations = []
-        lock.unlock()
-        waiting.forEach { $0.resume() }
     }
 }

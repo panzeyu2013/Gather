@@ -84,7 +84,8 @@ extension LibraryView {
     @ViewBuilder
     private var browseContent: some View {
         switch viewModel.phase {
-        case .loading:
+        case .loading,
+             .loaded where viewModel.photos.isEmpty && viewModel.isFetching:
             ProgressView(l10n("加载照片中…"))
                 .controlSize(.large)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -116,22 +117,19 @@ extension LibraryView {
 
     /// 无结果态：GatherEmptyState + 「清除筛选」出口。
     private var emptyState: some View {
-        // E 报告：空库（没有任何筛选条件）时旧实现只给一个**被禁用**的
-        //「清除筛选」——用户面对死路。这里分两种语义：
-        //   · 有筛选 → 清除筛选（可用）；
-        //   · 无筛选 → 图库确实为空，给「导入文件夹」出口。
-        GatherEmptyState(
-            icon: viewModel.activeFilterCount == 0
+        let emptyLibrary = !viewModel.hasActiveFilters
+        return GatherEmptyState(
+            icon: emptyLibrary
                 ? "photo.on.rectangle.angled"
                 : "magnifyingglass",
-            title: viewModel.activeFilterCount == 0
+            title: emptyLibrary
                 ? l10n("图库还没有照片")
                 : l10n("没有符合条件的照片"),
-            message: viewModel.activeFilterCount == 0
+            message: emptyLibrary
                 ? l10n("导入一个文件夹后，这里会汇总所有工作区的照片。")
                 : l10n("调整或清除筛选条件以查看全部照片")
         ) {
-            if viewModel.activeFilterCount == 0 {
+            if emptyLibrary {
                 Button(l10n("导入文件夹")) {
                     NotificationCenter.default.post(name: GatherAppNotification.importFolderRequest, object: nil)
                 }

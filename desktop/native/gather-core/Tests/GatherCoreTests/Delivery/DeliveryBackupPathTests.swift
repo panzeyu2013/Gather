@@ -83,6 +83,20 @@ struct DeliveryBackupPathTests {
         }
     }
 
+    @Test("指向另一个合法备份名或已断开的链接都不得作为备份", arguments: [true, false])
+    func rejectsLinksToControlledNames(targetExists: Bool) throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let xmp = directory.appendingPathComponent("IMG_1.xmp").path
+        let target = xmp + ".gather-backup-original"
+        if targetExists { try Data("original".utf8).write(to: URL(fileURLWithPath: target)) }
+        let link = xmp + ".gather-backup-alias"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: target)
+        #expect(throws: DeliveryBackupPathError.symbolicLink(link)) {
+            _ = try DeliveryBackupPath.validate(xmpPath: xmp, backupPath: link)
+        }
+    }
+
     @Test func xmpPathMustBeAbsoluteWithoutTraversal() throws {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

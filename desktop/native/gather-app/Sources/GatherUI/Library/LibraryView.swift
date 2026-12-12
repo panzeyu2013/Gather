@@ -111,7 +111,7 @@ package struct LibraryView: View {
     private var showsBrowseChrome: Bool {
         !(viewModel.phase == .loaded
           && viewModel.photos.isEmpty
-          && viewModel.activeFilterCount == 0)
+          && !viewModel.isFetching && !viewModel.hasActiveFilters)
     }
 
     /// 卷重连结果文案：0 个匹配是**需要用户注意**的结果（多为一根目录选错），
@@ -287,9 +287,11 @@ package struct LibraryView: View {
             viewModel.scheduleEventRefresh()
         }
         .refreshOnJobTerminal(debounce: .zero) {
-            // 任意终态事件都重载支持数据/照片列表（索引/分析结束即反映）。
+            // 终态已包含最后一帧的进度，取消排队中的进度刷新。
+            jobProgressDebounceTask?.cancel()
             viewModel.scheduleEventRefresh()
         }
+        .onDisappear { jobProgressDebounceTask?.cancel() }
         .onReceive(GatherEventChannel.jobProgress.publisher) { event in
             guard event.job.type == .metadataScan else { return }
             let viewModel = viewModel

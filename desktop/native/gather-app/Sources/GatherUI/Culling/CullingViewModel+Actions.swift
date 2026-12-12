@@ -26,23 +26,16 @@ struct PendingCullingCommit: Equatable {
 
 extension CullingViewModel {
     private func applyDecisionStates(_ states: [AssetCullingState]) {
-        guard let page else { return }
-        // 共享 sidecar 的跨 chunk 更新可能重复返回同一照片；用覆盖合并而不是
-        // Dictionary(uniqueKeysWithValues:)（后者遇到重复键会直接 trap）。
+        refreshTask?.cancel()
+        guard page != nil, !states.isEmpty else { return }
+        // 共享 sidecar 的跨块更新可能重复返回同一照片，后到的 revision 生效。
         var byId: [String: AssetCullingState] = [:]
         for state in states { byId[state.photoId] = state }
-        var assets = page.assets
-        for index in assets.indices where byId[assets[index].photo.id] != nil {
-            assets[index].state = byId[assets[index].photo.id]!
-        }
-        pageVersion += 1
-        self.page = CullingPage(
-            assets: assets,
-            total: page.total,
-            nextCursor: page.nextCursor
-        )
+        // 同步原页，退出人物或组视图时不会回滚刚写入的决策。
+        projectionBase?.applyStates(byId)
+        page?.applyStates(byId)
+        pageVersion &+= 1
     }
-
 
     private func markHistoryOperation(_ id: Int, undone: Bool) {
         guard let index = history.firstIndex(where: { $0.id == id }) else { return }
@@ -89,12 +82,12 @@ extension CullingViewModel {
 
     /// 撤销栈顶 = MAX(id) 未撤销（唯一规则，见 CullingHistoryRepo 文件头注）。
     public var undoOperation: CullingHistoryOperation? {
-        history.filter { !$0.undone }.max { $0.id < $1.id }
+        history.lazy.filter { !$0.undone }.max { $0.id < $1.id }
     }
 
     /// 重做栈顶 = MIN(id) 已撤销（不是列表里第一个 undone —— 列表是 id DESC）。
     public var redoOperation: CullingHistoryOperation? {
-        history.filter { $0.undone }.min { $0.id < $1.id }
+        history.lazy.filter { $0.undone }.min { $0.id < $1.id }
     }
 
     private func snapshot(of state: AssetCullingState) -> CullingStateSnapshot {
@@ -279,6 +272,7 @@ extension CullingViewModel {
             postCullingChange()
             refreshSilently()
         } catch {
+            refreshTask?.cancel()
             pageVersion += 1
             errorMessage = CommandError(error)
         }
@@ -288,28 +282,39 @@ extension CullingViewModel {
         patch: CullingUpdatePatch,
         targets: Set<String>? = nil
     ) async {
+        guard await applyBatchUpdate(patch: patch, targets: targets ?? selectedPhotoIds) != nil else { return }
+        refreshSilently()
+    }
+
+    /// 多步决策由调用方统一刷新。任一步失败都必须中止后续写入，保留可见错误。
+    /// 返回服务端实际确认的所有变体 id。nil 表示未完成，空集合表示无变化。
+    func applyBatchUpdate(
+        patch: CullingUpdatePatch, targets: Set<String>, notify: Bool = true
+    ) async -> Set<String>? {
+        guard !isShutdown else { return nil }
         // P1-7：批量目标 = 完整选择集，不再与当前已加载页求交。
         // 协议单次上限 10k：超过就按 10k 分块串行提交，跨页大选择不再被“请分批”挡住。
-        let requested = Array(targets ?? selectedPhotoIds).sorted()
+        let requested = targets.sorted()
         guard !requested.isEmpty else {
             errorMessage = CommandError.localized("请选择至少一张照片")
-            return
+            return nil
         }
         // 可见项才有 before 快照；屏幕外的项由服务端返回 states，本地只刷新页。
-        let requestedSet = Set(requested)
-        let beforeByPhoto = Dictionary(
-            uniqueKeysWithValues: (page?.assets ?? []).compactMap { asset in
-                requestedSet.contains(asset.photo.id)
-                    ? (asset.photo.id, snapshot(of: asset.state))
-                    : nil
-            }
-        )
         let chunkSize = 10_000
+        var beforeByPhoto: [String: CullingStateSnapshot] = [:]
+        if requested.count <= chunkSize {
+            for id in requested {
+                if let asset = pageAsset(forPhotoId: id) { beforeByPhoto[id] = snapshot(of: asset.state) }
+            }
+        }
+        var written = Set<String>()
+        defer { if notify, !written.isEmpty { postCullingChange() } }
         var applied = 0
         var firstOperation: (id: Int, states: [AssetCullingState])?
         do {
             var index = 0
             while index < requested.count {
+                guard !isShutdown else { return nil }
                 let end = min(index + chunkSize, requested.count)
                 let chunk = Array(requested[index..<end])
                 let input = try CullingBatchUpdateInput(
@@ -322,9 +327,11 @@ extension CullingViewModel {
                 applyDecisionStates(states)
                 // 按请求的代表照片计数：pick 会展开资产变体、rating/label 会联动
                 // 共享 sidecar，states 行数可能大于 chunk 行数。
-                let written = Set(states.map(\.photoId))
-                applied += chunk.filter { written.contains($0) }.count
-                if firstOperation == nil, let id = results.first?.historyOperationId {
+                for state in states where patch.pickState == nil || state.pickState == patch.pickState {
+                    written.insert(state.photoId)
+                }
+                applied += chunk.count(where: written.contains)
+                if requested.count <= chunkSize, let id = results.first?.historyOperationId {
                     firstOperation = (id, states)
                 }
                 index = end
@@ -353,10 +360,11 @@ extension CullingViewModel {
                 : CullingNotice(
                     "已更新 %lld 张照片；%lld 张无变化",
                     params: ["\(applied)", "\(requested.count - applied)"])
-            postCullingChange()
-            refreshSilently()
+            return written
         } catch {
+            refreshTask?.cancel()
             pageVersion += 1
+            notice = nil
             if applied == 0 {
                 // 首块即失败：保留真实错误码/诊断，不能改写成“部分完成 0 张”。
                 errorMessage = CommandError(error)
@@ -365,6 +373,7 @@ extension CullingViewModel {
                     "批量更新部分完成：已应用 %lld 张，其余块未执行；请重新全选后再试。",
                     params: ["\(applied)"])
             }
+            return nil
         }
     }
 
@@ -386,6 +395,7 @@ extension CullingViewModel {
         // 先快照前驱、再把自己登记进链——顺序不能反。若「先 await 上一拍、后赋值」，
         // 连按三拍时第二、三拍会同时挂在第一拍上，第一拍结束后两者各自建 Task
         // 并发提交（R1 复评：仍带同一 expectedRevision 撞冲突）。
+        guard !isShutdown else { return }
         let previous = commitChain
         commitGeneration &+= 1
         let generation = commitGeneration
@@ -393,7 +403,7 @@ extension CullingViewModel {
         isCommitting = true
         let task = Task { @MainActor [weak self] in
             await previous?.value
-            guard let self else { return }
+            guard let self, !self.isShutdown else { return }
             await self.performCommit(
                 patch: patch, shouldAdvance: shouldAdvance, currentOnly: currentOnly)
         }
@@ -756,8 +766,17 @@ extension CullingViewModel {
             postCullingChange()
             refreshSilently()
         } catch {
+            refreshTask?.cancel()
             pageVersion += 1
             errorMessage = CommandError(error)
+        }
+    }
+}
+
+private extension CullingPage {
+    mutating func applyStates(_ states: [String: AssetCullingState]) {
+        for index in assets.indices {
+            if let state = states[assets[index].photo.id] { assets[index].state = state }
         }
     }
 }

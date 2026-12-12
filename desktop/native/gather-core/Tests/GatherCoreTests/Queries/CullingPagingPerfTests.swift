@@ -66,7 +66,9 @@ struct CullingPagingPerfTests {
                     sort: sort, cursor: cursor, limit: 200
                 )
                 durations.append(Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
-                guard let next = page.cursor, !page.rows.isEmpty else { break }
+                #expect(page.rows.count == 200, "\(sort) 返回不足一页")
+                let next = try #require(page.cursor)
+                #expect(next != cursor, "\(sort) 游标未前进")
                 cursor = next
             }
             return durations
@@ -88,8 +90,24 @@ struct CullingPagingPerfTests {
         print("PERF \(summary)")
 
         for (label, values) in [("capture", capture), ("rating", rating), ("triage", triageSort)] {
-            #expect(!values.isEmpty, "\(label) 未取到页")
+            #expect(values.count == 10, "\(label) 未取满 10 页")
             #expect(p95(values) < 300, "\(label) p95 超过 300ms：\(p95(values))ms")
         }
+
+        // 没有人工决策的库测不出逐条建议重扫决策的开销。复用已建的 20k 数据，
+        // 每四张选一张，校验摘要和筛选只保留其余 15k 条建议。
+        try db.exec("""
+            INSERT INTO culling_decisions (session_id, photo_id, group_id, decision, updated_at)
+            SELECT session_id, id, 'ungrouped', 'keep', updated_at FROM photos WHERE rowid % 4 = 0
+            """)
+        let start = DispatchTime.now().uptimeNanoseconds
+        let stats = try TriageRepo(connection: db).summary(
+            sessionId: "s", policyVersion: "triage-v1", fingerprint: "fp")
+        let middle = DispatchTime.now().uptimeNanoseconds
+        let count = try query.countFiltered(sessionId: "s", filter: CullingPageFilter(triageVerdicts: ["review"]))
+        let end = DispatchTime.now().uptimeNanoseconds
+        #expect(stats.counts.review == 15_000)
+        #expect(count == stats.counts.review)
+        print("PERF constraint=20k-5k-decided summaryMs=\(Double(middle - start) / 1e6) filterMs=\(Double(end - middle) / 1e6)")
     }
 }

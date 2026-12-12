@@ -72,16 +72,20 @@ CLANG_MODULE_CACHE_PATH=/private/tmp/gather-clang-module-cache ./scripts/test.sh
 CLANG_MODULE_CACHE_PATH=/private/tmp/gather-clang-module-cache ./scripts/test.sh app
 
 # Or both: ./scripts/test.sh all
+# Run just one suite
+./scripts/test.sh core --filter ReadPoolTests
 ```
 
-The split is implemented in `scripts/test.sh` (local parallel main batch plus a
-serial batch for tests that touch process-global logger/SQLite state). CI runs
-the same logic through `scripts/run-swift-tests.sh`, serial with a log file and a
-20-minute watchdog: in-process parallelism plus blocking locks starved the 3–4
-vCPU CI runner's cooperative pool (2026-10-29, documented in the workflow's
-`Core tests` step). Use `./scripts/test.sh <core|app> --no-parallel` as the single
-diagnostic command; the separate test-runtime audit document was removed in the
-2026-11-18 docs cleanup.
+By default, `scripts/test.sh` runs the core tests in two batches to isolate
+suites that change process-wide logger or SQLite settings. With `--filter`,
+core runs just the matching tests in one serial batch. Use `--no-parallel`
+to run either package in one serial batch.
+
+CI sets `GATHER_STRICT_SOURCES=1` for both the warnings check and the test
+build so SwiftPM can reuse compiled production modules. It runs each package
+serially through `scripts/run-swift-tests.sh` with a log file and a 20-minute
+watchdog. The workflow's `Core tests` step explains how
+blocking locks can exhaust the cooperative thread pool on a 3–4 vCPU runner.
 
 The default suites are correctness-only. Quality/recall/F1 baselines and
 CoreML/Vision integration are opt-in and run manually (the scheduled nightly

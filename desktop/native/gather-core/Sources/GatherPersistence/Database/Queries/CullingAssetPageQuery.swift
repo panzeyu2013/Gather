@@ -1,9 +1,8 @@
 // desktop/native/gather-core/Sources/GatherPersistence/Database/Queries/CullingAssetPageQuery.swift
 // WP3b-2：Culling 分页/计数读模型下沉（原 CullingDecisionService 内联 SQL + 谓词拼接）。
 //
-// 迁移口径：SQL 与子句顺序逐字保留（filtered 两段式资产组 keyset 页、相似度
-// 成员 EXISTS、countForScope 的 GROUP BY 子查询）。Application 只决定 scope，
-// 谓词如何拼、分块多大、代表行规则如何写都留在这里。
+// 分页先选定有序资产组，再通过表达式索引取回所有可见变体。
+// 计数、跨页全选和分页共用同一筛选条件与代表行规则。
 import Foundation
 import GatherProtocol
 
@@ -65,9 +64,6 @@ public enum CullingSimilarityScope: Sendable, Equatable {
 }
 
 public final class CullingAssetPageQuery {
-    /// 每批 IN 参数上限（与旧 CullingDecisionService.chunkSize 同值）。
-    static let chunkSize = 800
-
     private let connection: DBConnection
 
     public init(connection: DBConnection) {
@@ -87,78 +83,47 @@ public final class CullingAssetPageQuery {
         cursor: CullingPageCursor?,
         limit: Int
     ) throws -> (rows: [PhotoPageRow], cursor: CullingPageCursor?) {
-        let base: (sql: String, params: [DBValue?])
-        switch scope {
-        case .all:
-            base = (
-                "p.session_id = ? AND \(PhotoVisibility.visiblePredicate())",
-                [.text(sessionId)]
-            )
-        case .filtered:
-            base = filteredWhere(sessionId: sessionId, filter: filter)
-        case .similarityGroup:
-            // 组 id 无法解析时没有可比对的成员集合：空页而不是回退到全部照片。
-            guard let similarity else { return ([], nil) }
-            let clause = similarityClause(sessionId: sessionId, scope: similarity)
-            base = (
-                "p.session_id = ? AND \(clause.sql) AND \(preferredRowPredicate())"
-                    + " AND \(PhotoVisibility.visiblePredicate())",
-                [.text(sessionId)] + clause.params
-            )
-        }
+        guard let base = assetSource(
+            sessionId: sessionId, scope: scope, filter: filter, similarity: similarity, sort: sort
+        ) else { return ([], nil) }
 
+        // 筛选与相似度查询已限到首选行，只有全量页需要按组聚合。
+        let aggregate = scope == .all
+        let firstRowId = aggregate ? "MIN(p.rowid)" : "p.rowid"
+        func maximum(_ value: String) -> String { aggregate ? "MAX(\(value))" : value }
         let sortExpression: String
         switch sort.keyKind {
         case .rowId:
-            sortExpression = "MIN(p.rowid)"
+            sortExpression = firstRowId
         case .date:
             // EXIF DateTimeOriginal 落库是 "YYYY:MM:DD HH:MM:SS"；ISO 是 "YYYY-MM-DD..."。
             // 先归一，再交给 strftime 产出固定宽度文本。未知/非法日期统一成 ''。
-            sortExpression = """
-                COALESCE(strftime('%Y-%m-%dT%H:%M:%S', MAX(
-                  CASE WHEN c.date_taken GLOB '????:??:??*'
-                       THEN replace(substr(c.date_taken, 1, 10), ':', '-') || substr(c.date_taken, 11)
-                       ELSE c.date_taken END
-                )), '')
+            let date = """
+                CASE WHEN c.date_taken GLOB '????:??:??*'
+                     THEN replace(substr(c.date_taken, 1, 10), ':', '-') || substr(c.date_taken, 11)
+                     ELSE c.date_taken END
                 """
+            sortExpression = "COALESCE(strftime('%Y-%m-%dT%H:%M:%S', \(maximum(date))), '')"
         case .number:
             // 游标统一携带 REAL：rating 列是 INTEGER，不 CAST 会让 doubleValue 读成 0。
             sortExpression = sort == .ratingDesc
-                ? "CAST(COALESCE(MAX(c.rating), 0) AS REAL)"
+                ? "CAST(COALESCE(\(maximum("c.rating")), 0) AS REAL)"
                 // 2.0 是“无建议”的排序哨兵（confidence 恒在 0...1）；ASC 时排最后，
                 // 与 T0 §7.3 的 nulls-last 一致，且游标可原样携带。
-                : "CAST(COALESCE(MAX(t.confidence), 2.0) AS REAL)"
+                : "CAST(COALESCE(\(maximum("t.confidence")), 2.0) AS REAL)"
         }
 
-        // triage 排序/过滤只认当前门控代；未接入门控的调用方保持历史 JOIN 行为。
-        var triageJoin = ""
-        var joinParams: [DBValue?] = []
-        if let fingerprint = filter.triageFingerprint,
-           let policyVersion = filter.triagePolicyVersion {
-            triageJoin = " AND t.input_fingerprint = ? AND t.policy_version = ?"
-            joinParams = [.text(fingerprint), .text(policyVersion)]
-        }
-        var inner = """
-            SELECT COALESCE(NULLIF(p.asset_id, ''), p.id) AS gid,
-                   MIN(p.rowid) AS first_rowid,
-                   \(sortExpression) AS sort_key
-            FROM photos p
-            LEFT JOIN photo_metadata_cache c ON c.photo_id = p.id
-            LEFT JOIN triage_suggestions t
-              ON t.photo_id = p.id AND t.session_id = p.session_id \(triageJoin)
+        var sql = """
+            WITH page AS (
+              SELECT gid, first_rowid, sort_key FROM (
+                SELECT COALESCE(NULLIF(p.asset_id, ''), p.id) AS gid,
+                       \(firstRowId) AS first_rowid,
+                       \(sortExpression) AS sort_key
+                \(base.sql)
+                \(aggregate ? "GROUP BY gid" : "")
+              )
             """
-        if scope == .filtered {
-            inner += "\n" + """
-                LEFT JOIN culling_decisions d
-                  ON d.session_id = p.session_id AND d.photo_id = p.id
-                """
-        }
-        inner += "\nWHERE \(base.sql)\nGROUP BY gid"
-
-        var sql = "SELECT gid, first_rowid, sort_key FROM (\(inner)) AS grouped"
-        // 参数顺序必须与 SQL 文本一致：JOIN 在前、WHERE 在后。
-        var params = joinParams
-        params.append(contentsOf: base.params)
+        var params = base.params
         if let cursor {
             let op = sort.descending ? "<" : ">"
             let key: DBValue = switch sort.keyKind {
@@ -171,75 +136,64 @@ public final class CullingAssetPageQuery {
             params.append(key)
             params.append(.int(cursor.rowId))
         }
-        sql += " ORDER BY sort_key \(sort.descending ? "DESC" : "ASC"), first_rowid ASC LIMIT ?"
+        // 先 LIMIT 再展开变体。CROSS JOIN 固定以小页驱动 idx_photos_asset_group，
+        // 同一条语句读到一致的快照，也无需再传整页 ID、分块、在 Swift 中重排。
+        let direction = sort.descending ? "DESC" : "ASC"
+        sql += """
+
+              ORDER BY sort_key \(direction), first_rowid ASC LIMIT ?
+            )
+            SELECT \(PhotoRepo.photoPageColumns), page.first_rowid, page.sort_key
+            FROM page CROSS JOIN photos p
+            WHERE p.session_id = ? AND COALESCE(NULLIF(p.asset_id, ''), p.id) = page.gid
+              AND \(PhotoVisibility.visiblePredicate())
+            ORDER BY page.sort_key \(direction), page.first_rowid, p.rowid
+            """
         params.append(.int(Int64(limit)))
+        params.append(.text(sessionId))
 
-        let grouped = try connection.prepare(sql).query(params)
-        let groups = grouped.map {
-            (gid: $0[0].textValue ?? "", firstRowid: $0[1].intValue ?? 0, sortKey: $0[2])
-        }
-        let rows = try loadAssetRows(
-            sessionId: sessionId,
-            groups: groups.map { (gid: $0.gid, firstRowid: $0.firstRowid) }
-        )
-        // loadAssetRows 按 rowid 排序（导入序）；排序页必须按组序重排，
-        // 否则一页内的组会按 rowid 回退（capture_desc 前 3 组变成 a1/a2/a3）。
-        let groupOrder = Dictionary(
-            uniqueKeysWithValues: groups.enumerated().map { ($1.gid, $0) }
-        )
-        let orderedRows = rows.sorted { lhs, rhs in
-            let left = groupOrder[Self.assetGroupId(lhs)] ?? Int.max
-            let right = groupOrder[Self.assetGroupId(rhs)] ?? Int.max
-            if left != right { return left < right }
-            return lhs.rowid < rhs.rowid
-        }
-        // 不足一页即末页，不再返回 cursor（避免 UI 多发一次空页请求）。
-        let next = groups.count < limit ? nil : groups.last.map { last -> CullingPageCursor in
-            switch sort.keyKind {
-            case .rowId:
-                return CullingPageCursor(sort: sort, rowId: last.firstRowid)
-            case .date:
-                return CullingPageCursor(
-                    sort: sort, dateKey: last.sortKey.textValue ?? "", rowId: last.firstRowid)
-            case .number:
-                return CullingPageCursor(
-                    sort: sort, numberKey: last.sortKey.doubleValue ?? 0, rowId: last.firstRowid)
+        // 同组变体连续且共享 first_rowid，页长按组计数。
+        var lastGroupRowId: Int64?
+        var groupCount = 0
+        let result = try connection.prepare(sql).query(params)
+        var rows: [PhotoPageRow] = []
+        rows.reserveCapacity(result.count)
+        for row in result {
+            let first = row[13].intValue
+            if first != lastGroupRowId {
+                lastGroupRowId = first
+                groupCount += 1
             }
+            rows.append(try PhotoPageRow(row: row))
         }
-        return (orderedRows, next)
-    }
-
-    private static func assetGroupId(_ row: PhotoPageRow) -> String {
-        if let assetId = row.assetId, !assetId.isEmpty { return assetId }
-        return row.id
+        guard groupCount == limit, let rowId = lastGroupRowId, let key = result.last?.last else {
+            return (rows, nil)
+        }
+        let next = CullingPageCursor(
+            sort: sort, dateKey: key.textValue, numberKey: key.doubleValue, rowId: rowId)
+        return (rows, next)
     }
 
     // MARK: - 计数
 
     public func countFiltered(sessionId: String, filter: CullingPageFilter) throws -> Int {
-        let whereClause = filteredWhere(sessionId: sessionId, filter: filter)
-        // COUNT(DISTINCT gid) 直接聚合，省掉 GROUP BY 子查询的临时结果集。
-        let row = try connection.prepare("""
-            SELECT COUNT(DISTINCT COALESCE(NULLIF(p.asset_id, ''), p.id))
-            FROM photos p
-            LEFT JOIN culling_decisions d ON d.session_id = p.session_id AND d.photo_id = p.id
-            LEFT JOIN photo_metadata_cache c ON c.photo_id = p.id
-            WHERE \(whereClause.sql)
-          """).get(whereClause.params)
-        return Int(row?[0].intValue ?? 0)
+        try countRepresentatives(sessionId: sessionId, scope: .filtered, filter: filter, similarity: nil)
     }
 
     public func countSimilarity(sessionId: String, similarity: CullingSimilarityScope) throws -> Int {
-        let clause = similarityClause(sessionId: sessionId, scope: similarity)
-        let row = try connection.prepare("""
-            SELECT COUNT(*) AS count
-            FROM (SELECT COALESCE(NULLIF(p.asset_id, ''), p.id) AS gid
-                  FROM photos p
-                  WHERE p.session_id = ? AND \(clause.sql)
-                    AND \(preferredRowPredicate())
-                    AND \(PhotoVisibility.visiblePredicate())
-                  GROUP BY gid)
-          """).get([.text(sessionId)] + clause.params)
+        try countRepresentatives(sessionId: sessionId, scope: .similarityGroup,
+                                 filter: CullingPageFilter(), similarity: similarity)
+    }
+
+    private func countRepresentatives(
+        sessionId: String, scope: CullingScope, filter: CullingPageFilter,
+        similarity: CullingSimilarityScope?
+    ) throws -> Int {
+        guard let base = assetSource(
+            sessionId: sessionId, scope: scope, filter: filter, similarity: similarity
+        ) else { return 0 }
+        // 首选行谓词已将每组限制到一行，关联表也都有唯一键。
+        let row = try connection.prepare("SELECT COUNT(*) \(base.sql)").get(base.params)
         return Int(row?[0].intValue ?? 0)
     }
 
@@ -255,34 +209,10 @@ public final class CullingAssetPageQuery {
         similarity: CullingSimilarityScope?,
         limit: Int
     ) throws -> (ids: [String], truncated: Bool) {
-        let base: (sql: String, params: [DBValue?])
-        switch scope {
-        case .all:
-            base = (
-                "p.session_id = ? AND \(PhotoVisibility.visiblePredicate())",
-                [.text(sessionId)]
-            )
-        case .filtered:
-            base = filteredWhere(sessionId: sessionId, filter: filter)
-        case .similarityGroup:
-            guard let similarity else { return ([], false) }
-            let clause = similarityClause(sessionId: sessionId, scope: similarity)
-            base = (
-                "p.session_id = ? AND \(clause.sql)"
-                    + " AND \(preferredRowPredicate()) AND \(PhotoVisibility.visiblePredicate())",
-                [.text(sessionId)] + clause.params
-            )
-        }
-        let sql = """
-            SELECT p.id
-            FROM photos p
-            LEFT JOIN photo_metadata_cache c ON c.photo_id = p.id
-            LEFT JOIN culling_decisions d
-              ON d.session_id = p.session_id AND d.photo_id = p.id
-            WHERE \(base.sql) AND \(preferredRowPredicate())
-            ORDER BY p.rowid
-            LIMIT ?
-            """
+        guard let base = assetSource(
+            sessionId: sessionId, scope: scope, filter: filter, similarity: similarity
+        ) else { return ([], false) }
+        let sql = "SELECT p.id \(base.sql) ORDER BY p.rowid LIMIT ?"
         var params = base.params
         params.append(.int(Int64(max(1, limit) + 1)))
         let rows = try connection.prepare(sql).query(params)
@@ -295,26 +225,45 @@ public final class CullingAssetPageQuery {
 
     // MARK: - 谓词（原 CullingDecisionService 内联拼接）
 
-    /// TS: loadAssetRows —— 取给定资产组的全部行（分块，SQLite 参数上限内）。
-    private func loadAssetRows(
-        sessionId: String,
-        groups: [(gid: String, firstRowid: Int64)]
-    ) throws -> [PhotoPageRow] {
-        if groups.isEmpty { return [] }
-        var rows: [PhotoPageRow] = []
-        for chunkStart in stride(from: 0, to: groups.count, by: Self.chunkSize) {
-            let chunk = groups[chunkStart..<min(chunkStart + Self.chunkSize, groups.count)].map(\.gid)
-            let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
-            let chunkRows = try connection.prepare("""
-                SELECT \(PhotoRepo.photoPageColumns)
-                FROM photos p
-                WHERE p.session_id = ? AND COALESCE(NULLIF(p.asset_id, ''), p.id) IN (\(placeholders))
-                  AND \(PhotoVisibility.visiblePredicate())
-                ORDER BY p.rowid
-              """).query([.text(sessionId)] + chunk.map { .text($0) })
-            rows.append(contentsOf: try chunkRows.map { try PhotoPageRow(row: $0) })
+    /// 仅在排序或筛选用到时关联辅助表。sort 为 nil 表示计数或全选，只看代表行。
+    private func assetSource(
+        sessionId: String, scope: CullingScope, filter: CullingPageFilter,
+        similarity: CullingSimilarityScope?, sort: CullingSort? = nil
+    ) -> (sql: String, params: [DBValue?])? {
+        var sql = "FROM photos p"
+        var params: [DBValue?] = []
+        if sort?.keyKind == .date || sort == .ratingDesc ||
+            (scope == .filtered && (filter.ratings?.isEmpty == false || filter.colorLabels?.isEmpty == false)) {
+            sql += " LEFT JOIN photo_metadata_cache c ON c.photo_id = p.id"
         }
-        return rows
+        if scope == .filtered && (filter.unreviewedOnly == true || filter.decisions?.isEmpty == false) {
+            sql += " LEFT JOIN culling_decisions d ON d.session_id = p.session_id AND d.photo_id = p.id"
+        }
+        if sort == .triageConfidenceAsc {
+            sql += " LEFT JOIN triage_suggestions t ON t.photo_id = p.id AND t.session_id = p.session_id"
+            if let fingerprint = filter.triageFingerprint, let version = filter.triagePolicyVersion {
+                sql += " AND t.input_fingerprint = ? AND t.policy_version = ?"
+                params = [.text(fingerprint), .text(version)]
+            }
+        }
+
+        sql += " WHERE p.session_id = ? AND \(PhotoVisibility.visiblePredicate())"
+        params.append(.text(sessionId))
+        switch scope {
+        case .all:
+            // 全量排序在所有可见变体上求 MIN/MAX，跨页选择仍只取代表行。
+            if sort != nil { return (sql, params) }
+        case .filtered:
+            let clause = filteredWhere(sessionId: sessionId, filter: filter)
+            if !clause.sql.isEmpty { sql += " AND \(clause.sql)" }
+            params += clause.params
+        case .similarityGroup:
+            guard let similarity else { return nil }
+            let clause = similarityClause(sessionId: sessionId, scope: similarity)
+            sql += " AND \(clause.sql)"
+            params += clause.params
+        }
+        return (sql + " AND " + preferredRowPredicate(), params)
     }
 
     /// TS: preferredRowPredicate —— 每个资产组限定到首选行（规则来自 PhotoRepo，
@@ -337,10 +286,8 @@ public final class CullingAssetPageQuery {
         sessionId: String,
         filter: CullingPageFilter
     ) -> (sql: String, params: [DBValue?]) {
-        var clauses: [String] = [
-            "p.session_id = ?", PhotoVisibility.visiblePredicate(),
-        ]
-        var params: [DBValue?] = [.text(sessionId)]
+        var clauses: [String] = []
+        var params: [DBValue?] = []
         if filter.unreviewedOnly == true {
             clauses.append("COALESCE(d.decision, 'pending') = 'pending'")
         }
@@ -412,21 +359,13 @@ public final class CullingAssetPageQuery {
                   SELECT 1 FROM triage_suggestions t2
                   WHERE t2.session_id = p.session_id AND t2.photo_id = p.id
                     AND t2.verdict IN (\(placeholders))\(gateClause)
-                    AND NOT EXISTS (
-                      SELECT 1 FROM culling_decisions d
-                      JOIN photos p2 ON p2.id = d.photo_id
-                      WHERE d.session_id = t2.session_id
-                        AND d.decision_source IN \(CullingDecisionSource.humanDecisionSQLList)
-                        AND d.decision <> 'pending'
-                        AND COALESCE(NULLIF(p2.asset_id, ''), p2.id)
-                            = COALESCE(NULLIF(p.asset_id, ''), p.id)
-                    )
                 )
+                AND COALESCE(NULLIF(p.asset_id, ''), p.id) NOT IN (\(TriageRepo.humanDecidedAssetIdsSQL))
                 """)
             params.append(contentsOf: verdicts.map { .text($0) })
             params.append(contentsOf: gateParams)
+            params.append(.text(sessionId))
         }
-        clauses.append(preferredRowPredicate())
         return (clauses.joined(separator: " AND "), params)
     }
 

@@ -13,18 +13,15 @@ case "$TARGET" in
     *) echo "check-warnings: 未知目标 ${TARGET}（core|app|all）" >&2; exit 2 ;;
 esac
 
-if [ "$TARGET" = "core" ] || [ "$TARGET" = "all" ]; then
-    echo "== gather-core：Sources -warnings-as-errors"
-    swift build --package-path desktop/native/gather-core --disable-sandbox \
-        -Xswiftc -warnings-as-errors \
-        --explicit-target-dependency-import-check error
-fi
-
-if [ "$TARGET" = "app" ] || [ "$TARGET" = "all" ]; then
-    echo "== gather-app：Sources -warnings-as-errors"
-    swift build --package-path desktop/native/gather-app --disable-sandbox \
-        -Xswiftc -warnings-as-errors \
-        --explicit-target-dependency-import-check error
-fi
+# 两个 Package.swift 对非测试 target 启用 .treatAllWarnings(as: .error)。
+# CI 的 swift test 也设置同一环境变量，生成相同的 Sources 构建计划。
+export GATHER_STRICT_SOURCES=1
+for package in core app; do
+    if [ "$TARGET" = "$package" ] || [ "$TARGET" = all ]; then
+        echo "== gather-${package}：Sources -warnings-as-errors"
+        swift build --package-path "desktop/native/gather-$package" --disable-sandbox \
+            --explicit-target-dependency-import-check error
+    fi
+done
 
 echo "check-warnings: PASS"

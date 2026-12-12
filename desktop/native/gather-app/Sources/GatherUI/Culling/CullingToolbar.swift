@@ -126,11 +126,11 @@ struct CullingToolbar: View {
 
     @ViewBuilder
     private var filterChip: some View {
-        if viewModel.activeFilterCount > 0 {
+        if viewModel.visibleFilterCount > 0 {
             Button {
                 Task { await viewModel.resetFilters() }
             } label: {
-                Text(l10n.format("筛选 %lld", viewModel.activeFilterCount))
+                Text(l10n.format("筛选 %lld", viewModel.visibleFilterCount))
                     .font(GatherFont.label)
                     .padding([.horizontal], GatherMetrics.Space.s)
                     .padding([.vertical], GatherMetrics.Space.xxs)
@@ -138,6 +138,7 @@ struct CullingToolbar: View {
             }
             .buttonStyle(.plain)
             .help(l10n("点击清除筛选"))
+            .accessibilityHint(l10n("点击清除筛选"))
         }
     }
 

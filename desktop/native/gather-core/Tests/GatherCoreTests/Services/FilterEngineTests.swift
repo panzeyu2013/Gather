@@ -301,11 +301,6 @@ struct FilterEngineTests {
         #expect(PhotoAssets.rawExtensions == AssetRepo.rawExtensions)
         #expect(AssetRepo.rawExtensions.contains(".x3f"))
         #expect(AssetRepo.rawExtensions.contains(".iiq"))
-        #expect(PhotoRepo.rawVariantSQL(alias: "q").contains("LIKE '%.x3f'"))
-        // 片段整体带括号：嵌入 AND/OR 复合表达式时优先级仍正确。
-        #expect(PhotoRepo.rawVariantSQL(alias: "q").hasPrefix("("))
-        #expect(PhotoRepo.rawVariantSQL(alias: "q").hasSuffix(")"))
-
         let harness = try makeHarness()
         let db = harness.db
         let now = "2026-07-30T10:00:00.000Z"

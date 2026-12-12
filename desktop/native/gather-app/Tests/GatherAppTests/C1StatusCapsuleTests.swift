@@ -118,18 +118,22 @@ struct C1StatusCapsuleTests {
     @Test("async 刷新乱序：迟到的旧响应不得覆盖较新的状态")
     func staleRefreshDoesNotOverwriteNewer() async {
         let api = B8CullingAPIStub()
-        api.syncStatusResults = [
-            CullingSyncStatus(summary: b8SyncSummary(synced: 1)),
-            CullingSyncStatus(summary: b8SyncSummary(synced: 2)),
-        ]
-        // 第一次调用慢 120ms，第二次立即返回：第二次先落地，第一次迟到。
-        api.syncStatusDelays = [.milliseconds(120), .zero]
+        let gate = AsyncGate()
+        api.syncStatusResult = CullingSyncStatus(summary: b8SyncSummary(synced: 1))
+        api.syncStatusGate = gate
         let service = makeService(api)
 
         let first = Task { await service.refresh(sessionId: "s1") }
-        // 条件等待：第一次 refresh 必须已经发出请求（stub 记录调用），再发起第二次。
-        #expect(await waitUntilAsync { api.syncStatusCalls.count == 1 }, "第一次 refresh 必须先发出请求")
-        await service.refresh(sessionId: "s1")
+        #expect(await waitUntilAsync { gate.waitingCount == 1 }, "第一次刷新必须已经挂起")
+        #expect(api.syncStatusCalls == ["s1"])
+
+        // 第一份响应已被替身快照，先让第二份响应生效，再放行旧响应。
+        api.syncStatusGate = nil
+        api.syncStatusResult = CullingSyncStatus(summary: b8SyncSummary(synced: 2))
+        let second = Task { await service.refresh(sessionId: "s1") }
+        #expect(await waitUntilAsync { service.statuses["s1"]?.syncStatus?.synced == 2 })
+        gate.release()
+        await second.value
         await first.value
 
         #expect(api.syncStatusCalls.count == 2)

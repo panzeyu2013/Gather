@@ -13,12 +13,14 @@
 
 import Foundation
 import Testing
+import GatherTestSupport
 @testable import GatherDelivery
 @testable import GatherPersistence
 @testable import GatherProtocol
 
 struct DeliveryFilePhaseTests {
     private func makeFixture(
+        fileLock: XMPFileLock = XMPFileLock(),
         fingerprint: @escaping DeliveryFingerprintProvider = { _ in "fp-base" }
     ) throws -> (
         db: DBConnection,
@@ -42,7 +44,7 @@ struct DeliveryFilePhaseTests {
         let phase = DeliveryFilePhase(
             deliveryRepo: repo,
             files: port,
-            fileLock: XMPFileLock(),
+            fileLock: fileLock,
             fingerprint: fingerprint
         )
         return (
@@ -286,23 +288,27 @@ struct DeliveryFilePhaseTests {
     }
 
     @Test func concurrentPhasesOnSamePathAreSerializedByFileLock() async throws {
-        let fixture = try makeFixture()
+        let fileLock = XMPFileLock()
+        let fixture = try makeFixture(fileLock: fileLock)
         defer { fixture.db.close() }
-        let probe = DeliveryTestConcurrencyProbe()
-        fixture.port.onRestore = {
-            probe.begin()
-            Thread.sleep(forTimeInterval: 0.02)
-            probe.end()
-        }
+        let gate = AsyncGate()
+        fixture.port.onRestore = { await gate.wait() }
+        let path = fixture.row.xmpPath
 
-        async let first = fixture.phase.run(
-            xmpPath: fixture.row.xmpPath, payload: fixture.payload)
-        async let second = fixture.phase.run(
-            xmpPath: fixture.row.xmpPath, payload: fixture.payload)
+        async let first = fixture.phase.run(xmpPath: path, payload: fixture.payload)
+        #expect(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
+        async let second = fixture.phase.run(xmpPath: path, payload: fixture.payload)
+        // 第二路确实已到达同一路径的锁，且尚未进入 restore。
+        #expect(await waitUntilConditionAsync(interval: 0.001) {
+            await fileLock.waiterCount(path: path) == 1
+        })
+        #expect(gate.waitingCount == 1)
+        gate.release()
+
         let outcomes = await [first, second]
-
         #expect(outcomes == [.completed, .completed])
-        #expect(probe.maximum == 1, "同一 xmpPath 的文件阶段必须串行")
         #expect(fixture.port.restoreCallCount == 2)
+        #expect(await fileLock.waiterCount(path: path) == 0)
+        #expect(!(await fileLock.isActive(path: path)))
     }
 }

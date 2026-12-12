@@ -85,7 +85,7 @@ extension LibraryView {
             .buttonStyle(.plain)
             .help(l10n("清除筛选"))
             .accessibilityLabel(l10n("清除筛选"))
-            .disabled(viewModel.activeFilterCount == 0)
+            .disabled(!viewModel.hasActiveFilters)
 
             Button {
                 Task {
@@ -102,7 +102,7 @@ extension LibraryView {
             .buttonStyle(.plain)
             .help(l10n("刷新"))
             .accessibilityLabel(l10n("刷新"))
-            .disabled(viewModel.phase == .loading)
+            .disabled(viewModel.isFetching || viewModel.phase == .loading)
         }
     }
 
@@ -138,7 +138,7 @@ extension LibraryView {
                     )
                 }
             }
-            .task(id: viewModel.criteriaKey) {
+            .task(id: viewModel.facetRevision) {
                 await viewModel.refreshFacets()
             }
             .padding(.horizontal, GatherMetrics.Space.m)

@@ -15,13 +15,11 @@
 
 import Foundation
 import Testing
+import GatherTestSupport
 @testable import GatherProtocol
 @testable import GatherPersistence
-@testable import GatherAnalysis
 @testable import GatherApplication
 @testable import GatherDelivery
-
-// MARK: - 假件
 
 // MARK: - 夹具
 
@@ -38,24 +36,13 @@ private struct MutationFixture {
     let writeback: WritebackService
 
     init() throws {
-        let db = try DBConnection(path: ":memory:")
-        try db.exec(SchemaCurrent.createSQL)
+        let db = try makeVersionedTestDB()
         let sessionId = "s-2b2"
         let photoId = "p-2b2"
-        _ = try db.prepare("""
-            INSERT INTO sessions (id, name, status, created_at, updated_at)
-            VALUES (?, '', 'draft', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
-            """).run([.text(sessionId)])
-
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("gather-2b2-mutation-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let photoPath = root.appendingPathComponent("IMG_1.jpg").path
-        try Data("photo".utf8).write(to: URL(fileURLWithPath: photoPath))
-        _ = try db.prepare("""
-            INSERT INTO photos (id, session_id, filepath, filename, created_at, updated_at)
-            VALUES (?, ?, ?, 'IMG_1.jpg', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
-            """).run([.text(photoId), .text(sessionId), .text(photoPath)])
+        try insertSession(db, sessionId)
+        let root = URL(fileURLWithPath: try makeTempDir(prefix: "gather-2b2-mutation"), isDirectory: true)
+        let photoPath = try writeTempFile(in: root.path, name: "IMG_1.jpg", content: Data("photo".utf8))
+        try insertPhoto(db, id: photoId, sessionId: sessionId, filepath: photoPath)
 
         let xmp = RecordingXMPProvider(writeMode: .ignore)
         let deliveryRepo = DeliveryRepo(connection: db)
@@ -92,8 +79,7 @@ private struct MutationFixture {
     }
 
     func count(_ table: String) throws -> Int {
-        guard let row = try db.prepare("SELECT COUNT(*) FROM \(table)").get([]) else { return 0 }
-        return Int(row[0].intValue ?? 0)
+        try rowCount(db, "SELECT COUNT(*) FROM \(table)")
     }
 }
 
@@ -307,7 +293,7 @@ struct MetadataMutationServiceTests {
             sessionId: fixture.sessionId, photoId: fixture.photoId,
             added: [], removed: ["X"], owned: [:])
 
-        var item = try #require(try fixture.item())
+        let item = try #require(try fixture.item())
         #expect(item.keywordList == ["base"])
         let added = item.attributes["keywords_added"]?.arrayElements?.compactMap(\.stringValue) ?? []
         let removed = item.attributes["keywords_remove"]?.arrayElements?.compactMap(\.stringValue) ?? []
@@ -511,9 +497,8 @@ struct MetadataMutationServiceTests {
 struct KeywordSuggestionTests {
     @Test("会话内关键词/相机建议；1 个汉字也可命中")
     func suggestsKeywordsAndCameraInSession() throws {
-        let db = try DBConnection(path: ":memory:")
+        let db = try makeVersionedTestDB()
         defer { db.close() }
-        try db.exec(SchemaCurrent.createSQL)
         _ = try db.prepare("""
             INSERT INTO sessions (id, name, status, created_at, updated_at)
             VALUES ('s', '', 'draft', 't', 't')

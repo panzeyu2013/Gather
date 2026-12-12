@@ -1,44 +1,40 @@
 // desktop/native/gather-app/Sources/GatherUI/Library/LibraryViewModel+Filter.swift
-// Cut 4 / 4c-2j：从 LibraryViewModel.swift 移出筛选提交（原 588-658 行）。
-// 纯搬移：四字段 300ms 防抖、criteriaKey 比较（会话筛选并入键）、页码归零、
-// 在途响应作废与两个可见计数逐字未动。
 import Foundation
 import GatherProtocol
 
 extension LibraryViewModel {
-
-    // MARK: 筛选提交（TS useDebouncedValue + criteriaKey 联动）
-
-    /// 任一筛选字段变更后调用：四个自由文本字段 300ms 防抖，其余立即提交。
-    /// 提交后 criteriaKey 变化 → 页码归零并重新取数（TS useEffect setPage(0)）。
+    /// 自由文本和规则编辑器防抖，其余字段立即提交。
     public func onFilterChanged() {
-        // 规则编辑器也是自由输入：逐键提交会在单连接上堆积 page+facet+count。
+        // 手动输入人物时解除此前选中的精确姓名，否则文本条件会被忽略。
+        if !filter.personFacet.isEmpty, filter.person != committed.person,
+           !filter.person.trimmingCharacters(in: .whitespaces).isEmpty {
+            filter.personFacet = ""
+        }
+        debounceTask?.cancel()
         let debouncedTouched = LibraryFilterState.debouncedFields.contains {
             filter[keyPath: $0] != committed[keyPath: $0]
         } || filter.rules != committed.rules
         if debouncedTouched {
-            debounceTask?.cancel()
             debounceTask = Task { [weak self] in
                 try? await Task.sleep(for: self?.debounceDelay ?? .milliseconds(300))
                 guard !Task.isCancelled else { return }
                 self?.commitFilter()
             }
         } else {
-            debounceTask?.cancel()
             commitFilter()
         }
     }
 
     /// 会话筛选变更（TS select onChange → 立即生效 + 页码归零）。
     public func onSessionFilterChanged() {
-        commitFilter()
+        onSessionFilterChanged(folderRoot: nil)
     }
 
     public func clearFilters() {
         filter = LibraryFilterState()
         sessionFilter = ""
         debounceTask?.cancel()
-        commitFilter()
+        commitFilter(exitAlbum: true)
     }
 
     // MARK: - 物理文件夹树（Wave5 batch4 / task-18，F1）
@@ -55,16 +51,13 @@ extension LibraryViewModel {
     public func toggleDirectoryFilter(_ path: String) {
         let normalized = DirectoryFilterRule.normalizedPath(path)
         guard !normalized.isEmpty else { return }
-        // 智能相册会绕过 filters（fetchPage 走 albumPhotos）：目录导航必须退出
-        // 相册视图，否则点击目录后网格"看起来没反应"。
-        selectedAlbumId = nil
         if DirectoryFilterRule.isSelected(path: normalized, filterPrefix: filter.directory) {
             filter.directory = ""
         } else {
             filter.directory = DirectoryFilterRule.prefix(for: normalized)
         }
         debounceTask?.cancel()
-        commitFilter()
+        commitFilter(exitAlbum: true)
     }
 
     /// 清除目录筛选（面包屑的 xmark / 状态条出口）。
@@ -85,51 +78,45 @@ extension LibraryViewModel {
                 filter.directory = ""
             }
         }
-        commitFilter()
+        // 相册接口无法应用工作区范围，显式切换工作区时回到按条件查询。
+        debounceTask?.cancel()
+        commitFilter(exitAlbum: true)
     }
 
-    /// TS: activeFilterCount / advancedFilterCount（trim 后非空的字段数）。
-    /// P1 / C：facet 五维与规则编辑器也是"筛选生效"，漏计会让工具栏的
-    /// 「清除筛选」在只有 facet 时被 .disabled（LibraryView+Filters），空态也会误判成空库。
+    /// 会话和相册不计入高级筛选数字，但无结果时仍需保留清除入口。
+    var hasActiveFilters: Bool {
+        !sessionFilter.isEmpty || selectedAlbumId != nil || activeFilterCount > 0
+    }
+
     public var activeFilterCount: Int {
-        let values: [String] = [
-            filter.search, filter.rating, filter.label, filter.status,
-            filter.keyword, filter.directory, filter.volume, filter.person,
-            filter.duplicates, filter.recentDays,
-            filter.camera, filter.lens, filter.iso, filter.year,
-        ]
-        return values.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.count
-            + (filter.rules.conditions.isEmpty ? 0 : 1)
+        countValues([filter.search, filter.rating, filter.label, filter.status]) + advancedFilterCount
     }
 
     public var advancedFilterCount: Int {
-        let values: [String] = [
-            filter.keyword, filter.directory, filter.volume, filter.person,
-            filter.duplicates, filter.recentDays,
+        countValues([
+            filter.keyword, filter.directory, filter.volume, filter.person, filter.personFacet,
+            filter.duplicates, filter.recentDays, filter.scene,
             filter.camera, filter.lens, filter.iso, filter.year,
-        ]
-        return values.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.count
-            + (filter.rules.conditions.isEmpty ? 0 : 1)
+        ]) + (filter.rules.conditions.isEmpty ? 0 : 1)
     }
 
-    private func commitFilter() {
-        let newKey = Self.criteriaKey(filter: filter, sessionFilter: sessionFilter)
-        committed = filter
-        guard newKey != criteriaKey else { return }
-        criteriaKey = newKey
-        page = 0
-        // D06：查询条件变化 → 在途响应作废（相册切换/事件刷新同理）。
-        fetchGeneration += 1
-        fetchTask?.cancel()
-        fetchTask = Task { [weak self] in
-            await self?.fetchPage(0, isFirst: true)
-        }
+    private func countValues(_ values: [String]) -> Int {
+        values.count { !$0.isEmpty && !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     }
 
-    /// TS: criteriaKey = JSON.stringify(criteria)（会话筛选并入键，保证页码归零）。
-    static func criteriaKey(filter: LibraryFilterState, sessionFilter: String) -> String {
+    private func commitFilter(exitAlbum: Bool = false) {
+        let leavingAlbum = exitAlbum && selectedAlbumId != nil
+        let sessionID = sessionFilter.isEmpty ? nil : sessionFilter
+        guard leavingAlbum || filter != committed || sessionID != committedSessionID else { return }
         let criteria = buildLibraryCriteria(filter)
-        let encoded = (try? JSONEncoder().encode(criteria)) ?? Data()
-        return "\(sessionFilter)|\(String(data: encoded, encoding: .utf8) ?? "")"
+        committed = filter
+        guard leavingAlbum || criteria != committedCriteria || sessionID != committedSessionID else { return }
+        committedCriteria = criteria
+        committedSessionID = sessionID
+        // 编辑智能相册规则时只更新草稿，保存后才需要重新查询相册。
+        if leavingAlbum { selectedAlbumId = nil }
+        guard selectedAlbumId == nil else { return }
+        page = 0
+        requestPage(0, refreshFacets: true)
     }
 }

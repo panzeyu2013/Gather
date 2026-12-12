@@ -305,9 +305,19 @@ struct PhotoRepoTests {
             ORDER BY \(PhotoRepo.preferredRowOrderSQL(alias: "p")) LIMIT 1
         """).get()?[0].textValue
         #expect(jpegPicked == "p1")
+    }
 
-        // 单一真相源：别名可换，判定规则内联在同一函数里。
-        #expect(PhotoRepo.rawVariantSQL(alias: "q").contains("LOWER(q.filename)"))
-        #expect(PhotoRepo.preferredRowOrderSQL(alias: "q").hasSuffix("DESC, q.rowid"))
+    @Test("RAW 判定覆盖全部后缀，大小写无关且必须在文件名末尾")
+    func rawSuffixes() throws {
+        let db = try DBConnection(path: ":memory:")
+        let predicate = PhotoRepo.rawVariantSQL(alias: "q")
+        let check = try db.prepare("SELECT \(predicate) FROM (SELECT ? AS filename) q")
+        for ext in PhotoFileTypes.sortedRawExtensions {
+            let path = "照片.01" + ext.uppercased()
+            #expect(try check.get([.text(path)])?[0].intValue == 1, "\(path)")
+        }
+        for name in ["", "nef", "xnef", "x.NEF.jpg", "x.nef ", "x.DNGx", "x.HEIC"] {
+            #expect(try check.get([.text(name)])?[0].intValue == 0, "\(name)")
+        }
     }
 }

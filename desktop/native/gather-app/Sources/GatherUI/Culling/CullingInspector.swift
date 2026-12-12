@@ -664,18 +664,17 @@ struct CullingInspector: View {
                         .confirmationDialog(
                             l10n("保留最佳帧、淘汰其余？"),
                             isPresented: $showNavigationGroupDecisionConfirm,
-                            titleVisibility: .visible
-                        ) {
+                            titleVisibility: .visible,
+                            presenting: pendingNavigationGroupDecision
+                        ) { decision in
                             Button(
                                 l10n.format(
-                                    "保留「%@」并淘汰 %lld 张",
-                                    plan.keepFilename,
-                                    Int64(plan.rejectPhotoIds.count)),
+                                    "保留「%@」，最多淘汰 %lld 张",
+                                    decision.keepFilename,
+                                    Int64(decision.rejectPhotoIds.count)),
                                 role: .destructive
                             ) {
-                                let decision = pendingNavigationGroupDecision
                                 pendingNavigationGroupDecision = nil
-                                guard let decision else { return }
                                 Task {
                                     await viewModel.performNavigationGroupDecision(
                                         Confirmed(decision, source: .userDialog))
@@ -684,11 +683,11 @@ struct CullingInspector: View {
                             Button(l10n("取消"), role: .cancel) {
                                 pendingNavigationGroupDecision = nil
                             }
-                        } message: {
+                        } message: { decision in
                             Text(l10n.format(
-                                "组内 %lld 张，其中 %lld 张不在当前页；会被一起淘汰（只写决策、不删文件，可撤销）。",
-                                Int64(plan.totalCount),
-                                Int64(plan.totalCount - plan.visibleCount)))
+                                "组内 %lld 张，其中 %lld 张不在当前页。最佳帧及其关联变体会一起保留。操作可撤销，不会删除文件。",
+                                Int64(decision.totalCount),
+                                Int64(decision.totalCount - decision.visibleCount)))
                         }
                     }
                 }

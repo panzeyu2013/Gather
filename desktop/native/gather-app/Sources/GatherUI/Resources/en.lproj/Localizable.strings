@@ -2715,7 +2715,7 @@
 "人物：%@" = "Person: %@";
 "人物：%@ · %lld 项筛选" = "Person: %@ · %lld filters";
 "人物：%@（已加载 %lld 张内）" = "Person: %@ (within %lld loaded photos)";
-"保留「%@」并淘汰 %lld 张" = "Keep “%@” and reject %lld";
+"保留「%@」，最多淘汰 %lld 张" = "Keep “%@” and reject up to %lld";
 "保留最佳、淘汰其余" = "Keep Best, Reject the Rest";
 "保留最佳帧、淘汰其余？" = "Keep the best frame and reject the rest?";
 "全部人物" = "All People";
@@ -2729,6 +2729,7 @@
 "完成：已移动 %lld 张，跳过 %lld 张，失败 %lld 张。" = "Done: %lld moved, %lld skipped, %lld failed.";
 "完成：已重命名 %lld 张，跳过 %lld 张，失败 %lld 张。" = "Done: %lld renamed, %lld skipped, %lld failed.";
 "展开目录" = "Expand Folder";
+"未能确认最佳帧已保留，已停止淘汰" = "Could not confirm that the best frame was kept. Rejection stopped.";
 "已保留最佳帧、淘汰其余 %lld 张" = "Kept the best frame and rejected %lld others";
 "已复制目录路径" = "Folder path copied";
 "当前已加载页没有该组成员（%@ · %lld 张）；可先加载更多照片" = "This loaded page has no members of this group (%@ · %lld photos); load more photos first";
@@ -2759,7 +2760,7 @@
 "移动到此处" = "Move Here";
 "空文件夹" = "Empty folder";
 "组 %lld 张" = "Group of %lld";
-"组内 %lld 张，其中 %lld 张不在当前页；会被一起淘汰（只写决策、不删文件，可撤销）。" = "%lld photos in this group, %lld are not on this page; they will be rejected together (decisions only, no files deleted, undoable).";
+"组内 %lld 张，其中 %lld 张不在当前页。最佳帧及其关联变体会一起保留。操作可撤销，不会删除文件。" = "This group has %lld photos, including %lld outside this page. The best frame and its linked variants will be kept. You can undo this action. No files will be deleted.";
 "组内最佳帧优先；可一键保留最佳、淘汰其余" = "Best frame first within the group; keep best and reject the rest in one action";
 "组视图：%@ · %lld 张（最佳置顶）" = "Group view: %@ · %lld photos (best first)";
 "自动加序号" = "Auto-number";

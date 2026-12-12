@@ -110,6 +110,9 @@ private func emptyKeywordApplyResult() -> MetadataKeywordApplyResult {
 }
 
 struct B6bMetadataState {
+    var detail: PhotoMetadataDetail?
+    var detailGate: AsyncGate?
+    var detailCalls: [String] = []
     var conflicts: [MetadataConflict] = []
     var conflictsError: (any Error)?
     var orphans: [MetadataOrphan] = []
@@ -196,7 +199,7 @@ final class B6bMetadataAPIStub: MetadataAPI, @unchecked Sendable {
     }
 
     func diskDescriptive(_ photoId: String) async throws -> DescriptiveMetadata {
-        detail?.descriptive ?? DescriptiveMetadata()
+        self.detail?.descriptive ?? DescriptiveMetadata()
     }
 
     func applyDescriptive(
@@ -214,9 +217,12 @@ final class B6bMetadataAPIStub: MetadataAPI, @unchecked Sendable {
     func recentBatches(limit: Int) async throws -> [MetadataBatchSummary] { [] }
 
     /// P1 / IPTC：只读详情。测试默认给"空快照"，需要具体值时用 setter 注入。
-    var detail: PhotoMetadataDetail?
-
     func metadata(_ photoId: String) async throws -> PhotoMetadataDetail {
+        let (detail, gate) = box.lock.withLock {
+            box.detailCalls.append(photoId)
+            return (box.detail, box.detailGate)
+        }
+        await gate?.wait()
         if let detail { return detail }
         return PhotoMetadataDetail(
             photoId: photoId, sessionId: "", filepath: "", filename: "",

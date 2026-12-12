@@ -220,6 +220,25 @@ public final class DBConnection: @unchecked Sendable {
     /// 供数据库层内部（如 sqlite3_backup 迁移备份）访问原始句柄。
     var rawHandle: OpaquePointer? { handle }
 
+    /// 复制内存库供包内测试夹具使用。目标连接尚未发布，只需对共享源连接加锁。
+    package func inMemoryCopy() throws -> DBConnection {
+        let copy = try DBConnection(path: ":memory:")
+        try withConnectionLock {
+            guard reopenPath == ":memory:", let handle, let destination = copy.handle else {
+                throw DBError.message("复制源必须是打开的内存库")
+            }
+            guard let backup = sqlite3_backup_init(destination, "main", handle, "main") else {
+                throw DBError.message("初始化内存库副本失败：\(String(cString: sqlite3_errmsg(destination)))")
+            }
+            let step = sqlite3_backup_step(backup, -1)
+            let finish = sqlite3_backup_finish(backup)
+            guard step == SQLITE_DONE, finish == SQLITE_OK else {
+                throw DBError.message("复制内存库失败：step=\(step), finish=\(finish)")
+            }
+        }
+        return copy
+    }
+
     public var lastInsertRowid: Int64 {
         withConnectionLock {
             guard let handle else { return 0 }

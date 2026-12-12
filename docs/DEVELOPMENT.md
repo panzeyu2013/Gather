@@ -60,23 +60,40 @@ CLANG_MODULE_CACHE_PATH=/private/tmp/gather-clang-module-cache ./scripts/test.sh
 CLANG_MODULE_CACHE_PATH=/private/tmp/gather-clang-module-cache ./scripts/test.sh app
 ./scripts/test.sh all
 
+# 只跑指定套件，core 单批串行
+./scripts/test.sh core --filter 'ReadPoolTests|LoggerTests'
+./scripts/test.sh app --filter 'CullingNavigationViewTests|CullingPageRefreshTests|LibraryViewModelTests'
+
+# 测量 2 万资产的排序分页，以及已有 5 千条人工决策时的建议摘要和筛选计数
+GATHER_CULLING_PERF=1 ./scripts/test.sh core --filter CullingPagingPerfTests
+
 # 排障/串行：--no-parallel；超时与日志：TEST_TIMEOUT / TEST_LOG
 ./scripts/test.sh core --no-parallel
 TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
-# 清理 >1 天的测试临时残留（只统计加 --apply 才删）
-./scripts/test.sh --clean-temp [--apply]
+# 默认只统计中断测试留下的目录，追加 --apply 才删除
+./scripts/test.sh --clean-temp
 ```
 
-- `scripts/test.sh` 只做编排：core 中 `LoggerTests` / `TraceLoggingTests` /
-  `LogFileSinkTests` / `ReadPoolTests` 改动进程级日志或慢事务阈值，脚本自动扫描后放进
-  第二遍串行跑（`--skip-build`）；其余并行，app 也并行。`scripts/test.sh` 与 CI 共用
-  `scripts/run-swift-tests.sh` 的参数/日志/看门狗口径（拒绝本地绿、CI 红）。
-- 单例或共享状态排障用 `./scripts/test.sh <core|app> --no-parallel`（或 `TEST_SERIAL=1`），不必记两套命令。
-- **CI 与本地共用同一个测试执行器**：CI 两步只调 `scripts/run-swift-tests.sh core|app`（固定串行 +
-  `--explicit-target-dependency-import-check error` + 日志落盘 + 20 分钟看门狗 + 失败摘要）；
-  `scripts/test.sh` 复用同一套 env 口径。CI 串行的原因：macOS runner 只有 3–4 vCPU，进程内
-  并行 + 阻塞型锁会耗尽协作线程池（2026-10-29 复盘见 ci.yml Core tests 步骤注释）。gather-core /
-  gather-app 两个测试 job 并行执行（无依赖），release 依赖 gates + 两个测试 job。
+- `scripts/test.sh all` 依次运行 core 和 app，包内默认并行。core 会自动扫描改动进程级日志或
+  慢事务阈值的套件，单独放到第二批串行跑（`--skip-build`）。
+- core 指定 `--filter` 时只跑一轮串行，多个过滤条件取并集。这样即使同时选中普通套件和
+  全局状态套件，也能避免并发干扰。app 指定过滤条件后仍默认并行。
+  `--no-parallel` 或 `TEST_SERIAL=1` 让每个包单批串行执行。`--num-workers` 只传给并行批。
+  在 Linux 或 macOS 上运行 `./scripts/validation/test-runner.py` 可自测分批和参数，无需 Swift。
+- SQL 行为测试通过 `makeTestDB()` 获取独立的内存库。每个进程只为模板执行一次空库 DDL，
+  每次调用通过 SQLite 备份接口复制模板，`user_version` 保持为 0。
+  需要已写入当前版本号的内存库时，使用 `makeVersionedTestDB()`。
+  验证建库、版本和持久化行为时仍应走真实的数据库打开流程。
+- 文件夹具使用 `makeTempDir()`，各用例有自己的子目录，进程退出时清理本进程的根目录。
+  `--clean-temp --apply` 只回收归当前用户所有、带有效归属标记、超过 24 小时且进程已退出的目录。
+  未标记的旧目录以及指定的日志、事件流路径都会保留。
+- 本地与 CI 共用 `scripts/run-swift-tests.sh` 的批次执行逻辑。`TEST_TIMEOUT` 为每批的正整数秒数。
+  指定 `TEST_LOG` 时首批覆盖旧日志，同一轮后续批次追加到同一文件。
+  CI 每批限时 20 分钟，失败时打印摘要。两个包的 CI 作业并行，包内串行，以避免阻塞型锁耗尽
+  小型 macOS runner 的协作线程池。
+- CI 的编译检查与测试都设置 `GATHER_STRICT_SOURCES=1`，让 SwiftPM 复用生产模块的编译结果。
+  非测试目标的警告会导致构建失败，测试目标按默认级别报告警告。本地可用
+  `./scripts/check-warnings.sh all` 单独验证。
 - 默认套件只验证正确性；CoreML/Vision/真实照片与质量基线是手动 opt-in：
   `GATHER_MODEL_TESTS=1`、`GATHER_FACE_FIXTURE`、`GATHER_TEST_MATRIX_STEPS=200`；
   benchmark 用 `gather-core-benchmarks --quality/--margin/--smoke/--incremental`
@@ -239,6 +256,12 @@ GatherApplication（服务编排；交付在 GatherDelivery）
   `WorkspaceVisibilityTests` 的注册表用例兜住。视图构造与标题仍是穷尽 switch。
 - 工作区状态由 `SessionStore`/`SessionWorkspace` 持有（每会话一套 + LRU），入口意图经
   `WorkspaceIntent` 取用即清。
+- 挑片工作台由各自的 `CullingViewModel` 持有原始分页数据。人物和导航组只筛选已加载的照片，
+  `displayPage` 同步更新可见照片、选择集和当前照片。启用本地筛选时，⌘A 只选中可见结果。
+  导航组按文件列出成员，挑片按逻辑资产写入。保留最佳帧后，先排除服务端确认保留的全部变体，
+  再提交淘汰操作。两步各自可撤销，第二步失败时第一步仍生效。
+- 图库通过 `LibraryViewModel.requestPage` 统一处理翻页、筛选与事件刷新。用户发起操作时确定
+  请求顺序，旧响应不能覆盖新结果。工作区范围、智能相册和普通筛选都参与空结果判断。
 - Jobs、Settings、Face Keywording、Duplicates、Culling、Export、Control Center 均为
   SwiftUI 原生页面。
 

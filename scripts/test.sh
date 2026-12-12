@@ -2,11 +2,12 @@
 # 统一测试入口（本地与 CI 同口径；CI 单包走 scripts/run-swift-tests.sh）。
 # 分层：core 多数用例 hermetic 并行；Logger/TraceLogging/LogFileSink/ReadPool
 # 改进程级 GatherLogger/慢事务阈值，自动扫描后单独串行第二遍（--skip-build 复用）。
-# app 并行稳定（2026-10-29 SIGSEGV 已修）；CI 固定串行 + 1200s 看门狗。
+# core 指定 --filter 或 --no-parallel 时与 CI 一样只跑一轮串行。app 默认并行。
 # TEST_TIMEOUT/TEST_LOG 有值时本地也走同款 perl alarm + 日志 + 失败摘要。
 #
 # >>> usage
 #   ./scripts/test.sh core|app|all [额外 swift test 参数]
+#   ./scripts/test.sh core --filter ReadPoolTests   # 指定范围只跑一轮串行
 #   ./scripts/test.sh --clean-temp [--apply]   # 统计/清理 >1 天测试残留
 #   SWIFT_TEST_FLAGS="--disable-sandbox" ./scripts/test.sh core
 #   TEST_TIMEOUT=1200 TEST_LOG=/tmp/g.log ./scripts/test.sh --no-parallel app
@@ -33,50 +34,84 @@ usage() {
         | sed -e '1d' -e '$d' -e 's/^# //' -e 's/^#$//'
 }
 
-# --clean-temp：统计/清理两个 temp root 里 >1 天的 Gather 残留（原
-# scripts/clean-test-temp.sh 已并入，T11）。只统计除非 --apply；gather-models-*
-# 是历史下载器残留（ModelInstaller 已于 2026-11-23 删除，仅保留清理规则），不动；CoreML 不认 $TMPDIR，
-# 始终写 DARWIN_USER_TEMP_DIR，所以两个 root 都要看。
-clean_temp_summary() {
-    local label="$1" root="$2" count size
-    if [ ! -d "$root" ]; then
-        echo "  $label: 0 项 / 0 MB"
-        return 0
-    fi
-    count="$(find "$root" -maxdepth 1 \( -name 'gather-*' -o -name 'SFace_*' \) \
-        ! -name 'gather-models-*' 2>/dev/null | wc -l | tr -d ' ')"
-    if [ "$count" -eq 0 ]; then
-        echo "  $label: 0 项 / 0 MB"
-        return 0
-    fi
-    size="$(find "$root" -maxdepth 1 \( -name 'gather-*' -o -name 'SFace_*' \) \
-        ! -name 'gather-models-*' -print0 2>/dev/null \
-        | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END {printf "%.1f", s/1024}')"
-    echo "  $label: ${count} 项 / ${size:-0} MB"
-}
-
+# 只回收 TempHygiene 创建、且所属进程已经退出的整轮测试目录。
+# 旧的无标记目录、日志、模型缓存及其它同名前缀的用户文件一律保留。
 clean_temp() {
-    local tmp_root darwin_tmp root
-    tmp_root="${TMPDIR:-/tmp}"
-    darwin_tmp="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo "$tmp_root")"
-    echo "临时目录残留统计（仅统计，未删除）："
-    clean_temp_summary "TMPDIR   ($tmp_root)" "$tmp_root"
-    clean_temp_summary "CoreML   ($darwin_tmp)" "$darwin_tmp"
-    if [ "$APPLY" != "1" ]; then
-        echo
-        echo "确认无误后执行：$0 --clean-temp --apply   （只删 1 天前的条目）"
-        return 0
-    fi
-    for root in "$tmp_root" "$darwin_tmp"; do
-        [ -d "$root" ] || continue
-        find "$root" -maxdepth 1 -mtime +1 \( -name 'gather-*' -o -name 'SFace_*' \) \
-            ! -name 'gather-models-*' -print0 2>/dev/null \
-            | xargs -0 rm -rf 2>/dev/null || true
-    done
-    echo
-    echo "已删除 1 天前的残留。剩余："
-    clean_temp_summary "TMPDIR   ($tmp_root)" "$tmp_root"
-    clean_temp_summary "CoreML   ($darwin_tmp)" "$darwin_tmp"
+    python3 - "$APPLY" "${TMPDIR:-/tmp}" "$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)" <<'PY_CLEAN'
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import time
+
+apply = sys.argv[1] == "1"
+cutoff = time.time() - 86400
+name = re.compile(r"gather-repo-tests-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+
+
+def output_ids(value):
+    # 保留日志路径经过的每个目录，包括中途再次指向目录外的符号链接。
+    pending = list(reversed((Path.cwd() / value).parts))
+    node = Path("/")
+    links = 0
+    while pending:
+        part = pending.pop()
+        node = node.parent if part == ".." else node / part
+        try:
+            info = node.lstat()
+        except FileNotFoundError:
+            continue
+        yield (info.st_dev, info.st_ino)
+        if stat.S_ISLNK(info.st_mode):
+            links += 1
+            if links > 40:
+                raise SystemExit(f"无法核实输出路径 {value}，已停止清理")
+            pending.extend(reversed(Path(os.readlink(node)).parts))
+            node = node.parent
+
+
+protected = {item for key in ("TEST_LOG", "TEST_EVENT_STREAM") if os.environ.get(key)
+             for item in output_ids(os.environ[key])}
+
+
+def abandoned(path):
+    if not name.fullmatch(path.name):
+        return False
+    marker = path / ".gather-temp-owner"
+    try:
+        folder = path.lstat()
+        if (folder.st_dev, folder.st_ino) in protected:
+            return False
+        if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid() or folder.st_mtime >= cutoff:
+            return False
+        owner = marker.lstat()
+        if not stat.S_ISREG(owner.st_mode) or owner.st_uid != os.getuid() or owner.st_mtime >= cutoff:
+            return False
+        if owner.st_size > 11:
+            return False
+        pid = marker.read_bytes()
+        if not re.fullmatch(rb"[1-9][0-9]{0,9}\n", pid):
+            return False
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        pass  # 归属无法核实，保留。
+    return False
+
+
+for root in sorted({Path(p).resolve() for p in sys.argv[2:] if p}):
+    if root.is_dir():
+        count = 0
+        for path in root.iterdir():
+            if abandoned(path):
+                if apply:
+                    shutil.rmtree(path)
+                count += 1
+        print(f"{root}  {count} 个超过 24 小时的中断测试目录（{'已删除' if apply else '未删除'}）")
+PY_CLEAN
 }
 
 # 参数面：前置开关（--no-parallel / --clean-temp [--apply] / -h），首个非开关参数
@@ -112,131 +147,91 @@ if [ "$CLEAN_TEMP" = 1 ]; then
     exit 0
 fi
 
-# 进程级兜底（2026-10-30）：TempHygiene(atexit) 覆盖不到 SIGKILL / Ctrl-C，且个别
-# 跨进程 rendezvous（gather-replay-*.lock）不保证删。这里用「运行开始标记 + mtime」
-# 在退出时清掉本次运行新增的临时条目；gather-models-* 是已删除下载器的历史残留。
-TEST_TEMP_MARK="$(mktemp "${TMPDIR:-/tmp}/.gather-test-run.XXXXXX")"
-cleanup_test_temp() {
-    local root
-    for root in "${TMPDIR:-/tmp}" "$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"; do
-        [[ -n "$root" && -d "$root" ]] || continue
-        find "$root" -maxdepth 1 \( -name 'gather-*' -o -name 'SFace_*' \) \
-            -not -name 'gather-models-*' -newer "$TEST_TEMP_MARK" -print0 2>/dev/null \
-            | xargs -0 rm -rf 2>/dev/null || true
-    done
-    rm -f "$TEST_TEMP_MARK"
-}
-trap cleanup_test_temp EXIT
+# 测试临时文件由 GatherTestSupport 显式登记清理。退出时按名称或 mtime
+# 扫描共享临时目录会误删用户日志、另一路测试和其他进程的文件。
+# shellcheck source=run-swift-tests.sh
+source "$ROOT/scripts/run-swift-tests.sh"
 
-# 进程级状态的套件：只能串行，且与主批分开进程执行。
-# P3-7：不再手工维护名单——扫描 core 测试里直接触碰进程级日志/慢事务阈值的
-# 文件，按文件名生成 filter，新增同类套件自动进入串行批。
-CORE_SERIAL_FILTER="$(grep -rlE 'GatherLogger|slowTransaction' \
-    "$CORE/Tests/GatherCoreTests" --include='*.swift' 2>/dev/null \
-    | sed 's#.*/##; s#\.swift$##' | sort -u | paste -sd'|' -)"
-if [ -z "$CORE_SERIAL_FILTER" ]; then
-    echo "test.sh: FAIL 未发现进程级状态套件（GatherLogger/slowTransaction），名单推导失效" >&2
-    exit 1
-fi
-# 文件名必须真的声明同名 suite/type，否则 --filter 会静默 0 命中。
-for name in ${CORE_SERIAL_FILTER//|/ }; do
-    if ! grep -rqE "(struct|final class|class) ${name}([ :{]|$)" "$CORE/Tests/GatherCoreTests"; then
-        echo "test.sh: FAIL 串行名单 ${name} 在测试目录找不到同名类型" >&2
-        exit 1
+# 仅 core 并行主批需要分组。命中进程级状态的文件须声明同名套件，
+# 直接在该文件校验，避免为每个套件重新遍历整个测试目录。
+core_serial_filter() {
+    local files file name
+    if ! files="$(grep -rlE --include='*.swift' 'GatherLogger|slowTransaction' "$CORE/Tests/GatherCoreTests")"; then
+        echo "test.sh: FAIL 未发现进程级状态套件（GatherLogger/slowTransaction），名单推导失效" >&2
+        return 1
     fi
-done
+    while IFS= read -r file; do
+        name="${file##*/}"
+        name="${name%.swift}"
+        if ! grep -qE "(struct|class) ${name}([ :{]|$)" "$file"; then
+            echo "test.sh: FAIL 串行名单 ${name} 在 $file 找不到同名类型" >&2
+            return 1
+        fi
+        printf '%s\n' "$name"
+    done <<< "$files" | sort -u | paste -sd'|' -
+}
 
-# TEST_TIMEOUT/TEST_LOG 任一有值时，走与 scripts/run-swift-tests.sh 相同的
-# 「perl alarm 看门狗 + 输出落盘 + 失败摘要」；两者都没设时原样直跑（历史行为）。
-# TEST_LOG 给定时 core 两批共用一份日志（第二批前空行分隔），失败摘要看整份。
-TEST_LOG_STARTED=0
 run_swift_test() {
-    local log timeout
-    if [ -z "${TEST_TIMEOUT:-}" ] && [ -z "${TEST_LOG:-}" ]; then
-        "$@"
-        return 0
-    fi
-    timeout="${TEST_TIMEOUT:-1200}"
-    case "$timeout" in
-        ''|*[!0-9]*)
-            echo "test.sh: TEST_TIMEOUT 必须是正整数秒（当前 '$timeout'）" >&2
-            exit 2
-            ;;
-    esac
-    log="${TEST_LOG:-}"
-    if [ -z "$log" ]; then
-        log="$(mktemp "${TMPDIR:-/tmp}/gather-test.XXXXXX")"
-    elif [ "$TEST_LOG_STARTED" = 1 ]; then
-        printf '\n===== 下一批 =====\n' >>"$log"
-    else
-        : >"$log"
-        TEST_LOG_STARTED=1
-    fi
-    if ! perl -e 'alarm shift; exec @ARGV' "$timeout" "$@" >>"$log" 2>&1; then
-        echo "::error::tests failed or timed out（看门狗 ${timeout}s，日志：${log}）"
-        echo "=== failures ==="
-        grep -nE '✘|recorded an issue|^error:' "$log" | head -40 || true
-        echo "=== tail ==="
-        tail -120 "$log"
-        exit 1
-    fi
-    tail -20 "$log"
+    run_swift_batch "$@" ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"}
 }
 
-# macOS 自带 bash 3.2：空数组在 set -u 下展开 "${arr[@]}" 会报 unbound variable
-#（bash 3.2 的历史缺陷，CI 的 /bin/bash 正是 3.2）。只在非空时展开。
-# 目标之后的 --no-parallel 同样识别（文档示例 `test.sh core --no-parallel`），其余
-# 参数原样透传；TEST_SERIAL=1 与 --no-parallel 等价（文档兼容别名）。
+# 合并环境变量和命令行再分批。由脚本为每批设置并发参数，避免调用方
+# 的 --parallel 覆盖全局套件的串行保护。bash 3.2 + set -u 需守卫空数组。
 TARGET="${1:-all}"
 if [ "$#" -gt 0 ]; then
     shift
 fi
+set -- ${FLAGS[@]+"${FLAGS[@]}"} "$@"
 SWIFT_ARGS=()
-for arg in "$@"; do
-    case "$arg" in
+PARALLEL_ARGS=(--parallel)
+FILTERED=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
         --no-parallel) NO_PARALLEL=1 ;;
-        *) SWIFT_ARGS=("${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"}" "$arg") ;;
+        --parallel) ;;  # 已是并行批默认值
+        --num-workers)
+            if [ "$#" -lt 2 ]; then
+                echo "test.sh: --num-workers 需要参数" >&2
+                exit 2
+            fi
+            PARALLEL_ARGS+=("$1" "$2")
+            shift ;;
+        --num-workers=*) PARALLEL_ARGS+=("$1") ;;
+        --filter|--filter=*) FILTERED=1; SWIFT_ARGS+=("$1") ;;
+        *) SWIFT_ARGS+=("$1") ;;
     esac
+    shift
 done
-# --no-parallel 时主批/app 显式传 --no-parallel（与 CI 同口径）；串行批本来就是串行。
-CONCURRENCY_FLAG=(--parallel)
-if [ "$NO_PARALLEL" = 1 ]; then
-    CONCURRENCY_FLAG=(--no-parallel)
-fi
 
 run_core() {
-    if [ "$NO_PARALLEL" = 1 ]; then
-        echo "== gather-core：串行主批（--no-parallel，跳过全局状态套件）"
-    else
-        echo "== gather-core：并行主批（跳过全局状态套件）"
+    # Swift Testing 取多条 --filter 的并集。定向执行若再追加全局套件
+    # 过滤器，会重复跑选中的测试并带上无关套件。串行单批由 Swift 自行匹配。
+    if [ "$NO_PARALLEL" = 1 ] || [ "$FILTERED" = 1 ]; then
+        echo "== gather-core：串行（单批）"
+        run_swift_test "$CORE" --no-parallel
+        return
     fi
-    run_swift_test swift test --package-path "$CORE" \
-        ${CONCURRENCY_FLAG[@]+"${CONCURRENCY_FLAG[@]}"} \
-        --explicit-target-dependency-import-check error \
-        --skip "$CORE_SERIAL_FILTER" ${FLAGS[@]+"${FLAGS[@]}"} "$@"
+    local serial_filter
+    serial_filter="$(core_serial_filter)"
+    echo "== gather-core：并行主批（跳过全局状态套件）"
+    run_swift_test "$CORE" "${PARALLEL_ARGS[@]}" --skip "$serial_filter"
     echo "== gather-core：全局状态套件串行批"
-    run_swift_test swift test --package-path "$CORE" --no-parallel --skip-build \
-        --explicit-target-dependency-import-check error \
-        --filter "$CORE_SERIAL_FILTER" ${FLAGS[@]+"${FLAGS[@]}"} "$@"
+    run_swift_test "$CORE" --no-parallel --skip-build --filter "$serial_filter"
 }
 
 run_app() {
     if [ "$NO_PARALLEL" = 1 ]; then
-        echo "== gather-app：串行（--no-parallel）"
+        echo "== gather-app：串行"
+        run_swift_test "$APP" --no-parallel
     else
-        echo "== gather-app：并行（AppKit 窗口生命周期 SIGSEGV 已修复）"
+        echo "== gather-app：并行"
+        run_swift_test "$APP" "${PARALLEL_ARGS[@]}"
     fi
-    run_swift_test swift test --package-path "$APP" \
-        ${CONCURRENCY_FLAG[@]+"${CONCURRENCY_FLAG[@]}"} \
-        --explicit-target-dependency-import-check error ${FLAGS[@]+"${FLAGS[@]}"} "$@"
 }
 
 case "$TARGET" in
-    core) run_core ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} ;;
-    app) run_app ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} ;;
-    all)
-        run_core ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"}
-        run_app ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"}
-        ;;
+    core) run_core ;;
+    app) run_app ;;
+    all) run_core; run_app ;;
     *) echo "test.sh: 未知目标 ${TARGET}（core|app|all）" >&2; exit 2 ;;
 esac

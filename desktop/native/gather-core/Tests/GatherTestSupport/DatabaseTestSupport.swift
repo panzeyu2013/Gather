@@ -5,23 +5,26 @@
 // 独立 library target 的原因见 docs/module-split-map-v2.md §5.2：
 // - 普通 target，不用 @testable（对 -enable-testing 无隐性依赖）；
 // - public API 便于 gather-app 的 GatherAppTests 将来复用（package 访问级跨 package 不可用）。
-// 全部 fixture 只调用 GatherPersistence 的 public API（DBConnection / DBStatement / SchemaCurrent）。
 
 import Foundation
 import GatherPersistence
 
-/// 打开测试用内存库：**当前 schema 形态**。
-///
-/// 不写 user_version（夹具不参与版本门禁，版本由 Database.open 测）。
-/// 本函数是 core/app 测试唯一的建库入口。
-///
-/// 成本（task-43，Linux 微基准 .gather/round7/db-bench.txt）：单次 ≈3.1ms CPU，
-/// 其中 ≈3.08ms 是 SchemaCurrent.ddl 的 SQLite 执行（144 条语句 / 55 表 / 86 索引），
-/// 连接 open+close ≈0.024ms；DDL 事务包裹实测仅再省 ≈1.6%（噪声级），故保持现状。
-/// 用例内请一次建库、多断言，避免在循环里反复调用（N 次 ≈ N×3.1ms）。
-public func makeTestDB() throws -> DBConnection {
+// Swift 只初始化一次。模板永不交给调用方，DDL 错误由每个依赖它的用例报告。
+private let emptySchema = Result<DBConnection, Error> {
     let db = try DBConnection(path: ":memory:")
     try db.exec(SchemaCurrent.ddl)
+    return db
+}
+
+/// 每次返回独立内存库，复用空库的表和索引。user_version 仍为 0，版本门禁由 Database.open 测。
+public func makeTestDB() throws -> DBConnection {
+    try emptySchema.get().inMemoryCopy()
+}
+
+/// 与 SchemaCurrent.createSQL 相同的当前版本内存库。版本写入副本，模板仍保持 user_version = 0。
+public func makeVersionedTestDB() throws -> DBConnection {
+    let db = try makeTestDB()
+    try db.exec("PRAGMA user_version = \(SchemaCurrent.userVersion)")
     return db
 }
 
@@ -100,23 +103,6 @@ public func insertAsset(_ db: DBConnection, id: String, status: String = "active
         INSERT INTO assets (id, status, created_at, updated_at)
         VALUES (?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
     """).run([.text(id), .text(status)])
-}
-
-/// 创建临时目录：登记到 TempHygiene，进程退出时统一删除（调用方仍可 defer 提前删，
-/// 遗留的中断路径由 atexit 兜底）。
-public func makeTempDir(prefix: String = "gather-repo-tests") throws -> String {
-    let dir = FileManager.default.temporaryDirectory
-        .appendingPathComponent("\(prefix)-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    TempHygiene.track(dir)
-    return dir.path
-}
-
-/// 写一个真实文件并返回其路径（内容为固定字节）。
-public func writeTempFile(in dir: String, name: String, content: Data = Data("fake-image-bytes".utf8)) throws -> String {
-    let path = dir + "/" + name
-    try content.write(to: URL(fileURLWithPath: path))
-    return path
 }
 
 /// 简单断言辅助：DB 行数（COUNT 结果值）。

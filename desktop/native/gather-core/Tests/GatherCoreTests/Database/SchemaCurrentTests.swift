@@ -13,6 +13,7 @@
 // 全部用例使用 DBConnection(path: ":memory:")：不落盘、不共享连接、互不影响。
 import Foundation
 import Testing
+import GatherTestSupport
 @testable import GatherProtocol
 @testable import GatherPersistence
 
@@ -469,6 +470,25 @@ struct SchemaCurrentTests {
 
     // MARK: 建库与总量
 
+    @Test("空库副本隔离数据、表结构和连接设置")
+    func testDatabaseCopiesAreIndependent() throws {
+        let first = try makeTestDB()
+        try insertSession(first, "only-in-first")
+        try first.exec("PRAGMA foreign_keys = OFF; PRAGMA user_version = 7; DROP TABLE app_settings;")
+
+        let versioned = try makeVersionedTestDB()
+        #expect(try scalarInt(versioned, "PRAGMA user_version") == SchemaCurrent.userVersion)
+        #expect(try scalarInt(versioned, "SELECT COUNT(*) FROM sessions") == 0)
+
+        let second = try makeTestDB()
+        #expect(try scalarInt(second, "SELECT COUNT(*) FROM sessions") == 0)
+        #expect(try scalarInt(second, "SELECT COUNT(*) FROM app_settings") == 0)
+        #expect(try scalarInt(second, "PRAGMA foreign_keys") == 1)
+        #expect(try scalarInt(second, "PRAGMA user_version") == 0)
+        second.close()
+        #expect(try scalarInt(first, "SELECT COUNT(*) FROM sessions") == 1)
+    }
+
     @Test("exec(SchemaCurrent.createSQL) 成功：55 张表 / 451 列")
     func appliesSchema() throws {
         let db = try makeSchemaCurrentDatabase()
@@ -550,7 +570,7 @@ struct SchemaCurrentTests {
 
     @Test("逐表列数（55 张表）", arguments: schemaCurrentColumnCounts)
     func columnCounts(_ spec: SchemaCurrentTableSpec) throws {
-        let db = try makeSchemaCurrentDatabase()
+        let db = try makeTestDB()
         defer { db.close() }
 
         let actual = try db.prepare("PRAGMA table_info(\(spec.table))").query([]).count
@@ -564,7 +584,7 @@ struct SchemaCurrentTests {
 
     @Test("CHECK 拒绝非法值", arguments: schemaCurrentCheckCases)
     func checkRejectsIllegalValue(_ spec: SchemaCurrentCheckCase) throws {
-        let db = try makeSchemaCurrentDatabase()
+        let db = try makeTestDB()
         defer { db.close() }
 
         // 父行先建好，确保失败原因只能是 CHECK，不是 FK。

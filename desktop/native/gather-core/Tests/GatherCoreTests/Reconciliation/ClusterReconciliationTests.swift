@@ -1,91 +1,71 @@
 // desktop/native/gather-core/Tests/GatherCoreTests/Reconciliation/ClusterReconciliationTests.swift
 // dHash 聚类对账测试（Phase 1 任务 1.5「对账测试框架」第二批）。
 // fixture 是冻结的 TS 参照（seed 固定、随仓库入库的静态 golden；生成器已随旧栈
-// 删除），本测试逐 case 加载比对；变更 golden 必须人工签核并在评审里给依据。
-// 自含 fixture 加载（经 #filePath 定位 Fixtures 目录），不依赖并行任务文件。
+// 删除）。共享只读解码结果，变更 golden 必须人工签核并在评审里给依据。
 
 import Foundation
 import Testing
-@testable import GatherApplication
-@testable import GatherProtocol
 @testable import GatherAnalysis
 
-struct ClusterReconciliationTests {
-
-    private struct Fixture: Decodable {
-        let seed: Int
-        let cases: [ClusterCase]
-        let multiCases: [MultiCase]
-
-        struct ClusterCase: Decodable {
-            let name: String
-            let mode: String
-            let threshold: Int
-            let minGroupSize: Int
-            let entries: [HashEntryValue]
-            let expected: ClusterResultValue
-        }
-
-        struct MultiCase: Decodable {
-            let name: String
-            let mode: String
-            let thresholds: [Int]
-            let minGroupSize: Int
-            let entries: [HashEntryValue]
-            let expected: [ClusterResultValue]
-        }
-
-        struct HashEntryValue: Decodable {
-            let photoId: String
-            let hash: String
-        }
-
-        struct ClusterResultValue: Decodable {
-            let groups: [[String]]
-            let ungrouped: [String]
-        }
-    }
-
-    private static func loadFixture() throws -> Fixture {
-        let file = URL(fileURLWithPath: #filePath)
+struct ClusterGraphFixture: Decodable {
+    static let loaded = Result {
+        let url = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
-            .appendingPathComponent("Fixtures")
-            .appendingPathComponent("cluster-fixtures.json")
-        return try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: file))
+            .appendingPathComponent("Fixtures/cluster-fixtures.json")
+        return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
     }
 
+    let seed: Int
+    let cases: [Case]
+    let multiCases: [MultiCase]
+
+    struct Case: Decodable {
+        let name: String
+        let mode: String
+        let threshold: Int
+        let minGroupSize: Int
+        let entries: [Entry]
+        let expected: Expected
+    }
+
+    struct MultiCase: Decodable {
+        let name: String
+        let mode: String
+        let thresholds: [Int]
+        let minGroupSize: Int
+        let entries: [Entry]
+        let expected: [Expected]
+    }
+
+    struct Entry: Decodable {
+        let photoId: String
+        let hash: String
+        var value: HashEntry { HashEntry(photoId: photoId, hash: hash) }
+    }
+
+    struct Expected: Decodable {
+        let groups: [[String]]
+        let ungrouped: [String]
+    }
+}
+
+struct ClusterReconciliationTests {
     private static func mode(from raw: String) -> HashGroupingMode {
         raw == "sequential" ? .sequential : .global
     }
 
-    private static func entries(from values: [Fixture.HashEntryValue]) -> [HashEntry] {
-        values.map { HashEntry(photoId: $0.photoId, hash: $0.hash) }
-    }
-
-    /// Cut 5 / 5b-2a：唯一实现 = ClusterGraphPipeline（global 单趟图 / sequential 相邻段）。
-    private static func cluster(
-        _ entries: [HashEntry],
-        threshold: Int,
-        minGroupSize: Int,
-        mode: HashGroupingMode
-    ) throws -> ClusterResult {
-        try ClusterGraphPipeline.run(
-            entries: entries,
-            threshold: threshold,
-            minGroupSize: minGroupSize,
-            mode: mode
-        ).result
-    }
-
     // 单阈值：golden fixture（cluster-fixtures.json）逐组/逐成员/组序逐位一致。
     @Test func pipelineMatchesFixture() throws {
-        let fixture = try Self.loadFixture()
+        let fixture = try ClusterGraphFixture.loaded.get()
+        #expect(fixture.seed == 20260809)
+        #expect(fixture.cases.count == 17)
+        #expect(fixture.cases.filter { $0.mode == "global" }.count == 15)
         for c in fixture.cases {
-            let result = try Self.cluster(
-                Self.entries(from: c.entries),
+            let result = try ClusterGraphPipeline.run(
+                entries: c.entries.map(\.value),
                 threshold: c.threshold,
                 minGroupSize: c.minGroupSize,
-                mode: Self.mode(from: c.mode))
+                mode: Self.mode(from: c.mode)).result
             #expect(result.groups == c.expected.groups, "case \(c.name): groups")
             #expect(result.ungrouped == c.expected.ungrouped, "case \(c.name): ungrouped")
         }
@@ -93,10 +73,10 @@ struct ClusterReconciliationTests {
 
     // 多阈值：每层结果与 fixture 期望一致（global 走多档并集行）。
     @Test func pipelineTiersMatchesFixture() throws {
-        let fixture = try Self.loadFixture()
+        let fixture = try ClusterGraphFixture.loaded.get()
         for c in fixture.multiCases {
             let results = try ClusterGraphPipeline.runTiers(
-                entries: Self.entries(from: c.entries),
+                entries: c.entries.map(\.value),
                 thresholds: c.thresholds,
                 minGroupSize: c.minGroupSize,
                 mode: Self.mode(from: c.mode))
@@ -112,10 +92,9 @@ struct ClusterReconciliationTests {
     // 在同一阈值下必须给出相同分量与分组：用完整度数序列构造 streaming 图，
     // 逐组（含组序/组内序）比对。原用例比的是 recomputedBfs（已删）。
     @Test func streamingPathAgreesWithBitsetPath() throws {
-        let fixture = try Self.loadFixture()
+        let fixture = try ClusterGraphFixture.loaded.get()
         for c in fixture.cases where c.mode == "global" {
-            let entries = Self.entries(from: c.entries)
-            let table = try HashGraphTable(hashes: entries.map { $0.hash })
+            let table = try HashGraphTable(hashes: c.entries.map(\.hash))
             let full = HashNeighborhoodGraph(table: table, threshold: c.threshold)
             let streaming = StreamingNeighborhoodGraph(
                 table: table, threshold: c.threshold, degrees: full.degreeSequence)

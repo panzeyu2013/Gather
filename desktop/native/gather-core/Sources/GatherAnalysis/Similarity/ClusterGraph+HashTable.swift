@@ -1,6 +1,5 @@
 // desktop/native/gather-core/Sources/GatherAnalysis/Similarity/ClusterGraph+HashTable.swift
-// 自 ClusterGraph.swift（Cut 5）纯移动：哈希表段逐字未改；private 存储随类型整体
-// 迁入本文件，无跨文件引用，未放宽访问级。
+// 固定宽度哈希与多档度数统计。
 
 import Foundation
 import GatherProtocol
@@ -8,7 +7,7 @@ import GatherProtocol
 // MARK: - 哈希表
 
 /// hex 哈希的定宽字节表：所有哈希右对齐零填充到同一宽度（最小 8 字节，
-/// 与 dHash 的 64 位常态一致），宽度为 8 时另存 UInt64 快路径。
+/// 与 dHash 的 64 位常态一致），宽度为 8 时只存 UInt64。
 public struct HashGraphTable: Sendable {
     /// 节点数（= 输入哈希数）。
     public let count: Int
@@ -22,60 +21,45 @@ public struct HashGraphTable: Sendable {
     public var maxDistance: Int { width * 8 }
 
     public init(hashes: [String]) throws {
-        var width = 8
-        for hash in hashes {
-            let byteCount = max(1, (hash.utf8.count + 1) / 2)
-            if byteCount > width { width = byteCount }
+        let width = hashes.reduce(8) { max($0, ($1.utf8.count + 1) / 2) }
+        self.count = hashes.count
+        self.width = width
+        if width == 8 {
+            // 每次移入一个十六进制位，短串天然左补零；无需构造每行 UTF-8 数组。
+            self.words = try hashes.map { hash in
+                guard !hash.isEmpty else { throw ClusterGraphError.invalidHash(hash) }
+                var word: UInt64 = 0
+                for digit in hash.utf8 { word = (word << 4) | UInt64(try Self.hexValue(digit)) }
+                return word
+            }
+            self.bytes = []
+            return
         }
 
         var bytes = [UInt8](repeating: 0, count: hashes.count * width)
-        var words: [UInt64] = []
-        if width == 8 { words.reserveCapacity(hashes.count) }
-
         for (index, hash) in hashes.enumerated() {
-            if hash.isEmpty { throw ClusterGraphError.invalidHash(hash) }
-            var chars = Array(hash.utf8)
-            if chars.count % 2 != 0 { chars.insert(48, at: 0) } // '0'
-            let pairs = chars.count / 2
-            let base = index * width
-            // 与 BigInt 大端展开一致：hex 的字节对落在数组高端，低位（低索引）补 0。
-            for byte in 0..<width {
-                let pairIndex = byte - (width - pairs)
-                guard pairIndex >= 0 else { continue }
-                let hi = try Self.hexValue(chars[2 * pairIndex])
-                let lo = try Self.hexValue(chars[2 * pairIndex + 1])
-                bytes[base + byte] = (hi << 4) | lo
-            }
-            if width == 8 {
-                var word: UInt64 = 0
-                for byte in 0..<8 {
-                    word = (word << 8) | UInt64(bytes[base + byte])
-                }
-                words.append(word)
+            guard !hash.isEmpty else { throw ClusterGraphError.invalidHash(hash) }
+            // 按半字节右对齐：奇数位从低半字节开始，仍按输入顺序报告首个非法字符。
+            var position = (index + 1) * width * 2 - hash.utf8.count
+            for digit in hash.utf8 {
+                let value = try Self.hexValue(digit)
+                bytes[position / 2] |= position.isMultiple(of: 2) ? value << 4 : value
+                position += 1
             }
         }
-
-        self.count = hashes.count
-        self.width = width
         self.bytes = bytes
-        self.words = words
+        self.words = []
     }
 
     /// 两个节点下标的汉明距离。前提：0 <= a, b < count（width == 8 时 words.count == count）。
-    /// 朴素写法：width == 8 只做 xor + popcount，逐字节冷路径见下；两条路径都保留
-    /// 数组下标自带的边界检查（越界即 trap，不换成 withUnsafeBufferPointer）。
-    ///
-    /// 热路径不要在每次比较时重判 width：调用方在**循环外**分派一次后走 `distance8`
-    /// （HashNeighborhoodGraph / MultiThresholdHashGraph 的建图循环）。
+    /// 建图循环在循环外分派宽度，常态 dHash 只做 xor + popcount，保留数组边界检查。
     @inline(__always)
     public func distance(_ a: Int, _ b: Int) -> Int {
-        if width == 8 { return (words[a] ^ words[b]).nonzeroBitCount }
+        if width == 8 { return distance8(a, b) }
         return byteWiseDistance(a, b)
     }
 
-    /// width == 8 的定宽快路径：输出与 `distance` 逐位相同（同一 `words[a] ^ words[b]`），
-    /// 同样带边界检查（`words[a]` 越界仍 trap）。前提 0 <= a, b < count 且 width == 8；
-    /// width 由调用方在循环外判定一次，故本函数体只剩 xor + popcount。
+    /// 前提：0 <= a, b < count 且 width == 8。
     @inline(__always)
     internal func distance8(_ a: Int, _ b: Int) -> Int {
         (words[a] ^ words[b]).nonzeroBitCount
@@ -104,22 +88,70 @@ public struct HashGraphTable: Sendable {
         thresholds: [Int],
         onProgress: ((Int, Int) -> Void)? = nil
     ) -> [[Int]] {
-        var result = thresholds.map { _ in [Int](repeating: 0, count: count) }
-        guard !thresholds.isEmpty, count > 1 else { return result }
-        let step = max(512, Int(Double(count) * 0.02))
-        for a in 0..<count {
-            if (a + 1) % step == 0 || a + 1 == count {
-                onProgress?(a + 1, count)
+        guard !thresholds.isEmpty, count > 1 else {
+            return thresholds.map { _ in [Int](repeating: 0, count: count) }
+        }
+        if thresholds.count == 1 {
+            var degrees = [Int](repeating: 0, count: count)
+            forEachEdge(upTo: thresholds[0], onProgress: onProgress) { a, b, _ in
+                degrees[a] += 1
+                degrees[b] += 1
             }
-            for b in (a + 1)..<count {
-                let distance = self.distance(a, b)
-                for tierIndex in 0..<thresholds.count where distance <= thresholds[tierIndex] {
-                    result[tierIndex][a] += 1
-                    result[tierIndex][b] += 1
+            return [degrees]
+        }
+        let order = thresholds.indices.sorted { thresholds[$0] < thresholds[$1] }
+        let degrees = scanTiers(sorted: order.map { thresholds[$0] }, onProgress: onProgress) { _, _ in }
+        var result = [[Int]](repeating: [], count: order.count)
+        for (tier, index) in order.enumerated() { result[index] = degrees[tier] }
+        return result
+    }
+
+    /// 一条边只在首次命中的档位计数。最后按档做前缀和，得到每档的完整度数。
+    /// 64 位 dHash 只有 65 种距离，查表后总成本为 O(n² + n × 档数)。
+    internal func scanTiers(
+        sorted thresholds: [Int], onProgress: ((Int, Int) -> Void)?, onEdge: (Int, Int) -> Void
+    ) -> [[Int]] {
+        var degrees = thresholds.map { _ in [Int](repeating: 0, count: count) }
+        guard let limit = thresholds.last, count > 0 else { return degrees }
+        var tier = 0
+        let firstTier = (0...DHash.bitCount).map { distance in
+            while tier < thresholds.count && thresholds[tier] < distance { tier += 1 }
+            return tier
+        }
+        forEachEdge(upTo: limit, onProgress: onProgress) { a, b, distance in
+            // 超长哈希从 64 位对应档继续找。distance <= limit，必有命中档。
+            var index = firstTier[min(distance, DHash.bitCount)]
+            if distance > DHash.bitCount {
+                while thresholds[index] < distance { index += 1 }
+            }
+            degrees[index][a] += 1
+            degrees[index][b] += 1
+            onEdge(a, b)
+        }
+        for index in thresholds.indices.dropFirst() {
+            let previous = degrees[index - 1]
+            for node in 0..<count { degrees[index][node] += previous[node] }
+        }
+        return degrees
+    }
+
+    /// 每对只计算一次距离。最高档外的点对直接跳过，不触碰度数或位图。
+    @inline(__always)
+    private func forEachEdge(
+        upTo limit: Int, onProgress: ((Int, Int) -> Void)?, _ edge: (Int, Int, Int) -> Void
+    ) {
+        let step = max(512, Int(Double(count) * 0.02))
+        @inline(__always)
+        func scan(_ distance: (Int, Int) -> Int) {
+            for a in 0..<count {
+                if (a + 1) % step == 0 || a + 1 == count { onProgress?(a + 1, count) }
+                for b in (a + 1)..<count {
+                    let value = distance(a, b)
+                    if value <= limit { edge(a, b, value) }
                 }
             }
         }
-        return result
+        if width == 8 { scan(distance8) } else { scan(byteWiseDistance) }
     }
 
     private static func hexValue(_ value: UInt8) throws -> UInt8 {

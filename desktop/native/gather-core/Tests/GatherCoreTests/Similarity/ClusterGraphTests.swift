@@ -17,7 +17,7 @@ import GatherProtocol
 
 // MARK: - 确定性随机（SplitMix64，测试可复现）
 
-private struct ClusterGraphRandom {
+struct ClusterGraphRandom {
     private var state: UInt64
 
     init(seed: UInt64) { state = seed }
@@ -44,12 +44,12 @@ private struct ClusterGraphRandom {
 
 // MARK: - 测试辅助
 
-private func graphHex(_ value: UInt64) -> String {
+func graphHex(_ value: UInt64) -> String {
     let raw = String(value, radix: 16)
     return String(repeating: "0", count: max(0, 16 - raw.count)) + raw
 }
 
-private func graphEntries(_ pairs: [(String, UInt64)]) -> [HashEntry] {
+func graphEntries(_ pairs: [(String, UInt64)]) -> [HashEntry] {
     pairs.map { pair in HashEntry(photoId: pair.0, hash: graphHex(pair.1)) }
 }
 
@@ -58,7 +58,7 @@ private func graphEntries(hex pairs: [(String, String)]) -> [HashEntry] {
 }
 
 /// 划分/种子序/未成组集合等价（组内其余成员的顺序不在口径内）。
-private func expectEquivalent(
+func expectEquivalentClusters(
     _ actual: ClusterResult,
     _ expected: ClusterResult,
     _ context: String = ""
@@ -85,81 +85,15 @@ private func makeWorkspace(
     return workspace
 }
 
-// MARK: - fixture
-
-private struct ClusterGraphFixture: Decodable {
-    struct Entry: Decodable {
-        let photoId: String
-        let hash: String
-    }
-
-    struct Expected: Decodable {
-        let groups: [[String]]
-        let ungrouped: [String]
-    }
-
-    struct Case: Decodable {
-        let name: String
-        let mode: String
-        let threshold: Int
-        let minGroupSize: Int
-        let entries: [Entry]
-        let expected: Expected
-    }
-
-    let cases: [Case]
-}
-
-private func loadClusterGraphFixture() throws -> ClusterGraphFixture {
-    let url = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent() // Similarity
-        .deletingLastPathComponent() // GatherCoreTests
-        .appendingPathComponent("Reconciliation")
-        .appendingPathComponent("Fixtures")
-        .appendingPathComponent("cluster-fixtures.json")
-    return try JSONDecoder().decode(ClusterGraphFixture.self, from: Data(contentsOf: url))
-}
-
-private func fixtureEntries(_ testCase: ClusterGraphFixture.Case) -> [HashEntry] {
-    testCase.entries.map { value in HashEntry(photoId: value.photoId, hash: value.hash) }
-}
-
-private func fixtureMode(_ testCase: ClusterGraphFixture.Case) -> HashGroupingMode {
-    testCase.mode == "sequential" ? .sequential : .global
-}
-
-// MARK: - fixture golden
-
 @Suite("ClusterGraph fixture golden")
 struct ClusterGraphFixtureGoldenTests {
-    /// 审计口径写“6 个 fixture”，仓库实际是 17 个 case（15 global + 2 sequential）。
-    /// 这里覆盖全部 17 例（global 走单趟图、sequential 走相邻段）。
-    @Test("17 个 fixture 用例逐组/逐成员/组序与唯一实现一致（golden）")
-    func fixtureGolden() throws {
-        let fixture = try loadClusterGraphFixture()
-        let globalCases = fixture.cases.filter { testCase in testCase.mode == "global" }
-        #expect(fixture.cases.count == 17, "fixture 实际 17 例（审计写 6 为漏计，记 plan drift）")
-        #expect(globalCases.count == 15, "其中 15 个 global（2 个 sequential 不走图）")
-
-        for testCase in fixture.cases {
-            let result = try ClusterGraphPipeline.run(
-                entries: fixtureEntries(testCase),
-                threshold: testCase.threshold,
-                minGroupSize: testCase.minGroupSize,
-                mode: fixtureMode(testCase)
-            ).result
-            #expect(result.groups == testCase.expected.groups, "case \(testCase.name): groups（组序/组内序）")
-            #expect(result.ungrouped == testCase.expected.ungrouped, "case \(testCase.name): ungrouped")
-        }
-    }
-
     /// 单趟 state 与 result 同源：组集合一致、组内规范序（[seed] + 输入序升序）、
     /// 分量是全集的一个划分、每个组都落在某个分量内。
     @Test("单趟 state 不变量：同源分组、规范序、分量划分")
     func fixtureStateInvariants() throws {
-        let fixture = try loadClusterGraphFixture()
+        let fixture = try ClusterGraphFixture.loaded.get()
         for testCase in fixture.cases where testCase.mode == "global" {
-            let entries = fixtureEntries(testCase)
+            let entries = testCase.entries.map(\.value)
             let ids = entries.map { entry in entry.photoId }
             let order = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
             let outcome = try ClusterGraphPipeline.run(
@@ -291,6 +225,11 @@ struct ClusterGraphFixtureGoldenTests {
 
     @Test("HashGraphTable：右对齐零填充、8/10 字节距离、非法 hex")
     func hashTableParsingAndDistance() throws {
+        let words = try HashGraphTable(hashes: ["b", "000B", "Ffffffffffffffff"])
+        #expect(words.width == 8)
+        #expect(words.distance(0, 1) == 0)
+        #expect(words.distance(0, 2) == 61)
+
         let table = try HashGraphTable(hashes: [
             "1",
             "0001",
@@ -351,12 +290,44 @@ struct ClusterGraphFixtureGoldenTests {
 
 @Suite("ClusterGraphPipeline 多档与模式分发")
 struct ClusterGraphPipelineEntryPointTests {
+    @Test("多档度数与升序邻域均等于直接逐对判定，覆盖重复、乱序与宽哈希", arguments: [
+        ["0", "000", "1", "b", "B", "FFFFFFFFFFFFFFFF"],
+        ["0", "000", "1", "b", "B", "1ffffffffffffffff", "ffffffffffffffffffff"],
+    ])
+    func tierNeighborhoods(hashes: [String]) throws {
+        let table = try HashGraphTable(hashes: hashes)
+        let thresholds = [65, -1, 0, 64, 2, 0, Int.max, 1]
+        let sorted = Set(thresholds).sorted()
+        let multi = MultiThresholdHashGraph(table: table, thresholds: sorted)
+        let degrees = table.degreesByTier(thresholds: thresholds)
+
+        func rows(_ graph: some NeighborhoodGraph) -> [[Int]] {
+            hashes.indices.map { node in
+                var row: [Int] = []
+                graph.forEachNeighbor(of: node) { row.append($0) }
+                return row
+            }
+        }
+        for (index, threshold) in thresholds.enumerated() {
+            let expected = hashes.indices.map { node in
+                hashes.indices.filter { table.isNeighbor(node, $0, threshold: threshold) }
+            }
+            let tier = multi.tierGraph(at: try #require(sorted.firstIndex(of: threshold)))
+            let stream = StreamingNeighborhoodGraph(
+                table: table, threshold: threshold, degrees: degrees[index])
+            #expect(degrees[index] == expected.map(\.count))
+            #expect(hashes.indices.map { tier.degree(of: $0) } == degrees[index])
+            #expect(rows(tier) == expected)
+            #expect(rows(stream) == expected)
+        }
+    }
+
     /// 多档并集行（runTiers）每档结果 == 单档 run 的 result（同实现、同序）。
     @Test("runTiers 每档与单档 run 逐位一致（fixture 全 case）")
     func multiTierMatchesSingleTier() throws {
-        let fixture = try loadClusterGraphFixture()
+        let fixture = try ClusterGraphFixture.loaded.get()
         for testCase in fixture.cases where testCase.mode == "global" {
-            let entries = fixtureEntries(testCase)
+            let entries = testCase.entries.map(\.value)
             let threshold = testCase.threshold
             let tiers = [max(0, threshold - 4), threshold, threshold + 4]
             let actual = try ClusterGraphPipeline.runTiers(
@@ -401,10 +372,8 @@ struct ClusterGraphPipelineEntryPointTests {
         #expect(sequential.state == nil, "sequential 无增量状态")
         #expect(sequential.result.groups == [["b1", "b2", "b3", "b4"]])
         #expect(sequential.result.ungrouped == ["o1"])
-        #expect(
-            sequential.result == (try ClusterGraphPipeline.runSequential(
-                entries: entries, threshold: 1, minGroupSize: 2)),
-            "分发 == runSequential")
+        let direct = try ClusterGraphPipeline.runSequential(entries: entries, threshold: 1, minGroupSize: 2)
+        #expect(sequential.result == direct, "分发 == runSequential")
         #expect(
             global.result.groups.map { Set($0) } == sequential.result.groups.map { Set($0) },
             "两种模式在本语料上划分一致")
@@ -456,7 +425,7 @@ struct ClusterGraphIncrementalAssemblyTests {
                 return "p\(nextId)"
             }
 
-            // 初始 24 张：一半是随机基底的邻域（成组），一半独立随机。
+            // 初始 36 张：12 对近邻 + 12 张独立随机。
             for _ in 0..<12 {
                 let base = random.next()
                 list.append(HashEntry(photoId: newId(), hash: graphHex(base)))
@@ -513,7 +482,7 @@ struct ClusterGraphIncrementalAssemblyTests {
                 let context = "seed=\(config.seed) step=\(step) n=\(list.count)"
                 #expect(state.components == fullState.components, "components 不一致 \(context)")
                 #expect(state.groups == fullState.groups, "groups 不一致 \(context)")
-                expectEquivalent(
+                expectEquivalentClusters(
                     IncrementalClusterer.result(
                         state: state, entries: list, minGroupSize: config.minGroupSize),
                     full.result,

@@ -24,9 +24,10 @@
 //     truncated_import, reload_acked_at, index_seq, photo_count, created_at, updated_at
 //     （删 writeback_status/import_source/failed_writeback_count）。
 //
-// 全部用例用 DBConnection(path: ":memory:") + SchemaCurrent.createSQL 建库，不跑迁移链。
+// 每例使用独立的当前版本内存库。
 import Foundation
 import Testing
+import GatherTestSupport
 @testable import GatherProtocol
 @testable import GatherPersistence
 
@@ -190,12 +191,6 @@ private struct V1SessionRow: Equatable {
 
 // MARK: - fixtures
 
-private func makeRowMappingDB() throws -> DBConnection {
-    let db = try DBConnection(path: ":memory:")
-    try db.exec(SchemaCurrent.createSQL)
-    return db
-}
-
 private func insertMappingSession(
     _ db: DBConnection,
     id: String = "s1",
@@ -236,7 +231,7 @@ private func insertMappingPhotoFixture(_ db: DBConnection) throws {
 
 struct SchemaCurrentRowMappingTests {
     @Test func namedRowDecodesShuffledColumnsAndRejectsMissingOrWrongType() throws {
-        let db = try makeRowMappingDB()
+        let db = try makeVersionedTestDB()
         defer { db.close() }
 
         // 结果列序与任何“物理列序”都不同；按名解码必须与位置无关。
@@ -297,7 +292,7 @@ struct SchemaCurrentRowMappingTests {
     // MARK: photos（14 列）
 
     @Test func photoRowV1MapsFourteenColumnsByName() throws {
-        let db = try makeRowMappingDB()
+        let db = try makeVersionedTestDB()
         defer { db.close() }
         try insertMappingPhotoFixture(db)
 
@@ -337,7 +332,7 @@ struct SchemaCurrentRowMappingTests {
     // MARK: face_observations（17 列）
 
     @Test func faceObservationRowV1MapsSeventeenColumnsByName() throws {
-        let db = try makeRowMappingDB()
+        let db = try makeVersionedTestDB()
         defer { db.close() }
         try insertMappingPhotoFixture(db)
 
@@ -388,7 +383,7 @@ struct SchemaCurrentRowMappingTests {
     // MARK: face_clusters（9 物理列 + COUNT 别名）
 
     @Test func faceClusterRowV1MapsByNamesWithoutThumbnailBase64() throws {
-        let db = try makeRowMappingDB()
+        let db = try makeVersionedTestDB()
         defer { db.close() }
         try insertMappingPhotoFixture(db)
 
@@ -449,7 +444,7 @@ struct SchemaCurrentRowMappingTests {
     // MARK: sessions（10 物理列 + 派生 analysis_status）
 
     @Test func sessionRowV1MapsElevenColumnsByName() throws {
-        let db = try makeRowMappingDB()
+        let db = try makeVersionedTestDB()
         defer { db.close() }
         try insertMappingSession(db, reloadAckedAt: "2026-01-02T00:00:00.000Z")
         _ = try db.prepare("""
@@ -506,7 +501,7 @@ struct SchemaCurrentRowMappingTests {
     /// 写侧删除 metadata/result、source_file_size/mtime、member_count/thumbnail_base64
     /// 后，PhotoRepo/FaceRepo 的 INSERT/UPDATE 必须能在 V1 库上 prepare 并跑通。
     @Test func productionWritesRunAgainstSchemaCurrentWithoutRemovedColumns() throws {
-        let db = try makeRowMappingDB()
+        let db = try makeVersionedTestDB()
         defer { db.close() }
 
         _ = try db.prepare("""

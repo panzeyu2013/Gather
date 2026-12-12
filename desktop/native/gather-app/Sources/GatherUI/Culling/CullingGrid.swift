@@ -316,10 +316,11 @@ struct CullingGridView: View {
 
     private var l10n: L10n { languageStore?.l10n ?? L10n(language: .zhCN) }
     private var assets: [CullingAsset] { viewModel.page?.assets ?? [] }
-    /// Wave5 batch4：折叠计数（photoId → 所属导航组组员数），每次渲染算一次。
-    private var groupSizes: [String: Int] { viewModel.navigationGroupSizeByPhotoID }
 
     var body: some View {
+        let groups = viewModel.navigationIndex
+        let groupView = viewModel.isNavigationGroupViewActive
+        let lead = viewModel.navigationGroupViewLeadPhotoId
         VStack(spacing: .zero) {
             header
             Divider()
@@ -338,11 +339,8 @@ struct CullingGridView: View {
                                             cell(
                                                 asset,
                                                 // 组视图内只标最佳；普通网格标「组 N 张」折叠计数。
-                                                groupSize: viewModel.isNavigationGroupViewActive
-                                                    ? nil : groupSizes[asset.photo.id],
-                                                isGroupBest: viewModel.isNavigationGroupViewActive
-                                                    && viewModel.navigationGroupViewLeadPhotoId
-                                                        == asset.photo.id)
+                                                groupSize: groupView ? nil : groups.size(for: asset.photo.id),
+                                                isGroupBest: groupView && lead == asset.photo.id)
                                                 .frame(width: item.width, height: row.height)
                                                 .id(asset.photo.id)
                                         }
@@ -351,17 +349,7 @@ struct CullingGridView: View {
                                 }
                                 .frame(height: row.height)
                             }
-                            Color.clear
-                                .frame(height: 1)
-                                .onAppear { Task { await viewModel.loadMore() } }
-                            if viewModel.loadMoreFailed, viewModel.hasMore {
-                                Button(l10n("加载失败，重试")) {
-                                    Task { await viewModel.loadMore() }
-                                }
-                                .gatherButton(.secondary, size: .small)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, GatherMetrics.Space.s)
-                            }
+                            if viewModel.hasMore { paginationFooter }
                         }
                         .padding(EdgeInsets(top: 0, leading: GatherMetrics.Space.xl, bottom: 0, trailing: GatherMetrics.Space.xl))
                         .padding(EdgeInsets(top: GatherMetrics.Space.m, leading: 0, bottom: GatherMetrics.Space.m, trailing: 0))
@@ -371,11 +359,6 @@ struct CullingGridView: View {
                         withAnimation(.easeOut(duration: 0.12)) {
                             proxy.scrollTo(id, anchor: .center)
                         }
-                    }
-                    // Wave5 batch4：决策/外部刷新会把投影页换回服务端页；
-                    // pageVersion 变化时做幂等重投影（matches 已投影则 no-op）。
-                    .onChange(of: viewModel.pageVersion) { _, _ in
-                        Task { await viewModel.reprojectIfNeeded() }
                     }
                     // B2 / 浏览连续性：进网格时先把视口定位到当前照片。旧实现只在
                     // onChange 里滚——从单图第 300 张切到网格，看到的是列表顶部。
@@ -396,6 +379,27 @@ struct CullingGridView: View {
         .onAppear { isFocused = true }
     }
 
+    @ViewBuilder
+    private var paginationFooter: some View {
+        if viewModel.isLoading {
+            ProgressView(l10n("加载中…"))
+                .controlSize(.small)
+                .frame(maxWidth: .infinity)
+        } else {
+            // 首屏未填满也能续页，失败后保留键盘可达的重试入口。
+            Button(viewModel.loadMoreFailed ? l10n("加载失败，重试") : l10n("加载更多")) {
+                Task { await viewModel.loadMore() }
+            }
+            .gatherButton(.secondary, size: .small)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, GatherMetrics.Space.s)
+            .onAppear {
+                guard !viewModel.loadMoreFailed else { return }
+                Task { await viewModel.loadMore() }
+            }
+        }
+    }
+
     private var header: some View {
         HStack(spacing: GatherMetrics.Space.m) {
             if let group = viewModel.navigationGroupViewGroup {
@@ -410,7 +414,7 @@ struct CullingGridView: View {
                     .gatherText(.secondary)
             }
             if let person = viewModel.personFilter {
-                Text(l10n.format("人物：%@（已加载 %lld 张内）", person, Int64(assets.count)))
+                Text(l10n.format("人物：%@（已加载 %lld 张内）", person, Int64(viewModel.unfilteredPage?.assets.count ?? 0)))
                     .gatherText(.secondary)
             }
             if !viewModel.selectedPhotoIds.isEmpty {

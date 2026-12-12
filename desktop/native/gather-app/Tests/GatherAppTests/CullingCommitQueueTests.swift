@@ -12,22 +12,13 @@ import Testing
 import GatherProtocol
 import GatherTestSupport
 @testable import GatherUI
-@testable import GatherHost
 
 @Suite("挑片决策：加载中按键排队（P0-4）", .serialized)
 @MainActor
 struct CullingCommitQueueTests {
     private func makeStack() -> (CullingViewModel, B8CullingAPIStub) {
         let culling = B8CullingAPIStub()
-        let viewModel = CullingViewModel(
-            sessionId: "s1",
-            culling: culling,
-            navigation: B8NavigationAPIStub(),
-            metadata: B6bMetadataAPIStub(),
-            jobs: B5bJobAPIStub(),
-            quality: B5bQualityAPIStub(),
-            captureOne: CaptureOneBridge()
-        )
+        let viewModel = makeCullingTestModel(culling: culling)
         viewModel.page = b8CullingPage([b8CullingAsset("p1"), b8CullingAsset("p2")])
         viewModel.currentPhotoId = "p1"
         return (viewModel, culling)
@@ -82,37 +73,53 @@ struct CullingCommitQueueTests {
     @Test("提交执行期间 isCommitting 为真，最后一拍结束后复位")
     func isCommittingTracksCommitChain() async {
         let (viewModel, culling) = makeStack()
-        culling.responseDelay = .milliseconds(50)
+        let gate = AsyncGate()
+        culling.updateGate = gate
 
         let commitTask = Task { await viewModel.commit(patch: CullingUpdatePatch(pickState: .picked)) }
-        let started = await waitUntilAsync { viewModel.isCommitting }
-        #expect(started, "提交链执行期间必须报告忙碌（工作台角标据此显示）")
+        #expect(await waitUntilAsync { gate.waitingCount == 1 })
+        #expect(viewModel.isCommitting, "提交链执行期间必须报告忙碌（工作台角标据此显示）")
 
+        gate.release()
         await commitTask.value
         #expect(!viewModel.isCommitting)
+    }
+
+    @Test("关闭工作区后，尚未开始的排队按键不再发出写入")
+    func shutdownStopsWaitingWrites() async {
+        let (vm, api) = makeStack()
+        let gate = AsyncGate()
+        defer { gate.release() }
+        api.updateGate = gate
+        let first = Task { await vm.commit(patch: CullingUpdatePatch(pickState: .picked)) }
+        #expect(await waitUntilAsync { gate.waitingCount == 1 })
+        let second = Task { await vm.commit(patch: CullingUpdatePatch(pickState: .rejected)) }
+        #expect(await waitUntilAsync { vm.commitGeneration == 2 })
+        vm.shutdown()
+        gate.release()
+        await first.value
+        await second.value
+        #expect(api.updateInputs.count == 1)
+        #expect(!vm.isCommitting && !vm.hasPendingCommit)
     }
 
     @Test("loadPage 出口自动补执行排队的一拍")
     func loadPageFlushesQueuedCommit() async {
         let culling = B8CullingAPIStub()
         culling.pageResult = b8CullingPage([b8CullingAsset("p1"), b8CullingAsset("p2")])
-        culling.responseDelay = .milliseconds(30)
-        let viewModel = CullingViewModel(
-            sessionId: "s1",
-            culling: culling,
-            navigation: B8NavigationAPIStub(),
-            metadata: B6bMetadataAPIStub(),
-            jobs: B5bJobAPIStub(),
-            quality: B5bQualityAPIStub(),
-            captureOne: CaptureOneBridge()
-        )
+        let gate = AsyncGate()
+        culling.pageGate = gate
+        let viewModel = makeCullingTestModel(culling: culling)
 
         let loadTask = Task { await viewModel.loadPage(reset: true) }
-        #expect(await waitUntilAsync { viewModel.isLoading }, "loadPage 必须先把 isLoading 置真")
+        #expect(await waitUntilAsync { gate.waitingCount == 1 })
+        #expect(viewModel.isLoading, "loadPage 必须先把 isLoading 置真")
 
-        await viewModel.commit(patch: CullingUpdatePatch(pickState: .picked))
-        #expect(viewModel.hasPendingCommit, "加载中的按键先排队")
-
+        let commitTask = Task { await viewModel.commit(patch: CullingUpdatePatch(pickState: .picked)) }
+        #expect(await waitUntilAsync { viewModel.hasPendingCommit }, "加载中的按键先排队")
+        #expect(culling.updateInputs.isEmpty)
+        gate.release()
+        await commitTask.value
         await loadTask.value
         #expect(await waitUntilAsync { culling.updateInputs.count == 1 },
                 "加载结束必须自动补执行排队的一拍")

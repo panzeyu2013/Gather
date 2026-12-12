@@ -1,6 +1,5 @@
 // desktop/native/gather-core/Sources/GatherAnalysis/Similarity/ClusterGraph+Neighborhood.swift
-// 自 ClusterGraph.swift（Cut 5）纯移动：邻接枚举协议 + 位集 / 多档并集 / streaming 图，
-// 类型与成员逐字未改，未放宽访问级。
+// 邻接枚举协议 + 位集 / 多档并集 / streaming 图。
 
 import Foundation
 import GatherProtocol
@@ -165,54 +164,12 @@ public struct MultiThresholdHashGraph: Sendable {
         let rowWords = (count + 63) >> 6
         self.rowWords = rowWords
 
-        let maxTier = thresholds.last ?? 0
         var unionRows = [UInt64](repeating: 0, count: count * rowWords)
-        var degreesByTier = thresholds.map { _ in [Int](repeating: 0, count: count) }
-        let step = max(512, Int(Double(count) * 0.02))
-
-        if count > 0 && table.width == 8 {
-            // width 分派在循环外（dHash 常态）：内层每对只算 distance8（xor + popcount，
-            // 保留 words[a] 边界检查），多档比较与并集写入不变。
-            for a in 0..<count {
-                if (a + 1) % step == 0 || a + 1 == count {
-                    onProgress?(a + 1, count)
-                }
-                let rowBase = a * rowWords
-                for b in (a + 1)..<count {
-                    let distance = table.distance8(a, b)
-                    for tierIndex in 0..<thresholds.count where distance <= thresholds[tierIndex] {
-                        degreesByTier[tierIndex][a] += 1
-                        degreesByTier[tierIndex][b] += 1
-                    }
-                    if distance <= maxTier {
-                        unionRows[rowBase + (b >> 6)] |= UInt64(1) << UInt64(b & 63)
-                        unionRows[b * rowWords + (a >> 6)] |= UInt64(1) << UInt64(a & 63)
-                    }
-                }
-            }
-        } else if count > 0 {
-            // width > 8（更长的哈希）：逐字节冷路径，逐位语义不变。
-            for a in 0..<count {
-                if (a + 1) % step == 0 || a + 1 == count {
-                    onProgress?(a + 1, count)
-                }
-                let rowBase = a * rowWords
-                for b in (a + 1)..<count {
-                    let distance = table.distance(a, b)
-                    for tierIndex in 0..<thresholds.count where distance <= thresholds[tierIndex] {
-                        degreesByTier[tierIndex][a] += 1
-                        degreesByTier[tierIndex][b] += 1
-                    }
-                    if distance <= maxTier {
-                        unionRows[rowBase + (b >> 6)] |= UInt64(1) << UInt64(b & 63)
-                        unionRows[b * rowWords + (a >> 6)] |= UInt64(1) << UInt64(a & 63)
-                    }
-                }
-            }
+        self.degreesByTier = table.scanTiers(sorted: thresholds, onProgress: onProgress) { a, b in
+            unionRows[a * rowWords + (b >> 6)] |= UInt64(1) << UInt64(b & 63)
+            unionRows[b * rowWords + (a >> 6)] |= UInt64(1) << UInt64(a & 63)
         }
-
         self.unionRows = unionRows
-        self.degreesByTier = degreesByTier
     }
 
     /// 第 index 档的邻接视图（升序枚举并集行中距离 <= thresholds[index] 的位）。
@@ -303,9 +260,14 @@ public struct StreamingNeighborhoodGraph: NeighborhoodGraph, Sendable {
 
     @inline(__always)
     public func forEachNeighbor(of node: Int, _ body: (Int) -> Void) {
-        guard threshold >= 0 else { return }
+        var remaining = degrees[node]
+        guard remaining > 0, threshold >= 0 else { return }
         for other in 0..<nodeCount where other != node {
-            if table.distance(node, other) <= threshold { body(other) }
+            if table.distance(node, other) <= threshold {
+                body(other)
+                remaining -= 1
+                if remaining == 0 { return }
+            }
         }
     }
 }

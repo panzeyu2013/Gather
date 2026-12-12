@@ -1,8 +1,4 @@
 // desktop/native/gather-app/Sources/GatherUI/Library/LibraryViewModel+Load.swift
-// Cut 4 / 4c-2j：从 LibraryViewModel.swift 移出加载与支持数据（原 395-586 行）。
-// 纯搬移：加载顺序（sessions -> support -> 首页照片）、支持数据单项失败不阻塞
-// 图库主查询、智能相册/资产关联/孤立 XMP/离线卷的破坏性 confirmed 门控与
-// 事件广播逐字未动。
 import Foundation
 import AppKit
 import GatherProtocol
@@ -12,10 +8,11 @@ extension LibraryViewModel {
     // MARK: 加载
 
     func load() async {
-        phase = .loading
+        if photos.isEmpty { phase = .loading }
+        // 先展示照片，避免首屏等待五个辅助查询，也避免它们完成后强制跳回首页。
+        await refreshPage(0)
         await reloadSessions()
         await reloadSupport()
-        await reload()
     }
 
     func reloadSessions() async {
@@ -26,10 +23,7 @@ extension LibraryViewModel {
         }
     }
 
-    /// 加载 Library 页面除照片分页外的三组支持数据。
-    /// 任一组失败不会阻塞图库主查询，但会保留可见错误，避免静默降级。
-    /// B6b：孤立 XMP 列表走 MetadataAPI.orphans（async），因此本方法改为 async；
-    /// 其余三组保持同步、顺序与错误语义不变。
+    /// 各项独立失败，保留其余可用数据。
     public func reloadSupport() async {
         do { albums = try await provider.listAlbums() }
         catch { actionError = CommandError(error) }
@@ -46,12 +40,7 @@ extension LibraryViewModel {
         guard selectedAlbumId != albumId else { return }
         selectedAlbumId = albumId
         page = 0
-        // D06：相册与筛选共用同一个写入入口，条件变化同样要作废在途响应。
-        fetchGeneration += 1
-        fetchTask?.cancel()
-        fetchTask = Task { [weak self] in
-            await self?.fetchPage(0, isFirst: true)
-        }
+        requestPage(0, refreshFacets: true)
     }
 
     public func createAlbum(name: String) async {
@@ -60,7 +49,7 @@ extension LibraryViewModel {
         await performSupportMutation {
             _ = try await self.provider.createAlbum(
                 name: trimmed,
-                criteria: buildLibraryCriteria(self.committed)
+                criteria: buildLibraryCriteria(self.filter)
             )
             self.albums = try await self.provider.listAlbums()
             Self.postLibraryChange()
@@ -72,11 +61,11 @@ extension LibraryViewModel {
         await performSupportMutation {
             try await self.provider.updateAlbum(
                 albumId: albumId,
-                criteria: buildLibraryCriteria(self.committed)
+                criteria: buildLibraryCriteria(self.filter)
             )
             self.albums = try await self.provider.listAlbums()
             Self.postLibraryChange()
-            await self.reload()
+            if self.selectedAlbumId == albumId { await self.refreshPage(0) }
         }
     }
 
@@ -86,10 +75,12 @@ extension LibraryViewModel {
     public func deleteAlbum(id: String, confirmed: Bool) async {
         await performSupportMutation {
             try await self.provider.deleteAlbum(albumId: id, confirmed: confirmed)
-            if self.selectedAlbumId == id { self.selectedAlbumId = nil }
+            if self.selectedAlbumId == id {
+                self.selectAlbum(nil)
+                await self.fetchTask?.value
+            }
             self.albums = try await self.provider.listAlbums()
             Self.postLibraryChange()
-            await self.reload()
         }
     }
 
@@ -109,7 +100,7 @@ extension LibraryViewModel {
             self.assetCandidates = try await self.provider.listAssetCandidates()
             self.assetVolumes = try await self.provider.listAssetVolumes()
             Self.postLibraryChange()
-            await self.reload()
+            await self.refreshPage(0)
         }
     }
 
@@ -169,7 +160,7 @@ extension LibraryViewModel {
                 oldRoot: oldRoot, newRoot: newRoot, fileCount: rewritten)
             self.assetVolumes = try await self.provider.listAssetVolumes()
             Self.postLibraryChange()
-            await self.reload()
+            await self.refreshPage(0)
         }
     }
 
@@ -194,17 +185,12 @@ extension LibraryViewModel {
     private func performSupportMutation(_ operation: @escaping () async throws -> Void) async {
         guard !isSupportBusy else { return }
         isSupportBusy = true
+        actionError = nil
         defer { isSupportBusy = false }
         do {
             try await operation()
-            actionError = nil
         } catch {
             actionError = CommandError(error)
         }
-    }
-
-    /// 按当前已提交筛选取第一页（offset 0）。
-    private func reload() async {
-        await fetchPage(0, isFirst: true)
     }
 }

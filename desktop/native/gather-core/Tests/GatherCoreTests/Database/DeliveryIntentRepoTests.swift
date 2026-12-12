@@ -1,9 +1,6 @@
 // desktop/native/gather-core/Tests/GatherCoreTests/Database/DeliveryIntentRepoTests.swift
 // Cut 2 / S3：delivery_intents 持久化层的行为门禁。
 //
-// 建库口径与 DeliveryRepoTests 一致：DBConnection(path: ":memory:") + exec(SchemaCurrent.createSQL)，
-// 不走迁移链（V1 新建库）。
-//
 // 覆盖面：
 // 1. prepare：显式列 + 参数绑定、路径归一化、payload 往返、自增 id；
 // 2. advance：prepared → fileDone → applied 合法链；跳相位/回退/自迁移显式抛错；
@@ -14,50 +11,16 @@
 
 import Foundation
 import Testing
+import GatherTestSupport
 @testable import GatherProtocol
 @testable import GatherPersistence
 
 // MARK: - fixtures
 
-private func makeIntentDB() throws -> DBConnection {
-    let db = try DBConnection(path: ":memory:")
-    try db.exec(SchemaCurrent.createSQL)
-    return db
-}
-
 private func intentCount(_ db: DBConnection, _ phase: String? = nil) throws -> Int {
-    let sql: String
-    let values: [DBValue?]
-    if let phase {
-        sql = "SELECT COUNT(*) FROM delivery_intents WHERE phase = ?"
-        values = [.text(phase)]
-    } else {
-        sql = "SELECT COUNT(*) FROM delivery_intents"
-        values = []
-    }
-    guard let row = try db.prepare(sql).get(values) else { return 0 }
-    return Int(row[0].intValue ?? 0)
-}
-
-private func intentTableSQL(_ db: DBConnection) throws -> String? {
-    try db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
-        .get([.text("delivery_intents")])?[0].textValue
-}
-
-/// 从 CREATE TABLE 文本里取出 CHECK (column IN ('a','b',...)) 的取值集合。
-private func intentCheckValues(_ sql: String, column: String) throws -> Set<String> {
-    let marker = column + " IN ("
-    guard let range = sql.range(of: marker) else {
-        throw DeliveryIntentRepoError.missingColumn("CHECK " + marker)
-    }
-    let rest = sql[range.upperBound...]
-    guard let end = rest.firstIndex(of: ")") else {
-        throw DeliveryIntentRepoError.invalidArgument("CHECK 未闭合: " + marker)
-    }
-    return Set(rest[..<end].split(separator: ",").map {
-        $0.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "'"))
-    })
+    let sql = "SELECT COUNT(*) FROM delivery_intents"
+    guard let phase else { return try rowCount(db, sql) }
+    return try rowCount(db, sql + " WHERE phase = ?", [.text(phase)])
 }
 
 // MARK: - 测试
@@ -67,7 +30,7 @@ struct DeliveryIntentRepoTests {
     private let otherXmp = "/v/IMG_2.xmp"
 
     private func makeRepo() throws -> (DBConnection, DeliveryIntentRepo) {
-        let db = try makeIntentDB()
+        let db = try makeVersionedTestDB()
         return (db, DeliveryIntentRepo(connection: db))
     }
 
@@ -323,13 +286,13 @@ struct DeliveryIntentRepoTests {
     // MARK: schema 对齐
 
     @Test func intentEnumsMatchSchemaCheckConstraints() throws {
-        let db = try makeIntentDB()
+        let db = try makeVersionedTestDB()
         defer { db.close() }
 
-        let sql = try #require(try intentTableSQL(db))
-        #expect(try intentCheckValues(sql, column: "kind")
+        let sql = try #require(try DeliveryTestSupport.tableSQL(db, "delivery_intents"))
+        #expect(try DeliveryTestSupport.checkValues(sql, column: "kind")
             == Set(DeliveryIntentKind.allCases.map(\.rawValue)))
-        #expect(try intentCheckValues(sql, column: "phase")
+        #expect(try DeliveryTestSupport.checkValues(sql, column: "phase")
             == Set(DeliveryIntentPhase.allCases.map(\.rawValue)))
         #expect(DeliveryIntentPhase.applied.isTerminal)
         #expect(!DeliveryIntentPhase.fileDone.isTerminal)

@@ -15,44 +15,17 @@
 // 9. 跨模块 item（P1-8）：其它模块 pending/failed 阻断整条 cleanup 且不碰文件；
 //    其它模块全 synced 时只清本模块 item、保留交付；清干净后正常删除。
 //
-// 建库口径与 DeliveryRepoTests 一致：DBConnection(path: ":memory:") + exec(SchemaCurrent.createSQL)。
+// 每个用例使用独立的内存测试库，并设置当前 user_version。
 
 import Foundation
 import Testing
+import Synchronization
+import GatherTestSupport
 @testable import GatherProtocol
 @testable import GatherPersistence
-@testable import GatherAnalysis
-@testable import GatherApplication
 @testable import GatherDelivery
 
 // MARK: - fixtures
-
-private func makeCoordinatorV1DB() throws -> DBConnection {
-    let db = try DBConnection(path: ":memory:")
-    try db.exec(SchemaCurrent.createSQL)
-    return db
-}
-
-private func coordinatorInsertSession(_ db: DBConnection, _ id: String) throws {
-    _ = try db.prepare("""
-        INSERT INTO sessions (id, name, status, reload_acked_at, created_at, updated_at)
-        VALUES (?, '', 'draft', '2026-01-01T00:00:00.000Z',
-                '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
-        """).run([.text(id)])
-}
-
-private func coordinatorInsertPhoto(
-    _ db: DBConnection,
-    id: String,
-    sessionId: String
-) throws {
-    _ = try db.prepare("""
-        INSERT INTO photos (id, session_id, filepath, filename, created_at, updated_at)
-        VALUES (?, ?, ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
-        """).run([
-            .text(id), .text(sessionId), .text("/photos/" + id + ".jpg"), .text(id + ".jpg"),
-        ])
-}
 
 private enum FakeFileError: Error, Equatable {
     case injected
@@ -88,9 +61,9 @@ private struct CoordinatorHarness {
         fingerprint: @escaping DeliveryFingerprintProvider = { _ in "fp-current" },
         fileLock: XMPFileLock = XMPFileLock()
     ) throws {
-        let db = try makeCoordinatorV1DB()
-        try coordinatorInsertSession(db, "s1")
-        try coordinatorInsertSession(db, "s2")
+        let db = try makeVersionedTestDB()
+        try DeliveryTestSupport.insertAckedSession(db, "s1")
+        try DeliveryTestSupport.insertAckedSession(db, "s2")
         let deliveryRepo = DeliveryRepo(connection: db)
         let intentRepo = DeliveryIntentRepo(connection: db)
         let files = RecordingDeliveryFilePort()
@@ -112,7 +85,7 @@ private struct CoordinatorHarness {
     }
 
     func insertPhoto(_ id: String, sessionId: String = "s1") throws {
-        try coordinatorInsertPhoto(db, id: id, sessionId: sessionId)
+        try DeliveryTestSupport.insertPhoto(db, id: id, sessionId: sessionId)
     }
 
     /// §5.4-2：清掉 reload-ack 验证门禁（session 默认已确认）。
@@ -171,36 +144,6 @@ private final class NewInputInjector: @unchecked Sendable {
             )
         }
         return "fp-current"
-    }
-}
-
-/// 并发 replay 的确定性闸门：第一路在文件阶段（已 claim）挂起，第二路走到 claim。
-private actor ReplayRaceGate {
-    private var entered = false
-    private var released = false
-    private var enteredWaiter: CheckedContinuation<Void, Never>?
-    /// 回归路径（claim 退回 per-flow）会有两路同时进入闸门；必须全部释放，
-    /// 否则测试会挂在 first.value 上，而不是给出可读的断言失败。
-    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
-
-    /// 进入文件阶段后挂起；测试用它确认 claim 已被持有。
-    func enterAndWait() async {
-        entered = true
-        enteredWaiter?.resume()
-        enteredWaiter = nil
-        if released { return }
-        await withCheckedContinuation { releaseWaiters.append($0) }
-    }
-
-    func waitForEntry() async {
-        if entered { return }
-        await withCheckedContinuation { enteredWaiter = $0 }
-    }
-
-    func release() {
-        released = true
-        for waiter in releaseWaiters { waiter.resume() }
-        releaseWaiters.removeAll()
     }
 }
 
@@ -614,16 +557,16 @@ struct DeliveryCoordinatorTests {
     /// 直接跳过；跳过的原因只能是 XMP_CLEANUP_REPLAY_CLAIMED，不得再出现
     /// rowNotFound → XMP_CLEANUP_ADVANCE_FAILED 的假失败。
     ///
-    /// 确定性来自两个闸门：
-    /// 1. 第一路在文件阶段（claim 之后）被 ReplayRaceGate 挂起；
+    /// 通过以下顺序确保两次 replay 重叠。
+    /// 1. 第一路在文件阶段（claim 之后）被 AsyncGate 挂起；
     /// 2. 测试等它进入后再启动第二路，确保第二路看到的是「已被 claim 的 intent」。
     /// 若 claim 退回 per-flow，第二路会在 fileLock 上排队；释放第一路后它仍会
     /// 执行，断言会明确失败（不会把测试永久挂死）。
     @Test func concurrentReplaySameIntentClaimsOnceAndSkipsWithoutAdvanceFailure() async throws {
-        let gate = ReplayRaceGate()
+        let gate = AsyncGate()
         let harness = try CoordinatorHarness(
             fingerprint: { _ in
-                await gate.enterAndWait()
+                await gate.wait()
                 return "fp-current"
             },
             fileLock: XMPFileLock()
@@ -640,13 +583,16 @@ struct DeliveryCoordinatorTests {
 
         let coordinator = harness.coordinator
         let first = Task { try await coordinator.replay() }
-        await gate.waitForEntry()
+        #expect(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
 
-        let second = Task { try await coordinator.replay() }
-        // 正常路径：第二路在 150ms 内完成 claim 失败并返回。回归路径：它排在
-        // fileLock 上等待；这里先释放第一路，再统一断言，避免测试自身死锁。
-        try? await Task.sleep(for: .milliseconds(150))
-        await gate.release()
+        let secondFinished = Mutex(false)
+        let second = Task {
+            defer { secondFinished.withLock { $0 = true } }
+            return try await coordinator.replay()
+        }
+        // 若第二路错误地阻塞在 fileLock 上，等待超时后仍放行第一路，避免测试死锁。
+        #expect(await waitUntilCondition(interval: 0.001) { secondFinished.withLock { $0 } })
+        gate.release()
 
         let firstResult = try await first.value
         let secondResult = try await second.value

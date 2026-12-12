@@ -330,38 +330,6 @@ struct APIExportTests {
 
 // MARK: - Metadata 端口替身
 
-/// 并发用例的放行闸（AsyncGate 未标 Sendable，不能捕获进 @Sendable 的
-/// XMPProvider.onRestore 钩子；实现与 Support/AsyncGate 相同，仅本文件使用）。
-private final class MetadataTestGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuations: [CheckedContinuation<Void, Never>] = []
-    private var released = false
-
-    func wait() async {
-        let mustWait: Bool = {
-            lock.lock()
-            defer { lock.unlock() }
-            if released { return false }
-            return true
-        }()
-        guard mustWait else { return }
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            continuations.append(continuation)
-            lock.unlock()
-        }
-    }
-
-    func release() {
-        lock.lock()
-        released = true
-        let pending = continuations
-        continuations.removeAll()
-        lock.unlock()
-        pending.forEach { $0.resume() }
-    }
-}
-
 /// 一次性触发标记（注入钩子防重入）。
 private final class OnceFlag: @unchecked Sendable {
     private let lock = NSLock()
@@ -988,7 +956,7 @@ struct APIMetadataTests {
         // R5：不再有进程级 .shared；测试显式构造唯一实例并注入（与生产组合根同构）。
         let lock = XMPFileLock()
         let fixture = try MetadataAPIFixture(xmp: xmp, fileLock: lock)
-        let gate = MetadataTestGate()
+        let gate = AsyncGate()
         defer {
             gate.release()
             fixture.cleanup()
@@ -999,11 +967,7 @@ struct APIMetadataTests {
         _ = try fixture.seedOrphan(photoId: photoId, status: .synced, backupPath: backup)
         xmp.existingFiles = [backup]
 
-        let entered = LockedFlag()
-        xmp.onRestore = {
-            entered.set()
-            await gate.wait()
-        }
+        xmp.onRestore = { await gate.wait() }
         let api = fixture.api
         let restoreTask = Task {
             try await api.resolveOrphan(Confirmed(
@@ -1011,7 +975,7 @@ struct APIMetadataTests {
                 source: .test))
         }
 
-        #expect(await waitUntilCondition { entered.isSet }, "restore 必须进入文件阶段")
+        #expect(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 }, "restore 必须进入文件阶段")
         #expect(
             await lock.isActive(path: xmpPath),
             "复核→restore→事后复核期间必须持有共享锁")
@@ -1043,7 +1007,7 @@ struct APIMetadataTests {
         let lock = XMPFileLock()
         let xmp = MetadataTestXMPProvider()
         let fixture = try MetadataAPIFixture(xmp: xmp, fileLock: lock)
-        let gate = MetadataTestGate()
+        let gate = AsyncGate()
         defer {
             gate.release()
             fixture.cleanup()
@@ -1060,17 +1024,13 @@ struct APIMetadataTests {
         xmp.content = [photoPath: MetadataWriteAttributes(keywords: ["before"])]
         xmp.backupContent = [backup: MetadataWriteAttributes(keywords: ["before"])]
 
-        let restoreEntered = LockedFlag()
-        xmp.onRestore = {
-            restoreEntered.set()
-            await gate.wait()
-        }
+        xmp.onRestore = { await gate.wait() }
         let restoreTask = Task {
             try await api.resolveOrphan(Confirmed(
                 try MetadataResolveOrphanInput(xmpPath: xmpPath, action: .restore),
                 source: .test))
         }
-        #expect(await waitUntilCondition { restoreEntered.isSet }, "先进入慢 restore 并持锁")
+        #expect(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 }, "先进入慢 restore 并持锁")
 
         // 新输入 + 真实 writeback：preview 推进 revision 并重开交付；execute 的
         // backup/read/write 必须与 orphan restore 共用同一把锁而排队。

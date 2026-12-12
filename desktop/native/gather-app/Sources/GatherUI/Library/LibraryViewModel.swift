@@ -1,27 +1,6 @@
 // desktop/native/gather-app/Sources/GatherUI/Library/LibraryViewModel.swift
-// Phase 3.2 Library（全局图库）：视图模型（服务可注入，同进程直连类型化 API）。
-//
-// Cut 1 / B6b：metadata.orphans / resolve_orphan 已迁移到 AppServices.metadata
-// （MetadataAPI）；孤立 XMP 列表改 async 拉取，处置只经 Confirmed<T>。
-// TS 源: desktop/src/renderer/pages/Library/index.tsx（buildCriteria / PAGE_SIZE /
-//       useDebouncedValue / 分页 offset 语义）
-//       + api/filter.ts photosGlobal（filter.photos_global 形状）
-//
-// 差异说明（有意）：
-// - TS 的 react-query 缓存 + criteriaKey/page 联动 → 显式防抖提交
-//   （search/keyword/directory/person 四个自由文本字段 300ms，其余字段立即）；
-// - 智能相册、RAW/JPEG 资产关联、孤立 XMP 与离线卷操作均通过类型化 API 展示；
-// - 分页为 offset 形态（filter.photos_global 的 limit/offset 钳制在路由内）。
-//
-// Cut 4 / 4c-2j：796 行 -> 7 文件（行为不变）。本文件只保留筛选状态/
-// buildCriteria / Provider 协议与 Live 实现 / VM 状态与 init；行为按域拆到六个
-// extension：+Load（加载/支持数据/破坏性动作）、+Filter（筛选提交/计数）、
-// +Paging（分页/区间文案）、+Fetch（取数/代次守卫）、+EventRefresh（终态合并）、
-// +ErrorText（错误码文案）。跨文件 extension 的写回属性由 private(set) 放宽为
-// public internal(set)（模块外仍只读），私有存储/任务句柄由 private 放宽为
-// internal；声明、默认值、判据与文案逐字未动。
 import Foundation
-import AppKit
+import Observation
 import GatherProtocol
 
 /// 一次「重新关联存储卷」的结果。
@@ -64,13 +43,9 @@ public struct LibraryFilterState: Equatable, Sendable {
 
     public init() {}
 
-    /// 需防抖的自由文本字段（TS useDebouncedValue 包裹的四个）。
-    /// Swift 6 迁移：WritableKeyPath 非 Sendable，静态存储会触发
-    /// MutableGlobalVariable；改为只读计算属性（每次构造新 Set，无共享存储，
-    /// 调用点语义不变：仅做 contains 判定）。
-    public static var debouncedFields: Set<WritableKeyPath<LibraryFilterState, String>> {
+    /// 四个自由文本字段，键路径仅创建一次。
+    public static let debouncedFields: Set<WritableKeyPath<LibraryFilterState, String> & Sendable> =
         [\.search, \.keyword, \.directory, \.person]
-    }
 }
 
 /// TS: Library/index.tsx buildCriteria（Library.tsx:52-91）—— 逐字段映射为
@@ -155,10 +130,7 @@ public func buildLibraryCriteria(_ state: LibraryFilterState) -> FilterGroup {
     if !year.isEmpty { add("date_taken", .startsWith, .string(year)) }
 
     if let recentDays = Int(state.recentDays) {
-        // TS: Date.now() - N 天 → ISO8601（毫秒精度字符串）。
-        let since = ISO8601DateFormatter().string(
-            from: Date().addingTimeInterval(-Double(recentDays) * 86_400)
-        )
+        let since = Date().addingTimeInterval(-Double(recentDays) * 86_400).ISO8601Format()
         add("created_at", .gte, .string(since))
     }
     return FilterGroup(logic: .and, conditions: conditions)
@@ -284,58 +256,44 @@ public final class LibraryViewModel {
 
     let provider: LibraryDataProvider
     let debounceDelay: Duration
-    var debounceTask: Task<Void, Never>?
-    var fetchTask: Task<Void, Never>?
-    var eventRefreshTask: Task<Void, Never>?
-    /// 数据代数（D06）：筛选/相册/会话条件变化即递增，在途响应返回后代数不符就整份
-    /// 作废。旧实现依赖 `fetchTask?.cancel()`，而旧字符串命令的 continuation
-    /// 请求无法被真正取消——慢的旧请求会覆盖新筛选的结果。
-    var fetchGeneration = 0
-    /// 同代内的请求序号（P2-7）：最新请求胜出，旧响应不得回退用户翻页。
-    var requestSequence = 0
-    var latestRequestID = 0
-    var committed: LibraryFilterState = LibraryFilterState()
+    @ObservationIgnored var debounceTask: Task<Void, Never>?
+    @ObservationIgnored var fetchTask: Task<Void, Never>?
+    @ObservationIgnored var eventRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var latestRequestID = 0
+    var pendingPage: Int?
+    @ObservationIgnored var committed = LibraryFilterState()
+    // 分页与分面共用查询快照，避免「最近 N 天」的时间边界随翻页漂移。
+    @ObservationIgnored var committedCriteria = FilterGroup(logic: .and, conditions: [])
+    @ObservationIgnored var committedSessionID: String?
 
-    // MARK: - P1 / C：facet
-
-    /// 各维计数（相机/镜头/ISO/年份/色标）；空 = 未加载或库为空。
     var facets: [PhotoFacetGroup] = []
-    /// 每维最多展示的桶数（避免面板被长尾撑爆）。
     static let facetLimit = 40
+    /// 照片查询成功后才启动分面，翻页复用计数；切换范围立即废弃旧响应。
+    var facetRevision: Int?
 
-    /// 请求代数：连续改筛选时旧响应可能后到，只接受最后一次的结果。
-    private var facetsRequestID = 0
-
-    /// 重新计算 facet：基于**已提交**的筛选（与网格一致），不是正在编辑的草稿。
     func refreshFacets() async {
-        facetsRequestID &+= 1
-        let requestID = facetsRequestID
-        let criteria = buildLibraryCriteria(committed)
+        guard let revision = facetRevision, !Task.isCancelled else { return }
         do {
             let next = try await provider.facets(
-                criteria: criteria,
-                sessionId: sessionFilter.isEmpty ? nil : sessionFilter,
+                criteria: committedCriteria, sessionId: committedSessionID,
                 dimensions: ["camera", "lens", "iso", "year", "label", "scene", "person"],
                 limit: Self.facetLimit
             )
-            guard facetsRequestID == requestID else { return }
+            guard facetRevision == revision, !Task.isCancelled else { return }
             facets = next
-            actionError = nil
         } catch {
-            guard facetsRequestID == requestID else { return }
+            guard facetRevision == revision, !Task.isCancelled else { return }
             facets = []
             actionError = CommandError(error)
         }
     }
-    /// 当前已提交的 criteriaKey（TS criteriaKey = JSON.stringify(criteria)）。
-    var criteriaKey = ""
 
     public internal(set) var phase: LoadPhase = .loading
     public internal(set) var sessions: [SessionData] = []
     public internal(set) var photos: [GlobalPhotoResult] = []
     public internal(set) var total = 0
     public internal(set) var page = 0
-    public internal(set) var isFetching = false
+    public var isFetching: Bool { pendingPage != nil }
     public internal(set) var actionError: CommandError?
     public internal(set) var albums: [SmartAlbumData] = []
     public internal(set) var assetCandidates: [AssetLinkCandidateData] = []

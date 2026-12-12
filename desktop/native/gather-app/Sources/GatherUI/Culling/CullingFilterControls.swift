@@ -92,7 +92,7 @@ struct CullingFilterControls: View {
                 .font(GatherFont.secondary)
 
             Button(l10n("重置筛选")) {
-                Task { await viewModel.resetFiltersIncludingClientProjection() }
+                Task { await viewModel.resetFilters() }
             }
             .gatherButton(.tertiary, size: .small)
 
@@ -174,14 +174,18 @@ struct CullingFilterControls: View {
                 }
             }
         }
-        .task {
-            // 挑片页进入时预取人物候选（失败不影响其它筛选）。
-            personNames = await viewModel.personFilterNames()
+        // 在工作区就绪时取一次全局候选。空结果也有效，单张打分无需反复查询。
+        .task(id: viewModel.page == nil ? nil : viewModel.sessionId) {
+            guard viewModel.page != nil else { return }
+            let names = await viewModel.personFilterNames()
+            guard !Task.isCancelled else { return }
+            personNames = names
         }
-        .onChange(of: viewModel.pageVersion) { _, _ in
-            // 首次进页时 PhotoAPI 可能还没接好/首屏未到：有页后再补一次候选。
-            guard personNames.isEmpty else { return }
-            Task { personNames = await viewModel.personFilterNames() }
+        .onChange(of: viewModel.unfilteredPage?.assets.count) { _, _ in
+            // 无远端候选时，续页中新出现的人物仍应可选。
+            if personNames.isEmpty || viewModel.photoAPI == nil {
+                personNames = viewModel.localPersonNames()
+            }
         }
         .disabled(isBusy)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -204,42 +208,42 @@ struct CullingFilterControls: View {
     private var unreviewedOnlyBinding: Binding<Bool> {
         Binding(
             get: { viewModel.filterState.unreviewedOnly },
-            set: { value in Task { await viewModel.setFilterStateKeepingClientProjection { $0.unreviewedOnly = value } } }
+            set: { value in Task { await viewModel.setFilterState { $0.unreviewedOnly = value } } }
         )
     }
 
     private var pickStateBinding: Binding<PickState?> {
         Binding(
             get: { viewModel.filterState.pickState },
-            set: { value in Task { await viewModel.setFilterStateKeepingClientProjection { $0.pickState = value } } }
+            set: { value in Task { await viewModel.setFilterState { $0.pickState = value } } }
         )
     }
 
     private var ratingBinding: Binding<Int?> {
         Binding(
             get: { viewModel.filterState.rating },
-            set: { value in Task { await viewModel.setFilterStateKeepingClientProjection { $0.rating = value } } }
+            set: { value in Task { await viewModel.setFilterState { $0.rating = value } } }
         )
     }
 
     private var colorFilterBinding: Binding<CaptureOneColorLabel?> {
         Binding(
             get: { viewModel.filterState.colorLabel },
-            set: { value in Task { await viewModel.setFilterStateKeepingClientProjection { $0.colorLabel = value } } }
+            set: { value in Task { await viewModel.setFilterState { $0.colorLabel = value } } }
         )
     }
 
     private var qualityStatusBinding: Binding<CullingFilterQualityStatus?> {
         Binding(
             get: { viewModel.filterState.qualityStatus },
-            set: { value in Task { await viewModel.setFilterStateKeepingClientProjection { $0.qualityStatus = value } } }
+            set: { value in Task { await viewModel.setFilterState { $0.qualityStatus = value } } }
         )
     }
 
     private var conflictOnlyBinding: Binding<Bool> {
         Binding(
             get: { viewModel.filterState.metadataConflictOnly },
-            set: { value in Task { await viewModel.setFilterStateKeepingClientProjection { $0.metadataConflictOnly = value } } }
+            set: { value in Task { await viewModel.setFilterState { $0.metadataConflictOnly = value } } }
         )
     }
 

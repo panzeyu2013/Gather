@@ -132,15 +132,17 @@ public final class PhotoRepo: Sendable {
     /// 此处仅排序别名：SQL 文本稳定，便于语句缓存；不再本地维护字面量清单）。
     public static let rawExtensions: [String] = PhotoFileTypes.sortedRawExtensions
 
-    /// TS: RAW_EXTENSION_LIKE_SQL —— 由 RAW_EXTENSIONS 推导的 SQL 片段
-    /// （`(LOWER(p2.filename) LIKE '%.nef' OR ...)`，需 p2 表别名）。
-    /// RAW 变体判定（按文件名扩展名）的**唯一**定义，别名可换。
-    /// 整个 OR 链外包一层括号：嵌入 AND/OR 复合表达式时优先级才正确
-    /// （CASE WHEN / ORDER BY 单表达式位置本可省略，收敛为一种安全形态）。
+    // 含点的扩展名按长度分组，现有清单每行只需截取、转小写一次。
+    // 保留长度分组和稳定顺序，新增不同长度的后缀无需修改查询。
+    private static let rawSuffixes = Dictionary(grouping: rawExtensions, by: \.count)
+        .map { (length: $0.key, values: $0.value.map { "'\($0)'" }.joined(separator: ", ")) }
+        .sorted { $0.length < $1.length }
+
+    /// RAW 变体判定只看文件名末尾，别名可换，外层括号保证组合谓词的优先级。
     public static func rawVariantSQL(alias: String) -> String {
-        let clauses = rawExtensions
-            .map { "LOWER(\(alias).filename) LIKE '%\($0)'" }
-            .joined(separator: " OR ")
+        let clauses = rawSuffixes.map {
+            "LOWER(substr(\(alias).filename, -\($0.length))) IN (\($0.values))"
+        }.joined(separator: " OR ")
         return "(\(clauses))"
     }
 

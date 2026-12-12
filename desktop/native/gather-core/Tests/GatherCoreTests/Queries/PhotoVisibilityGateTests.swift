@@ -92,10 +92,11 @@ struct PhotoVisibilityGateTests {
                     Issue.record("无法读取源码文件 \(url.path)：\(error)")
                     continue
                 }
-                // 注释里引用 SQL（解释"为什么不能这么写"）不该判红：把整行注释抹成
-                // 等长空格再扫描；换行保留，行号换算不受影响。
-                text = Self.strippingLineComments(text)
                 scannedInRoot += 1
+                // 所有规则都要求出现 archived_at 或 archivedAt。先读完并计入扫描量，
+                // 再跳过无关文件的逐行注释清理和多轮正则匹配。
+                guard text.range(of: "archived", options: .caseInsensitive) != nil else { continue }
+                text = Self.strippingLineComments(text)
                 let source = text as NSString
                 let fullRange = NSRange(location: 0, length: source.length)
                 // 拼接片段：引号里带 archived_at 且带比较运算符、但没有 SQL 动词。

@@ -34,9 +34,10 @@ public final class TriageRepo: TriageRepository {
         let reps = try loadRepresentatives(sessionId: sessionId, photos: photos)
         let repByPhoto = reps.repByPhoto
 
-        let qualityByFile = try loadQuality(assetFileIds: Array(Set(photos.compactMap(\.assetFileId))))
+        let fileIds = Array(Set(photos.compactMap(\.assetFileId)))
+        let qualityByFile = try loadQuality(assetFileIds: fileIds)
         let modelByFile = includeModelReview
-            ? try loadModelReviews(assetFileIds: Array(Set(photos.compactMap(\.assetFileId))))
+            ? try loadModelReviews(assetFileIds: fileIds)
             : [:]
         let dimensions = Dictionary(
             uniqueKeysWithValues: photos.map { ($0.id, (width: $0.width, height: $0.height)) })
@@ -183,6 +184,17 @@ public final class TriageRepo: TriageRepository {
         return (Int(row?[0].intValue ?? 0), row?[1].intValue ?? 0)
     }
 
+    /// 摘要、筛选和清理使用相同的整组人工决策集合。单独绑定 sessionId，
+    /// 让 SQLite 只构造一次 IN 集合，避免逐条建议重扫决策。内连接保证 p2.id 非 NULL。
+    static let humanDecidedAssetIdsSQL = """
+        SELECT COALESCE(NULLIF(p2.asset_id, ''), p2.id)
+        FROM culling_decisions d
+        JOIN photos p2 ON p2.id = d.photo_id
+        WHERE d.session_id = ?
+          AND d.decision_source IN \(CullingDecisionSource.humanDecisionSQLList)
+          AND d.decision <> 'pending'
+        """
+
     public func deleteSuggestionsForManualAssets(sessionId: String) throws {
         _ = try connection.prepare("""
             DELETE FROM triage_suggestions
@@ -190,14 +202,7 @@ public final class TriageRepo: TriageRepository {
               AND photo_id IN (
                 SELECT p.id FROM photos p
                 WHERE p.session_id = ?
-                  AND COALESCE(NULLIF(p.asset_id, ''), p.id) IN (
-                    SELECT DISTINCT COALESCE(NULLIF(p2.asset_id, ''), p2.id)
-                    FROM culling_decisions d
-                    JOIN photos p2 ON p2.id = d.photo_id
-                    WHERE d.session_id = ?
-                      AND d.decision_source IN \(CullingDecisionSource.humanDecisionSQLList)
-                      AND d.decision <> 'pending'
-                  )
+                  AND COALESCE(NULLIF(p.asset_id, ''), p.id) IN (\(Self.humanDecidedAssetIdsSQL))
               )
             """).run([.text(sessionId), .text(sessionId), .text(sessionId)])
     }
@@ -291,54 +296,26 @@ public final class TriageRepo: TriageRepository {
         policyVersion: String,
         fingerprint: String
     ) throws -> TriageSummary {
-        // 空行不再等于“过期”：只有存在可生成候选（未人工决策的代表行）时才算 stale。
-        // 全人工/全无质量/空会话都返回 stale=false 与 0 计数，而不是永久“已过期”。
-        let eligible = try eligibleSuggestionCount(sessionId: sessionId)
-        // 只聚合，不把所有 suggestion 的 reasons_json 解码进 Swift（20k 时是纯浪费）。
-        // 人工决策按资产排除：RAW+JPEG 任一成员被人工裁决，整条资产的建议都不计数。
-        let manualExclusion = """
-            NOT EXISTS (
-              SELECT 1 FROM culling_decisions d
-              JOIN photos p2 ON p2.id = d.photo_id
-              WHERE d.session_id = t.session_id
-                AND d.decision_source IN \(CullingDecisionSource.humanDecisionSQLList)
-                AND d.decision <> 'pending'
-                AND COALESCE(NULLIF(p2.asset_id, ''), p2.id)
-                    = COALESCE(NULLIF(p.asset_id, ''), p.id)
-            )
-            """
+        // 一次聚合同时取时效和各类计数，任何变体被人工裁决都要排除整组。
         let stats = try connection.prepare("""
             SELECT COUNT(*), MAX(t.computed_at),
                    SUM(CASE WHEN t.policy_version != ? OR t.input_fingerprint != ?
-                            THEN 1 ELSE 0 END)
+                            THEN 1 ELSE 0 END),
+                   SUM(t.verdict = 'keep'), SUM(t.verdict = 'reject'), SUM(t.verdict = 'review')
             FROM triage_suggestions t
             JOIN photos p ON p.id = t.photo_id
-            WHERE t.session_id = ? AND \(manualExclusion)
+            WHERE t.session_id = ?
+              AND COALESCE(NULLIF(p.asset_id, ''), p.id) NOT IN (\(Self.humanDecidedAssetIdsSQL))
               AND \(PhotoVisibility.visiblePredicate())
-            """).get([.text(policyVersion), .text(fingerprint), .text(sessionId)])
+            """).get([.text(policyVersion), .text(fingerprint), .text(sessionId), .text(sessionId)])
         let total = Int(stats?[0].intValue ?? 0)
         let generatedAt = stats?[1].textValue ?? ""
         let mismatched = Int(stats?[2].intValue ?? 0)
-        let stale = (total == 0 && eligible > 0) || mismatched > 0
-
-        var keep = 0, reject = 0, review = 0
-        let verdictRows = try connection.prepare("""
-            SELECT t.verdict, COUNT(*)
-            FROM triage_suggestions t
-            JOIN photos p ON p.id = t.photo_id
-            WHERE t.session_id = ? AND \(manualExclusion)
-              AND \(PhotoVisibility.visiblePredicate())
-            GROUP BY t.verdict
-            """).query([.text(sessionId)])
-        for row in verdictRows {
-            let count = Int(row[1].intValue ?? 0)
-            switch row[0].textValue {
-            case TriageVerdict.keep.rawValue: keep = count
-            case TriageVerdict.reject.rawValue: reject = count
-            case TriageVerdict.review.rawValue: review = count
-            default: break
-            }
-        }
+        let keep = Int(stats?[3].intValue ?? 0)
+        let reject = Int(stats?[4].intValue ?? 0)
+        let review = Int(stats?[5].intValue ?? 0)
+        // 只有空摘要才需要额外区分「无候选」与「有候选但尚未生成」。
+        let stale = total == 0 ? try eligibleSuggestionCount(sessionId: sessionId) > 0 : mismatched > 0
         let coverage = try coverage(sessionId: sessionId)
         return TriageSummary(
             counts: TriageCounts(

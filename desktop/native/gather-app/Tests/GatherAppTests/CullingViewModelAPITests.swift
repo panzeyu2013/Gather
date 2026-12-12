@@ -161,11 +161,11 @@ private actor StubCullingAPI: CullingAPI {
     private(set) var triageGenerateCalls = 0
 
     /// 回归用：让 update 在返回前挂起，连拍才能真正重叠。
-    var updateDelay = Duration.zero
+    private var updateGate: AsyncGate?
 
     func setPage(_ value: CullingPage) { pageResult = value }
     func setPageResults(_ values: [CullingPage]) { pageResultsQueue = values }
-    func setUpdateDelay(_ value: Duration) { updateDelay = value }
+    func setUpdateGate(_ gate: AsyncGate) { updateGate = gate }
     func setUpdateSelectionResult(_ value: CullingSelectionUpdateResult) {
         updateSelectionResult = value
     }
@@ -220,8 +220,7 @@ private actor StubCullingAPI: CullingAPI {
 
     func update(_ input: CullingUpdateInput) async throws -> CullingUpdateResult {
         updateInputs.append(input)
-        // 替身注入的响应延迟：模拟真实 CullingService 的异步写入，不是"等落定"的固定 sleep。
-        if updateDelay > .zero { try? await Task.sleep(for: updateDelay) }
+        await updateGate?.wait()
         if let updateError { throw updateError }
         return updateResult
     }
@@ -480,16 +479,24 @@ struct CullingViewModelAPITests {
             metadata: B6bMetadataAPIStub(), jobs: B5bJobAPIStub(), quality: B5bQualityAPIStub()
         )
         await vm.load()
-        await api.setUpdateDelay(.milliseconds(40))
+        let gate = AsyncGate()
+        await api.setUpdateGate(gate)
+        let initialGeneration = vm.commitGeneration
 
         async let first: Void = vm.commit(patch: CullingUpdatePatch(pickState: .picked))
         async let second: Void = vm.commit(patch: CullingUpdatePatch(pickState: .picked))
         async let third: Void = vm.commit(patch: CullingUpdatePatch(pickState: .picked))
+        // 三拍已登记，放行前只能有第一拍到达写入端口。
+        #expect(await waitUntilAsync {
+            vm.commitGeneration == initialGeneration + 3 && gate.waitingCount == 1
+        })
+        #expect(await api.updateInputs.count == 1)
+        gate.release()
         _ = await (first, second, third)
 
         let ids = await api.updateInputs.map(\.photoId)
         #expect(ids.count == 3)
-        #expect(Set(ids) == ["p1", "p2", "p3"], "三拍必须逐张前进；重复照片 = 过期 revision 冲突")
+        #expect(ids == ["p1", "p2", "p3"], "三拍必须逐张前进；重复照片 = 过期 revision 冲突")
     }
 
     @Test("batchUpdate：选中集合进类型化输入，返回的历史操作只 prepend 一次")
