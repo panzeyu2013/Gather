@@ -302,6 +302,7 @@ public final class JobService: @unchecked Sendable {
     struct ActiveRun {
         let controller: JobAbortSignal
         let weight: Int
+        var task: Task<Void, Never>?
     }
 
     let lock = NSLock()
@@ -538,6 +539,7 @@ public final class JobService: @unchecked Sendable {
     @discardableResult
     public func retryAfterSettling(_ id: String) async throws -> Bool {
         while true {
+            try Task.checkCancellation()
             let run = lock.withLock { activeRuns[id] }
             guard let run else { return try retry(id) }
             if let task = run.task {

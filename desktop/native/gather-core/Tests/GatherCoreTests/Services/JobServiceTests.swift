@@ -328,7 +328,7 @@ struct JobServiceTests {
         // 无视取消的执行器：走宽限兜底路径，cancelling 必须能离开。
         env.service.registerExecutor(type: .faceAnalyze, weight: 1) { _, _ in
             await gate.wait()
-            return nil
+            return "retried"
         }
         env.service.start()
         defer { Task { await env.service.stop() } }
@@ -346,6 +346,17 @@ struct JobServiceTests {
         } catch is JobCancelledError {
             // 预期
         }
+
+        // SQL 已取消，第一轮执行器仍在等待。重试须等旧执行器退出并清掉旧结果。
+        let hasTask = env.service.lock.withLock { env.service.activeRuns[job.id]?.task != nil }
+        try #require(hasTask)
+        let retry = Task { try await env.service.retryAfterSettling(job.id) }
+        gate.release()
+        let retried = try await retry.value
+        try #require(retried)
+        let result: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+        #expect(result == "retried")
+        #expect(try env.repo.get(job.id)?.attemptCount == 2)
     }
 
     @Test func cancelsQueuedJobAndEmitsRealTerminalFrame() async throws {

@@ -119,19 +119,24 @@ extension JobService {
                     + "weight=\(registration.weight) lease=\(leaseOwner) duration_ms=0",
                 level: .info)
 
-            Task { [weak self] in
+            // 与释放槽位互斥，避免短任务先完成，旧句柄随后覆盖同 ID 的重试。
+            lock.lock()
+            activeRuns[job.id]?.task = Task { [weak self] in
                 guard let self else { return }
                 await self.runClaimedJob(job: job, registration: registration, controller: controller)
             }
+            lock.unlock()
         }
     }
 
     private func removeActiveRun(id: String) {
         lock.lock()
         activeRuns.removeValue(forKey: id)
+        let grace = cancelGraceTasks.removeValue(forKey: id)
         // run 已结束：清掉起点，避免同 id retry 时复用旧 duration。
         runStartedAtMs.removeValue(forKey: id)
         lock.unlock()
+        grace?.cancel()
     }
 
     // MARK: - 执行
@@ -173,7 +178,6 @@ extension JobService {
         heartbeat.cancel()
         await settle(job: job, outcome: outcome, controller: controller)
         removeActiveRun(id: job.id)
-        clearGraceTask(id: job.id)
         pump()
     }
 
