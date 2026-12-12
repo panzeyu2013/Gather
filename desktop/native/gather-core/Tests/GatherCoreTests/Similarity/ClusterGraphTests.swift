@@ -318,10 +318,11 @@ struct ClusterGraphPipelineEntryPointTests {
         try compareNeighborhoods(hashes: hashes, thresholds: [65, -1, 0, 64, 2, 0, Int.max, 1])
     }
 
-    @Test("空图、完全图和零距离桶与逐对判定一致，覆盖位图字边界", arguments: [0, 1, 64, 65])
+    @Test("空图、完全图和零距离桶与逐对判定一致，覆盖位图字边界", arguments: [0, 1, 64, 65, 129])
     func boundaryTiers(nodeCount: Int) throws {
         let hashes = (0..<nodeCount).map { ["0", "00", "a", "A", "0A", "ff"][$0 % 6] }
-        for tiers in [[-1, 64, Int.max], [-1, 0, 64], [0, 1, 64]] {
+        // 距离 2、6 的并集包含低档需要跳过的节点，提前停止只能按实际命中数计。
+        for tiers in [[-1, 64, Int.max], [-1, 0, 64], [0, 1, 64], [0, 2, 6, 64]] {
             try compareNeighborhoods(hashes: hashes, thresholds: tiers)
         }
     }

@@ -135,18 +135,19 @@ public struct MultiThresholdTierGraph: NeighborhoodGraph, Sendable {
 
     @inline(__always)
     public func forEachNeighbor(of node: Int, _ body: (Int) -> Void) {
-        guard !emitTrivialNeighbors(node, degree: degrees[node], count: nodeCount, body) else { return }
+        var remaining = degrees[node]
+        guard !emitTrivialNeighbors(node, degree: remaining, count: nodeCount, body) else { return }
         let base = node * rowWords
         for word in 0..<rowWords {
             var bits = rows[base + word]
             while bits != 0 {
                 let other = (word << 6) + bits.trailingZeroBitCount
-                if let filter {
-                    if filter.distance(node, other) <= threshold { body(other) }
-                } else {
-                    body(other)
-                }
                 bits &= bits - 1
+                // 只计入当前档的邻居，找到最后一个后可跳过行末剩余的字。
+                if let filter, filter.distance(node, other) > threshold { continue }
+                body(other)
+                remaining -= 1
+                if remaining == 0 { return }
             }
         }
     }
