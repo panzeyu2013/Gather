@@ -94,6 +94,8 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
   启用模型推理、2 GB 备份、挑片分页和界面性能用例，将随机对照扩展到 200 步。
   CI 在临时目录下载 [scikit-image 的公开人像样本](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.astronaut)
   并按固定 SHA-256 校验。常规 PR 不下载样本。手动运行工作流仍用于发版。
+  对至少 1 GiB 的主库文件，备份专用连接将 `VACUUM INTO` 输出的页大小设为至少 16 KiB，
+  减少大字段的溢出页。主库页大小保持不变，恢复后沿用副本的页大小。
   两个包的 CI 作业并行，包内串行，以避免阻塞型锁耗尽
   小型 macOS runner 的协作线程池。
 - CI 的编译检查与测试都设置 `GATHER_STRICT_SOURCES=1`，让 SwiftPM 复用生产模块的编译结果。
