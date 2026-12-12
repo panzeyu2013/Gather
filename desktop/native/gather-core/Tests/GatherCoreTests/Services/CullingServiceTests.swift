@@ -1813,7 +1813,7 @@ struct CullingServicePerfTests {
         let harness = try makeCullingHarness()
         defer { harness.db.close() }
         try addPhoto(harness.db, id: "p1")
-        _ = try await harness.service.applyHistory(
+        _ = try harness.service.applyHistory(
             sessionId: "session",
             requestedEntries: [CullingHistoryApplyEntry(
                 photoId: "p1",

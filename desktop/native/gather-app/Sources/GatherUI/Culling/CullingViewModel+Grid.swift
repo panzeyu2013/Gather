@@ -82,7 +82,7 @@ extension CullingViewModel {
         // Wave5 batch4：人物/组视图是客户端投影，服务端 selection 不含这些条件——
         // 若仍按 scope 全选，会把用户**看不见**的照片写进选择集（随后 P/X 会误伤）。
         // 投影期间全选收敛为"已加载的可见页"，与屏幕一致。
-        guard !isShutdown else { return }
+        guard !isShutdown, !Task.isCancelled else { return }
         // 旧页面仍可见时，不能按尚未载入的条件把不可见照片选进来。
         if isLoading, let displayedQuery,
            displayedQuery.filters != filterState || displayedQuery.scope != scopeMode
@@ -99,7 +99,7 @@ extension CullingViewModel {
         let selection = selectionVersion
         // 点击、清空、人物或组视图切换都可能发生在同一次服务端加载内。
         func stillApplies() -> Bool {
-            !isShutdown && !isClientProjectionActive && selection == selectionVersion
+            !isShutdown && !Task.isCancelled && !isClientProjectionActive && selection == selectionVersion
                 && generation == loadGeneration && scope == currentAPIScope
         }
         do {

@@ -19,14 +19,14 @@ struct FullScanProbeTests {
   try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
   let photo = source.appendingPathComponent("sample.jpg"); try Data("photo".utf8).write(to: photo)
   let session = try SessionRepo(connection: db).create(name: "probe", source: "local", sourcePath: source.path)
-  try db.prepare("INSERT INTO photos (id, session_id, filepath, filename, checksum, status, width, height, created_at, updated_at) VALUES (?, ?, ?, ?, '', 'ready', 32, 24, '2026-01-01', '2026-01-01')").run([.text("p1"), .text(session.id), .text(photo.path), .text("sample.jpg")])
+  _ = try db.prepare("INSERT INTO photos (id, session_id, filepath, filename, checksum, status, width, height, created_at, updated_at) VALUES (?, ?, ?, ?, '', 'ready', 32, 24, '2026-01-01', '2026-01-01')").run([.text("p1"), .text(session.id), .text(photo.path), .text("sample.jpg")])
   let service = ExportService(photoRepo: PhotoRepo(connection: db), sessionRepo: SessionRepo(connection: db), connection: db)
   return (db, session.id, service, root, ExportOptions(scope: .session, variantPolicy: .preferred, format: .original, naming: ExportNaming(pattern: "{original}"), includeXmp: true, destination: root.appendingPathComponent("dest").path))
  }
  @Test func identityMustChangeFingerprint() throws {
   let (db,sid,service,root,options) = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
   let before = try service.deliveryFingerprint(sessionId: sid, options: options)
-  try db.prepare("UPDATE photos SET id = 'p2' WHERE id = 'p1'").run([])
+  _ = try db.prepare("UPDATE photos SET id = 'p2' WHERE id = 'p1'").run([])
   let after = try service.deliveryFingerprint(sessionId: sid, options: options)
   #expect(before != after)
  }
@@ -47,7 +47,7 @@ struct FullScanProbeTests {
  @Test func newRunMustNotClearOtherRunCancellation() throws {
   let (db,sid,service,root,options) = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
   let photo2 = root.appendingPathComponent("source/second.jpg"); try Data("second".utf8).write(to: photo2)
-  try db.prepare("INSERT INTO photos (id, session_id, filepath, filename, checksum, status, width, height, created_at, updated_at) SELECT 'p2', session_id, ?, 'second.jpg', checksum, status, width, height, created_at, updated_at FROM photos WHERE id = 'p1'").run([.text(photo2.path)])
+  _ = try db.prepare("INSERT INTO photos (id, session_id, filepath, filename, checksum, status, width, height, created_at, updated_at) SELECT 'p2', session_id, ?, 'second.jpg', checksum, status, width, height, created_at, updated_at FROM photos WHERE id = 'p1'").run([.text(photo2.path)])
   var nested = false
   var second = options; second.destination = root.appendingPathComponent("second-dest").path
   let result = try service.execute(sessionId: sid, options: options, onProgress: { _ in

@@ -273,11 +273,7 @@ package struct LibraryView: View {
                 // 320 会在最小窗口下挤压主内容区。
                 .inspectorColumnWidth(min: GatherChromeMetrics.inspectorMinWidth, ideal: GatherChromeMetrics.inspectorIdealWidth, max: GatherChromeMetrics.inspectorWideMaxWidth)
         }
-        .task {
-            if viewModel.phase == .loading {
-                await viewModel.load()
-            }
-        }
+        .task { await viewModel.loadIfNeeded() }
         .refreshOnDomainEvents(
             Self.refreshDomains,
             excludingOrigin: LibraryViewModel.changeOrigin,

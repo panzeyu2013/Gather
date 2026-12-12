@@ -75,7 +75,7 @@ struct SimilarityResultRepoTests {
         let repo = SimilarityResultRepo(connection: db)
 
         let t10 = try repo.replaceForThreshold(sessionId: "s1", groupsJson: "{}", statsJson: "{}", threshold: 10, minGroupSize: 2, memberships: [])
-        let t12 = try repo.replaceForThreshold(sessionId: "s1", groupsJson: "{}", statsJson: "{}", threshold: 12, minGroupSize: 2, memberships: [])
+        _ = try repo.replaceForThreshold(sessionId: "s1", groupsJson: "{}", statsJson: "{}", threshold: 12, minGroupSize: 2, memberships: [])
         let t12again = try repo.replaceForThreshold(sessionId: "s1", groupsJson: "{}", statsJson: "{}", threshold: 12, minGroupSize: 2, memberships: [])
 
         #expect(try repo.getByThreshold(sessionId: "s1", threshold: 10)?.id == t10)

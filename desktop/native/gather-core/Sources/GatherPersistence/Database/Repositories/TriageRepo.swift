@@ -189,7 +189,7 @@ public final class TriageRepo: TriageRepository {
     static let humanDecidedAssetIdsSQL = """
         SELECT COALESCE(NULLIF(p2.asset_id, ''), p2.id)
         FROM culling_decisions d
-        JOIN photos p2 ON p2.id = d.photo_id
+        JOIN photos p2 ON p2.id = d.photo_id AND p2.session_id = d.session_id
         WHERE d.session_id = ?
           AND d.decision_source IN \(CullingDecisionSource.humanDecisionSQLList)
           AND d.decision <> 'pending'
@@ -303,7 +303,7 @@ public final class TriageRepo: TriageRepository {
                             THEN 1 ELSE 0 END),
                    SUM(t.verdict = 'keep'), SUM(t.verdict = 'reject'), SUM(t.verdict = 'review')
             FROM triage_suggestions t
-            JOIN photos p ON p.id = t.photo_id
+            JOIN photos p ON p.id = t.photo_id AND p.session_id = t.session_id
             WHERE t.session_id = ?
               AND COALESCE(NULLIF(p.asset_id, ''), p.id) NOT IN (\(Self.humanDecidedAssetIdsSQL))
               AND \(PhotoVisibility.visiblePredicate())

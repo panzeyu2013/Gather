@@ -470,6 +470,18 @@ struct SchemaCurrentTests {
 
     // MARK: 建库与总量
 
+    @Test("绑定部分成功后失败必须清空旧参数，语句仍可复用")
+    func bindingFailureResetsStatement() throws {
+        let db = try makeTestDB()
+        let statement = try db.prepare("SELECT COALESCE(?, 0)")
+        #expect(throws: DBError.self) { try statement.get([.int(1), .int(2)]) }
+        #expect(try statement.get()?[0].intValue == 0)
+        for index in [Int.min, 0, Int.max] {
+            #expect(throws: DBError.self) { try statement.bind(index, .int(3)) }
+        }
+        #expect(try statement.get([.int(4)])?[0].intValue == 4)
+    }
+
     @Test("空库副本隔离数据、表结构和连接设置")
     func testDatabaseCopiesAreIndependent() throws {
         let first = try makeTestDB()

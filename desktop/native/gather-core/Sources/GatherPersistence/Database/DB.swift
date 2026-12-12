@@ -700,22 +700,25 @@ public final class DBStatement {
     public func bind(_ index: Int, _ value: DBValue?) throws {
         try owner.withConnectionLock {
             try requireOpenConnection()
-            let rc: Int32
-        switch value ?? .null {
-        case .null:
-            rc = sqlite3_bind_null(stmt, Int32(index))
-        case .int(let v):
-            rc = sqlite3_bind_int64(stmt, Int32(index), v)
-        case .real(let v):
-            rc = sqlite3_bind_double(stmt, Int32(index), v)
-        case .text(let v):
-            rc = sqlite3_bind_text(stmt, Int32(index), v, -1, SQLITE_TRANSIENT_PTR)
-        case .blob(let v):
-            rc = v.withUnsafeBytes { buf in
-                sqlite3_bind_blob(stmt, Int32(index), buf.baseAddress, Int32(buf.count), SQLITE_TRANSIENT_PTR)
+            guard let position = Int32(exactly: index), position > 0 else {
+                throw DBError.message("绑定参数序号无效")
             }
-        }
-            guard rc == SQLITE_OK else { throw DBError.message("绑定参数失败: \(sqlite3_errcode(stmt))") }
+            let rc: Int32
+            switch value ?? .null {
+            case .null:
+                rc = sqlite3_bind_null(stmt, position)
+            case .int(let v):
+                rc = sqlite3_bind_int64(stmt, position, v)
+            case .real(let v):
+                rc = sqlite3_bind_double(stmt, position, v)
+            case .text(let v):
+                rc = sqlite3_bind_text(stmt, position, v, -1, SQLITE_TRANSIENT_PTR)
+            case .blob(let v):
+                rc = v.withUnsafeBytes { buf in
+                    sqlite3_bind_blob(stmt, position, buf.baseAddress, Int32(buf.count), SQLITE_TRANSIENT_PTR)
+                }
+            }
+            guard rc == SQLITE_OK else { throw DBError.message("绑定参数失败: \(String(cString: sqlite3_errstr(rc)))") }
         }
     }
 
@@ -736,8 +739,8 @@ public final class DBStatement {
     public func query(_ values: [DBValue?] = []) throws -> [DBRow] {
         try owner.withConnectionLock {
             try requireOpenConnection()
-            try bind(values)
             defer { reset() }
+            try bind(values)
             var rows: [DBRow] = []
             while true {
                 let rc = sqlite3_step(stmt)
@@ -757,8 +760,8 @@ public final class DBStatement {
     public func run(_ values: [DBValue?] = []) throws -> Int {
         try owner.withConnectionLock {
             try requireOpenConnection()
-            try bind(values)
             defer { reset() }
+            try bind(values)
             let rc = sqlite3_step(stmt)
             guard rc == SQLITE_DONE || rc == SQLITE_ROW else {
                 try throwQueryFailure("执行失败")
@@ -773,8 +776,8 @@ public final class DBStatement {
     public func get(_ values: [DBValue?] = []) throws -> DBRow? {
         try owner.withConnectionLock {
             try requireOpenConnection()
-            try bind(values)
             defer { reset() }
+            try bind(values)
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_ROW { return columns() }
             if rc == SQLITE_DONE { return nil }
@@ -789,8 +792,8 @@ public final class DBStatement {
     public func queryNamed(_ values: [DBValue?] = []) throws -> [NamedRow] {
         try owner.withConnectionLock {
             try requireOpenConnection()
-            try bind(values)
             defer { reset() }
+            try bind(values)
             let names = columnNames()
             var rows: [NamedRow] = []
             while true {
@@ -811,8 +814,8 @@ public final class DBStatement {
     public func getNamed(_ values: [DBValue?] = []) throws -> NamedRow? {
         try owner.withConnectionLock {
             try requireOpenConnection()
-            try bind(values)
             defer { reset() }
+            try bind(values)
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_ROW {
                 return try NamedRow(columns: columnNames(), values: columns())

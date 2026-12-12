@@ -94,7 +94,7 @@ struct DatabasePragmaTests {
     func concurrentQueriesAndCloseStaySafe() async throws {
         let db = try DBConnection(path: ":memory:")
         try db.exec("CREATE TABLE t (v INTEGER)")
-        try db.prepare("INSERT INTO t VALUES (1)").run([])
+        _ = try db.prepare("INSERT INTO t VALUES (1)").run([])
         let errors = await withTaskGroup(of: Int.self) { group -> Int in
             for _ in 0..<4 {
                 group.addTask {

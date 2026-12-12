@@ -89,7 +89,9 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
   未标记的旧目录以及指定的日志、事件流路径都会保留。
 - 本地与 CI 共用 `scripts/run-swift-tests.sh` 的批次执行逻辑。`TEST_TIMEOUT` 为每批的正整数秒数。
   指定 `TEST_LOG` 时首批覆盖旧日志，同一轮后续批次追加到同一文件。
-  CI 每批限时 20 分钟，失败时打印摘要。两个包的 CI 作业并行，包内串行，以避免阻塞型锁耗尽
+  CI 每批限时 20 分钟。超时后 Python 3 看门狗终止本批进程组，失败时打印摘要。
+  推送到独立的 `codex/ci/**` 分支可运行全套检查，不触发发布。手动运行工作流仍用于发版。
+  两个包的 CI 作业并行，包内串行，以避免阻塞型锁耗尽
   小型 macOS runner 的协作线程池。
 - CI 的编译检查与测试都设置 `GATHER_STRICT_SOURCES=1`，让 SwiftPM 复用生产模块的编译结果。
   非测试目标的警告会导致构建失败，测试目标按默认级别报告警告。本地可用

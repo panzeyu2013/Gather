@@ -35,9 +35,7 @@ extension CullingViewModel {
     ///（500）。读取方据此保证栈顶在窗口内（服务端还会补栈顶，见 CullingService.getHistory）。
     nonisolated private static let historyWindow = 500
 
-    func refreshSilently(forcePage: Bool = false) {
-        refreshTask?.cancel()
-        guard !isShutdown, page != nil else { return }
+    func startSilentRefresh(forcePage: Bool) {
         let version = loadGeneration
         let api = cullingAPI
         let metadata = metadataAPI
@@ -210,10 +208,13 @@ extension CullingViewModel {
                 cursor: cursor,
                 limit: reset ? (initialLimit ?? pageLimit) : pageLimit
             )
+            try Task.checkCancellation()
             let nextPage = try await cullingAPI.page(query)
             guard generation == loadGeneration else { return }
+            try Task.checkCancellation()
             receivedPage = true
             if reset || unfilteredPage == nil {
+                displayedQuery = (filterState, scopeMode, sortMode, selectedSimilarityGroupId)
                 displayPage(nextPage)
                 hostPreloadedPaths.removeAll(keepingCapacity: true)
             } else if var base = unfilteredPage {
@@ -289,9 +290,10 @@ extension CullingViewModel {
             errorMessage = nil
         } catch {
             guard generation == loadGeneration else { return }
+            let cancelled = Task.isCancelled || error is CancellationError
             // 续页失败要留重试入口：sentinel 已出现不会再 onAppear。
             if !reset {
-                loadMoreFailed = true
+                if !cancelled { loadMoreFailed = true }
             } else if !receivedPage, let displayedQuery, page != nil {
                 // 只回滚还没落页的请求。摘要等辅助查询失败不能撤销已经展示的新页。
                 clearSelection()
@@ -301,7 +303,7 @@ extension CullingViewModel {
                 selectedSimilarityGroupId = displayedQuery.group
                 notice = nil
             }
-            errorMessage = CommandError(error)
+            if !cancelled { errorMessage = CommandError(error) }
         }
         // P0-4：加载结束（isLoading 必须**先**显式复位，flush 里的 performCommit
         // 才会真正执行）后补执行加载期间排队的那一拍。generation 被更新的加载

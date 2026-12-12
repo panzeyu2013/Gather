@@ -12,11 +12,12 @@ public func batchAsync<T: Sendable, R: Sendable>(
     body: @escaping @Sendable (T) async throws -> R
 ) async throws -> [R] {
     let limit = max(1, concurrency)
-    guard !items.isEmpty else { return [] }
+    guard !items.isEmpty, !Task.isCancelled else { return [] }
     let cursor = BatchCursor(count: items.count)
     var chunks: [[(Int, R)]] = []
     try await withThrowingTaskGroup(of: [(Int, R)].self) { group in
         for _ in 0..<min(limit, items.count) {
+            if Task.isCancelled { break }
             group.addTask {
                 var local: [(Int, R)] = []
                 while !Task.isCancelled, let index = cursor.nextIndex() {

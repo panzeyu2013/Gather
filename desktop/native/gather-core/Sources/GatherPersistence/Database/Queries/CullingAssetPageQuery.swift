@@ -83,7 +83,7 @@ public final class CullingAssetPageQuery {
         cursor: CullingPageCursor?,
         limit: Int
     ) throws -> (rows: [PhotoPageRow], cursor: CullingPageCursor?) {
-        guard let base = assetSource(
+        guard limit > 0, let base = assetSource(
             sessionId: sessionId, scope: scope, filter: filter, similarity: similarity, sort: sort
         ) else { return ([], nil) }
 
@@ -145,7 +145,7 @@ public final class CullingAssetPageQuery {
             )
             SELECT \(PhotoRepo.photoPageColumns), page.first_rowid, page.sort_key
             FROM page CROSS JOIN photos p
-            WHERE p.session_id = ? AND COALESCE(NULLIF(p.asset_id, ''), p.id) = page.gid
+            WHERE p.session_id = ? AND p.id IS NOT NULL AND COALESCE(NULLIF(p.asset_id, ''), p.id) = page.gid
               AND \(PhotoVisibility.visiblePredicate())
             ORDER BY page.sort_key \(direction), page.first_rowid, p.rowid
             """
@@ -192,7 +192,7 @@ public final class CullingAssetPageQuery {
         guard let base = assetSource(
             sessionId: sessionId, scope: scope, filter: filter, similarity: similarity
         ) else { return 0 }
-        // 首选行谓词已将每组限制到一行，关联表也都有唯一键。
+        // 首选行聚合已将每组限制到一行，关联表也都有唯一键。
         let row = try connection.prepare("SELECT COUNT(*) \(base.sql)").get(base.params)
         return Int(row?[0].intValue ?? 0)
     }
@@ -214,7 +214,8 @@ public final class CullingAssetPageQuery {
         ) else { return ([], false) }
         let sql = "SELECT p.id \(base.sql) ORDER BY p.rowid LIMIT ?"
         var params = base.params
-        params.append(.int(Int64(max(1, limit) + 1)))
+        let limit = max(0, limit)
+        params.append(.int(Int64(min(limit, Int.max - 1) + 1)))
         let rows = try connection.prepare(sql).query(params)
         let ids = rows.compactMap { $0[0].textValue }
         if ids.count > limit {
@@ -232,6 +233,19 @@ public final class CullingAssetPageQuery {
     ) -> (sql: String, params: [DBValue?])? {
         var sql = "FROM photos p"
         var params: [DBValue?] = []
+        if scope != .all || sort == nil {
+            // 先按组取最早的可见 RAW，缺失才回退到最早的可见照片。
+            // 每组只扫描一次，再按 rowid 查照片，避免大组逐行重查所有变体。
+            sql = """
+                FROM (
+                  SELECT \(PhotoRepo.preferredRowIdAggregateSQL(alias: "p2")) AS representative
+                  FROM photos p2
+                  WHERE p2.session_id = ? AND p2.id IS NOT NULL AND \(PhotoVisibility.visiblePredicate(alias: "p2"))
+                  GROUP BY COALESCE(NULLIF(p2.asset_id, ''), p2.id)
+                ) chosen CROSS JOIN photos p ON p.rowid = chosen.representative
+                """
+            params.append(.text(sessionId))
+        }
         if sort?.keyKind == .date || sort == .ratingDesc ||
             (scope == .filtered && (filter.ratings?.isEmpty == false || filter.colorLabels?.isEmpty == false)) {
             sql += " LEFT JOIN photo_metadata_cache c ON c.photo_id = p.id"
@@ -243,42 +257,28 @@ public final class CullingAssetPageQuery {
             sql += " LEFT JOIN triage_suggestions t ON t.photo_id = p.id AND t.session_id = p.session_id"
             if let fingerprint = filter.triageFingerprint, let version = filter.triagePolicyVersion {
                 sql += " AND t.input_fingerprint = ? AND t.policy_version = ?"
-                params = [.text(fingerprint), .text(version)]
+                params += [.text(fingerprint), .text(version)]
             }
         }
 
-        sql += " WHERE p.session_id = ? AND \(PhotoVisibility.visiblePredicate())"
-        params.append(.text(sessionId))
         switch scope {
         case .all:
             // 全量排序在所有可见变体上求 MIN/MAX，跨页选择仍只取代表行。
-            if sort != nil { return (sql, params) }
+            if sort != nil {
+                sql += " WHERE p.session_id = ? AND p.id IS NOT NULL AND \(PhotoVisibility.visiblePredicate())"
+                params.append(.text(sessionId))
+            }
         case .filtered:
             let clause = filteredWhere(sessionId: sessionId, filter: filter)
-            if !clause.sql.isEmpty { sql += " AND \(clause.sql)" }
+            if !clause.sql.isEmpty { sql += " WHERE \(clause.sql)" }
             params += clause.params
         case .similarityGroup:
             guard let similarity else { return nil }
             let clause = similarityClause(sessionId: sessionId, scope: similarity)
-            sql += " AND \(clause.sql)"
+            sql += " WHERE \(clause.sql)"
             params += clause.params
         }
-        return (sql + " AND " + preferredRowPredicate(), params)
-    }
-
-    /// TS: preferredRowPredicate —— 每个资产组限定到首选行（规则来自 PhotoRepo，
-    /// 与图库/导出的代表行同源）。
-    private func preferredRowPredicate() -> String {
-        "p.id = (" +
-            "SELECT p2.id FROM photos p2" +
-            " WHERE p2.session_id = p.session_id" +
-            " AND COALESCE(NULLIF(p2.asset_id, ''), p2.id) = COALESCE(NULLIF(p.asset_id, ''), p.id)" +
-            // P0：首选行必须在**可见**变体里选。否则 RAW 被移出后，子查询仍返回
-            // 已归档的 RAW，可见的 JPEG 永远不等于它，整个资产从筛选/选择集消失。
-            " AND \(PhotoVisibility.visiblePredicate(alias: "p2"))" +
-            " ORDER BY \(PhotoRepo.preferredRowOrderSQL(alias: "p2"))" +
-            " LIMIT 1" +
-        ")"
+        return (sql, params)
     }
 
     /// TS: buildFilteredWhere —— matchesFilters 的精确下推（顺序与旧实现一致）。
@@ -308,12 +308,12 @@ public final class CullingAssetPageQuery {
             params.append(contentsOf: colorLabels.map { .text($0) })
         }
         if filter.metadataConflictOnly == true {
+            // deliveries.photo_path 没有索引。先取一次冲突路径集合，再按会话和路径匹配照片。
             clauses.append("""
-                EXISTS (
-                  SELECT 1 FROM deliveries d
+                p.filepath IN (
+                  SELECT d.photo_path FROM deliveries d
                   JOIN delivery_sessions ds ON ds.delivery_id = d.id
                   WHERE ds.session_id = ? AND d.status = 'conflict'
-                    AND d.photo_path = p.filepath
                 )
                 """)
             params.append(.text(sessionId))

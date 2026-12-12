@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CI 测试段唯一入口（T3：原 ci.yml 两个逐字重复的 14 行 heredoc 归一到这里）：
 # 固定串行（--no-parallel；TEST_PARALLEL=1 才换 --parallel）+ explicit-target-
-# dependency-import-check error + 输出落盘 + perl alarm 看门狗 + 失败摘要；
+# dependency-import-check error + 输出落盘 + 进程组看门狗 + 失败摘要；
 # 本地 scripts/test.sh 复用同一套 env 口径。
 #
 # >>> usage
@@ -31,6 +31,11 @@ run_swift_batch() {
         esac
     done
     if [ -z "${TEST_TIMEOUT:-}" ] && [ -z "${TEST_LOG:-}" ]; then
+        if [ "${RUN_SWIFT_TESTS_DRY_RUN:-0}" = "1" ]; then
+            printf '%q ' "${cmd[@]}"
+            printf '\n'
+            return
+        fi
         "${cmd[@]}"
         return
     fi
@@ -39,8 +44,8 @@ run_swift_batch() {
         echo "TEST_TIMEOUT 必须是正整数秒（当前 '$timeout'）" >&2
         exit 2
     fi
-    # Perl 的 exec 失败时会返回，必须显式报错，否则缺失 Swift 会被判为测试成功。
-    cmd=(perl -e 'alarm shift; exec @ARGV or die "error: exec $ARGV[0]: $!\n"' "$timeout" "${cmd[@]}")
+    # swift test 会派生实际的测试进程。只向启动器发送 alarm 会留下仍在写日志的子进程。
+    cmd=(python3 "$ROOT/scripts/validation/test-watchdog.py" "$timeout" "${cmd[@]}")
     if [ "${RUN_SWIFT_TESTS_DRY_RUN:-0}" = "1" ]; then
         printf '%q ' "${cmd[@]}"
         printf '\n'

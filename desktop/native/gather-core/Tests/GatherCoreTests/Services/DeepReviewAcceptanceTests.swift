@@ -27,7 +27,7 @@ import GatherTestSupport
   let (db,sid,root) = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
   let input = root.appendingPathComponent("source/photo.jpg"); try Data("new-photo".utf8).write(to: input)
   try Data("new-xmp".utf8).write(to: root.appendingPathComponent("source/photo.xmp"))
-  try db.prepare("INSERT INTO photos (id, session_id, filepath, filename, checksum, status, width, height, created_at, updated_at) VALUES ('p1', ?, ?, 'photo.jpg', '', 'ready', 32, 24, '2026-01-01', '2026-01-01')").run([.text(sid),.text(input.path)])
+  _ = try db.prepare("INSERT INTO photos (id, session_id, filepath, filename, checksum, status, width, height, created_at, updated_at) VALUES ('p1', ?, ?, 'photo.jpg', '', 'ready', 32, 24, '2026-01-01', '2026-01-01')").run([.text(sid),.text(input.path)])
   let dest = root.appendingPathComponent("dest"); try FileManager.default.createDirectory(at: dest.appendingPathComponent("photo.xmp"), withIntermediateDirectories: true)
   let output = dest.appendingPathComponent("photo.jpg"); try Data("old-photo".utf8).write(to: output)
   let service = ExportService(photoRepo: PhotoRepo(connection: db), sessionRepo: SessionRepo(connection: db), connection: db)

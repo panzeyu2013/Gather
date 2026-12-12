@@ -186,6 +186,7 @@ struct B8CullingState {
     /// 模拟挑片决定联动同一逻辑资产的所有文件。nil 保留自定义返回值。
     var pickVariants: [String: [String]]?
     var updateGate: AsyncGate?
+    var batchUpdateGate: AsyncGate?
     var syncStatusGate: AsyncGate?
 
     var pageQueries: [CullingPageQuery] = []
@@ -272,6 +273,7 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
             }
             return (nil, box.batchUpdateResults)
         }
+        await self.batchUpdateGate?.wait()
         if let error { throw error }
         return result
     }

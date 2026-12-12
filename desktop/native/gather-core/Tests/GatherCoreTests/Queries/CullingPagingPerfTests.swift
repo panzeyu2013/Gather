@@ -53,9 +53,8 @@ struct CullingPagingPerfTests {
         try db.exec("COMMIT")
 
         let query = CullingAssetPageQuery(connection: db)
-        let filter = CullingPageFilter()
 
-        func measure(_ sort: CullingSort) throws -> [Double] {
+        func measure(_ sort: CullingSort, filter: CullingPageFilter = .init()) throws -> [Double] {
             var cursor: CullingPageCursor?
             var durations: [Double] = []
             for _ in 0..<10 {
@@ -83,13 +82,26 @@ struct CullingPagingPerfTests {
         let capture = try measure(.captureDesc)
         let rating = try measure(.ratingDesc)
         let triageSort = try measure(.triageConfidenceAsc)
+        // 复用照片数据。逐张扫描交付记录的相关子查询会在此放大为数亿次检查。
+        try db.exec("""
+            INSERT INTO deliveries (xmp_path, photo_path, status, created_at, updated_at)
+            SELECT filepath || '.xmp', filepath, CASE WHEN rowid % 8 = 0 THEN 'conflict' ELSE 'synced' END,
+                   created_at, updated_at FROM photos;
+            INSERT INTO delivery_sessions (delivery_id, session_id) SELECT id, 's' FROM deliveries;
+            """)
+        let conflicts = CullingPageFilter(metadataConflictOnly: true)
+        #expect(try query.countFiltered(sessionId: "s", filter: conflicts) == 2500)
+        let conflictPages = try measure(.importOrder, filter: conflicts)
         let summary = "constraint=20k-sorted-pages " +
             "captureP95=\(String(format: "%.1f", p95(capture)))ms " +
             "ratingP95=\(String(format: "%.1f", p95(rating)))ms " +
-            "triageP95=\(String(format: "%.1f", p95(triageSort)))ms"
+            "triageP95=\(String(format: "%.1f", p95(triageSort)))ms " +
+            "conflictP95=\(String(format: "%.1f", p95(conflictPages)))ms"
         print("PERF \(summary)")
 
-        for (label, values) in [("capture", capture), ("rating", rating), ("triage", triageSort)] {
+        for (label, values) in [
+            ("capture", capture), ("rating", rating), ("triage", triageSort), ("conflict", conflictPages)
+        ] {
             #expect(values.count == 10, "\(label) 未取满 10 页")
             #expect(p95(values) < 300, "\(label) p95 超过 300ms：\(p95(values))ms")
         }
@@ -109,5 +121,21 @@ struct CullingPagingPerfTests {
         #expect(stats.counts.review == 15_000)
         #expect(count == stats.counts.review)
         print("PERF constraint=20k-5k-decided summaryMs=\(Double(middle - start) / 1e6) filterMs=\(Double(end - middle) / 1e6)")
+
+        // 同一资产先导入大量 JPEG 再导入 RAW，逐行回查变体会退化为平方级。
+        try db.exec("""
+            UPDATE photos SET asset_id = 'a00000',
+              filename = CASE WHEN rowid <= 2048 THEN filename ELSE id || '.NEF' END
+            WHERE rowid <= 4096
+            """)
+        let groupStart = DispatchTime.now().uptimeNanoseconds
+        let groups = try query.countFiltered(sessionId: "s", filter: .init())
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - groupStart) / 1e6
+        #expect(groups == 20_000 - 4096 + 1)
+        #expect(elapsed < 300, "大组计数超过 300ms：\(elapsed)ms")
+        let first = try query.representativeIds(
+            sessionId: "s", scope: .filtered, filter: .init(), similarity: nil, limit: 1)
+        #expect(first.ids == ["a02048"] && first.truncated)
+        print("PERF constraint=20k-4096-variants countMs=\(elapsed)")
     }
 }

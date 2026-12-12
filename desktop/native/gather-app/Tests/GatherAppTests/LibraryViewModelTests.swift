@@ -24,20 +24,52 @@ private final class StubLibraryProvider: LibraryDataProvider {
     var total = 0
     var photosError: String?
     var photosThrownError: Error?
+    var albums: [SmartAlbumData] = []
+    var deleteAlbumError: String?
     var listAlbumsError: String?
+    var listCandidatesError: String?
+    var listVolumesError: String?
     var orphans: [MetadataOrphan] = []
     var sessionsGate: AsyncGate?
     var nextPageGate: AsyncGate?
     var nextFacetGate: AsyncGate?
+    var nextAlbumsGate: AsyncGate?
+    var nextOrphanGate: AsyncGate?
     private(set) var fetchCalls: [(criteria: FilterGroup, sessionId: String?, limit: Int, offset: Int)] = []
     private(set) var facetCalls: [(criteria: FilterGroup, sessionId: String?)] = []
     private(set) var albumCalls = 0
     private(set) var destructiveCalls: [(command: String, confirmed: Bool)] = []
     private(set) var orphanCalls = 0
+    private(set) var volumeCalls = 0
     private(set) var metadataInputs: [Confirmed<MetadataResolveOrphanInput>] = []
+
+    func createAlbum(name: String, criteria: FilterGroup) async throws -> SmartAlbumData {
+        let album = SmartAlbumData(
+            id: name, schemaVersion: 1, name: name, description: "", filterCriteria: criteria,
+            sortBy: "filename", sortOrder: "asc", icon: "", createdAt: "", updatedAt: "")
+        albums.append(album)
+        return album
+    }
+
+    func updateAlbum(albumId: String, criteria: FilterGroup) async throws {
+        if let index = albums.firstIndex(where: { $0.id == albumId }) {
+            albums[index].filterCriteria = criteria
+        }
+    }
 
     func deleteAlbum(albumId: String, confirmed: Bool) async throws {
         destructiveCalls.append(("album.delete", confirmed))
+        if let deleteAlbumError {
+            throw NSError(domain: "stub", code: 3, userInfo: [NSLocalizedDescriptionKey: deleteAlbumError])
+        }
+        if confirmed { albums.removeAll { $0.id == albumId } }
+    }
+
+    func listAssetCandidates() async throws -> [AssetLinkCandidateData] {
+        if let listCandidatesError {
+            throw NSError(domain: "stub", code: 4, userInfo: [NSLocalizedDescriptionKey: listCandidatesError])
+        }
+        return []
     }
 
     func updateAssetCandidate(candidateId: String, accept: Bool, confirmed: Bool) async throws {
@@ -51,7 +83,19 @@ private final class StubLibraryProvider: LibraryDataProvider {
 
     func listMetadataOrphans() async throws -> [MetadataOrphan] {
         orphanCalls += 1
-        return orphans
+        let snapshot = orphans
+        let gate = nextOrphanGate
+        nextOrphanGate = nil
+        await gate?.wait()
+        return snapshot
+    }
+
+    func listAssetVolumes() async throws -> [AssetVolumeData] {
+        volumeCalls += 1
+        if let listVolumesError {
+            throw NSError(domain: "stub", code: 5, userInfo: [NSLocalizedDescriptionKey: listVolumesError])
+        }
+        return []
     }
 
     func resolveMetadataOrphan(
@@ -63,8 +107,11 @@ private final class StubLibraryProvider: LibraryDataProvider {
     }
 
     func listSessions() async throws -> [SessionData] {
-        await sessionsGate?.wait()
-        return sessions
+        let snapshot = sessions
+        let gate = sessionsGate
+        sessionsGate = nil
+        await gate?.wait()
+        return snapshot
     }
 
     func globalPhotos(
@@ -100,10 +147,15 @@ private final class StubLibraryProvider: LibraryDataProvider {
     }
 
     func listAlbums() async throws -> [SmartAlbumData] {
-        if let listAlbumsError {
-            throw NSError(domain: "stub", code: 2, userInfo: [NSLocalizedDescriptionKey: listAlbumsError])
+        let snapshot = albums
+        let failure = listAlbumsError
+        let gate = nextAlbumsGate
+        nextAlbumsGate = nil
+        await gate?.wait()
+        if let failure {
+            throw NSError(domain: "stub", code: 2, userInfo: [NSLocalizedDescriptionKey: failure])
         }
-        return []
+        return snapshot
     }
 
     static func session(
@@ -216,10 +268,6 @@ struct LibraryViewModelTests {
         let criteria = buildLibraryCriteria(state)
         #expect(criteria.logic == .and)
         #expect(criteria.conditions.count == 10)
-        let rules = criteria.conditions.compactMap { condition -> FilterRule? in
-            if case .rule(let rule) = condition { return rule }
-            return nil
-        }
         // P1 / C：搜索是 OR 子组。查找顺序必须"先顶层再嵌套"，
         // 否则会先撞上搜索组里的同名 keywords 规则（语义不同：containsAny 搜词）。
         func findRule(_ field: String, in conditions: [FilterCondition]) -> FilterRule? {
@@ -481,6 +529,118 @@ struct LibraryViewModelTests {
         #expect(stub.fetchCalls.map(\.offset) == [0, 60])
     }
 
+    @Test func olderLoadCannotReplaceSessionsOrRestartSupportQueries() async throws {
+        let (vm, stub) = makeStubVM()
+        let gate = AsyncGate()
+        stub.sessionsGate = gate
+        defer { gate.release() }
+        stub.sessions = [StubLibraryProvider.session("old")]
+        let old = Task { await vm.load() }
+        try #require(await waitUntilAsync(interval: 0.001) { gate.waitingCount == 1 })
+        stub.sessions = [StubLibraryProvider.session("new")]
+        await vm.load()
+        gate.release()
+        await old.value
+        #expect(vm.sessions.map(\.id) == ["new"])
+        #expect(stub.orphanCalls == 1)
+        #expect(stub.volumeCalls == 1)
+    }
+
+    @Test func cancelledInitialLoadResumesOnlySupportOnReturn() async throws {
+        let (vm, stub) = makeStubVM()
+        let gate = AsyncGate()
+        stub.sessionsGate = gate
+        defer { gate.release() }
+        stub.sessions = [StubLibraryProvider.session("s")]
+        let loading = Task { await vm.loadIfNeeded() }
+        try #require(await waitUntilAsync(interval: 0.001) { gate.waitingCount == 1 })
+        loading.cancel()
+        gate.release()
+        await loading.value
+        #expect(vm.sessions.isEmpty)
+        #expect(stub.orphanCalls == 0)
+        await vm.loadIfNeeded()
+        await vm.loadIfNeeded()
+        #expect(vm.sessions.map(\.id) == ["s"])
+        #expect(stub.fetchCalls.count == 1)
+        #expect(stub.orphanCalls == 1)
+    }
+
+    @Test func lateOrphanReadCannotUndoResolutionOrBlockVolumes() async throws {
+        let (vm, stub) = makeStubVM()
+        let orphan = b6bOrphan()
+        stub.orphans = [orphan]
+        let gate = AsyncGate()
+        stub.nextOrphanGate = gate
+        defer { gate.release() }
+        let old = Task { await vm.reloadSupport() }
+        try #require(await waitUntilAsync(interval: 0.001) { gate.waitingCount == 1 })
+        await vm.resolveOrphan(orphan, action: .keep, confirmed: true)
+        gate.release()
+        await old.value
+        #expect(stub.metadataInputs.count == 1)
+        #expect(vm.metadataOrphans.isEmpty)
+        #expect(stub.volumeCalls == 1)
+    }
+
+    @Test func obsoleteSupportFailureDoesNotShowOrStartMoreRequests() async throws {
+        let (vm, stub) = makeStubVM()
+        let gate = AsyncGate()
+        defer { gate.release() }
+        stub.nextAlbumsGate = gate
+        stub.listAlbumsError = "OBSOLETE"
+        let old = Task { await vm.reloadSupport() }
+        try #require(await waitUntilAsync(interval: 0.001) { gate.waitingCount == 1 })
+        stub.listAlbumsError = nil
+        await vm.reloadSupport()
+        gate.release()
+        await old.value
+        #expect(vm.actionError == nil)
+        #expect(stub.orphanCalls == 1)
+        #expect(stub.volumeCalls == 1)
+    }
+
+    @Test func changingScopeClearsOldResultsEvenOnFailure() async {
+        let (vm, stub) = makeStubVM()
+        stub.photos = [StubLibraryProvider.photo("old")]
+        stub.total = 120
+        await vm.load()
+        await vm.refreshFacets()
+        #expect(!vm.facets.isEmpty)
+        stub.photosError = "NEW_SCOPE_FAILED"
+        vm.sessionFilter = "new"
+        vm.onSessionFilterChanged()
+        #expect(vm.photos.isEmpty && vm.total == 0 && vm.facets.isEmpty)
+        await vm.fetchTask?.value
+        #expect(vm.phase.error?.diagnostic == "NEW_SCOPE_FAILED")
+        #expect(!vm.hasNextPage)
+    }
+
+    @Test func immediateChangesCommitPendingTextOnce() async {
+        let (vm, stub) = makeStubVM(delay: .seconds(60))
+        defer { vm.debounceTask?.cancel() }
+        vm.filter.search = "DSC"
+        vm.onFilterChanged()
+        let text = vm.debounceTask
+        vm.filter.rating = "4"
+        vm.onFilterChanged()
+        #expect(text?.isCancelled == true)
+        #expect(vm.debounceTask == nil)
+        await vm.fetchTask?.value
+        #expect(stub.fetchCalls.count == 1)
+        #expect(stub.fetchCalls.last?.criteria == buildLibraryCriteria(vm.filter))
+
+        vm.selectAlbum("saved")
+        await vm.fetchTask?.value
+        vm.filter.keyword = "海边"
+        vm.onFilterChanged()
+        vm.selectAlbum(nil)
+        #expect(vm.debounceTask == nil)
+        await vm.fetchTask?.value
+        #expect(stub.fetchCalls.count == 2)
+        #expect(stub.fetchCalls.last?.criteria == buildLibraryCriteria(vm.filter))
+    }
+
     @Test func supersededPageNeverStartsAndEquivalentFiltersDoNotRefetch() async {
         let (vm, stub) = makeStubVM()
         stub.total = 120
@@ -713,27 +873,31 @@ struct LibraryViewModelTests {
 
     // ── 跨页刷新：库级/元数据写成功后必须广播领域变更（review §4.7）──
 
-    @Test func successfulMutationsPublishDomainChanges() async throws {
-        let (viewModel, _) = makeStubVM()
-        let received = NotificationRecorder<(domain: GatherChangeDomain, origin: String?)>()
-        let token = NotificationCenter.default.addObserver(
+    private var candidate: AssetLinkCandidateData {
+        AssetLinkCandidateData(
+            id: "c1", leftFileId: "f1", rightFileId: "f2",
+            leftPath: "/x/a.NEF", rightPath: "/x/a.JPG",
+            confidence: 0.9, status: .pending, evidence: [:])
+    }
+
+    private func observeLibraryChanges(_ received: NotificationRecorder<GatherApplicationChange>) -> NSObjectProtocol {
+        // 其他并行套件也会广播相同领域，按发布者过滤。
+        let origin = LibraryViewModel.changeOrigin
+        return NotificationCenter.default.addObserver(
             forName: GatherEventCenter.domainChanged, object: nil, queue: nil
         ) { notification in
-            // R7 P0-2：domainChanged 是进程级通知，并行套件（挑片/人物/相似度写回）
-            // 也会发同一条通知。只收本发布者的 origin，避免把别人的事件算进
-            // 「恰好四条」与「origin 必须一致」两个断言。
-            guard let change = notification.object as? GatherApplicationChange,
-                  change.origin == LibraryViewModel.changeOrigin else { return }
-            received.append((change.domain, change.origin))
+            guard let change = notification.object as? GatherApplicationChange, change.origin == origin else { return }
+            received.append(change)
         }
+    }
+
+    @Test func successfulMutationsPublishDomainChanges() async throws {
+        let (viewModel, _) = makeStubVM()
+        let received = NotificationRecorder<GatherApplicationChange>()
+        let token = observeLibraryChanges(received)
         defer { NotificationCenter.default.removeObserver(token) }
 
         await viewModel.deleteAlbum(id: "album-1", confirmed: true)
-        let candidate = AssetLinkCandidateData(
-            id: "c1", leftFileId: "f1", rightFileId: "f2",
-            leftPath: "/x/a.NEF", rightPath: "/x/a.JPG",
-            confidence: 0.9, status: .pending, evidence: [:]
-        )
         await viewModel.updateCandidate(candidate, accept: true, confirmed: true)
         await viewModel.relinkVolume(root: "/Volumes/A", newRoot: "/Users/me/A", confirmed: true)
         let orphan = MetadataOrphan(
@@ -750,23 +914,68 @@ struct LibraryViewModelTests {
 
     @Test func failedMutationsPublishNothing() async {
         let (viewModel, stub) = makeStubVM()
-        stub.listAlbumsError = "ALBUM_FAILED"
-        // 与上一个用例同理：只统计本发布者的事件；并行套件的 domainChanged
-        // 不得被误判成「失败也广播」。
+        stub.deleteAlbumError = "DELETE_FAILED"
         let received = NotificationRecorder<GatherApplicationChange>()
-        let token = NotificationCenter.default.addObserver(
-            forName: GatherEventCenter.domainChanged, object: nil, queue: nil
-        ) { notification in
-            guard let change = notification.object as? GatherApplicationChange,
-                  change.origin == LibraryViewModel.changeOrigin else { return }
-            received.append(change)
-        }
+        let token = observeLibraryChanges(received)
         defer { NotificationCenter.default.removeObserver(token) }
 
         await viewModel.deleteAlbum(id: "album-1", confirmed: true)
 
         #expect(received.count == 0, "写失败不得广播（否则常驻页会白刷一轮）")
-        #expect(viewModel.actionError != nil)
+        #expect(viewModel.actionError?.diagnostic == "DELETE_FAILED")
+    }
+
+    @Test func followUpReadFailuresPreserveChangesAndRefreshPhotos() async {
+        let (vm, stub) = makeStubVM()
+        let received = NotificationRecorder<GatherApplicationChange>()
+        let token = observeLibraryChanges(received)
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        stub.listAlbumsError = "ALBUM_FAILED"
+        await vm.createAlbum(name: "a")
+        #expect(received.count == 1)
+        #expect(vm.actionError?.diagnostic == "ALBUM_FAILED")
+        vm.selectAlbum("a")
+        await vm.fetchTask?.value
+        await vm.updateSelectedAlbum()
+        #expect(stub.albumCalls == 2)
+        #expect(vm.actionError?.diagnostic == "ALBUM_FAILED")
+        await vm.deleteAlbum(id: "a", confirmed: true)
+        #expect(vm.selectedAlbumId == nil)
+        #expect(stub.fetchCalls.count == 1)
+        #expect(vm.actionError?.diagnostic == "ALBUM_FAILED")
+
+        stub.listCandidatesError = "CANDIDATES_FAILED"
+        await vm.updateCandidate(candidate, accept: true, confirmed: true)
+        #expect(stub.volumeCalls == 1)
+        #expect(stub.fetchCalls.count == 2)
+        #expect(vm.actionError?.diagnostic == "CANDIDATES_FAILED")
+        stub.listVolumesError = "VOLUMES_FAILED"
+        await vm.relinkVolume(root: "/old", newRoot: "/new", confirmed: true)
+        #expect(stub.fetchCalls.count == 3)
+        #expect(vm.lastRelink?.newRoot == "/new")
+        #expect(vm.actionError?.diagnostic == "VOLUMES_FAILED")
+        #expect(received.values.map(\.domain) == Array(repeating: .library, count: 5))
+    }
+
+    @Test func successfulWritePublishesBeforeReadAndDiscardsLateAlbumList() async throws {
+        let (vm, stub) = makeStubVM()
+        let received = NotificationRecorder<GatherApplicationChange>()
+        let token = observeLibraryChanges(received)
+        defer { NotificationCenter.default.removeObserver(token) }
+        let gate = AsyncGate()
+        defer { gate.release() }
+        stub.nextAlbumsGate = gate
+        let write = Task { await vm.createAlbum(name: "initial") }
+        try #require(await waitUntilAsync(interval: 0.001) { gate.waitingCount == 1 })
+        #expect(received.count == 1)
+        _ = try await stub.createAlbum(name: "later", criteria: buildLibraryCriteria(vm.filter))
+        await vm.reloadSupport()
+        gate.release()
+        await write.value
+        #expect(vm.albums.map(\.name) == ["initial", "later"])
+        #expect(stub.volumeCalls == 1)
+        #expect(received.count == 1)
     }
 
     // ── 真实服务集成 ──
@@ -971,6 +1180,20 @@ struct LibraryViewModelTests {
     }
 
     // MARK: - 物理文件夹树：directory 筛选（Wave5 batch4 / task-18，F1）
+
+    @Test func rootDirectoryPrefixDoesNotAddASecondSlash() async {
+        let (vm, stub) = makeStubVM()
+        vm.toggleDirectoryFilter("/")
+        await vm.fetchTask?.value
+        #expect(vm.filter.directory == "/")
+        vm.filter.directory = "/photos/"
+        vm.sessionFilter = "root"
+        vm.onSessionFilterChanged(folderRoot: "/")
+        await vm.fetchTask?.value
+        #expect(vm.filter.directory == "/photos/")
+        #expect(stub.fetchCalls.last?.criteria == buildLibraryCriteria(vm.filter))
+        #expect(DirectoryFilterRule.breadcrumb(root: "/", filterPrefix: "/photos/") == "photos")
+    }
 
     @Test func directoryFilterToggleSetsAndClearsPrefix() async {
         let (viewModel, stub) = makeStubVM()

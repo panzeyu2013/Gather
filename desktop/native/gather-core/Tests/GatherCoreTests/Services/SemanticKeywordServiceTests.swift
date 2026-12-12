@@ -52,7 +52,7 @@ struct SemanticKeywordServiceTests {
             "p1": ["AI|场景|beach"],   // 已有一个：计划里只应出现 sunset
             "p2": [],
         ]
-        let first = try SemanticKeywordService.buildPlan(
+        let first = SemanticKeywordService.buildPlan(
             sessionId: "s1", root: "AI|场景", scope: ["p1", "p2", "p3"],
             labelsByPhoto: labels,
             currentPaths: { current[$0] ?? [] },
@@ -69,7 +69,7 @@ struct SemanticKeywordServiceTests {
         // 模拟写回成功后索引已更新：第二次计划必须全空（不重复加词）。
         current["p1"] = ["AI|场景|beach", "AI|场景|sunset"]
         current["p2"] = ["AI|场景|wedding"]
-        let second = try SemanticKeywordService.buildPlan(
+        let second = SemanticKeywordService.buildPlan(
             sessionId: "s1", root: "AI|场景", scope: ["p1", "p2", "p3"],
             labelsByPhoto: labels,
             currentPaths: { current[$0] ?? [] },
@@ -87,7 +87,7 @@ struct SemanticKeywordServiceTests {
             "p3": [label("sunset", 0.9)],
         ]
         let scope = ["p1", "p2", "p3"]
-        let full = try SemanticKeywordService.buildPlan(
+        let full = SemanticKeywordService.buildPlan(
             sessionId: "s1", root: "AI|场景", scope: scope,
             labelsByPhoto: labels,
             currentPaths: { _ in [] },
@@ -97,7 +97,7 @@ struct SemanticKeywordServiceTests {
         #expect(full.items.count == 3)
         #expect(full.itemsTruncated == false)
 
-        let truncated = try SemanticKeywordService.buildPlan(
+        let truncated = SemanticKeywordService.buildPlan(
             sessionId: "s1", root: "AI|场景", scope: scope,
             labelsByPhoto: labels,
             currentPaths: { _ in [] },

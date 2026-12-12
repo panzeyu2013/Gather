@@ -145,23 +145,14 @@ private final class Counter: @unchecked Sendable {
     }
 }
 
-/// 有界条件等待（可在非 Sendable 的 executor 闭包内使用）：满足即返回。
-/// 轮询间隔 5ms 起步、×1.6 退避、50ms 封顶；超时不吞错，由调用方断言。
-private func sleepUntil(timeoutMs: Int64, _ condition: () -> Bool) async {
-    let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
-    var intervalMs = 5.0
-    while Date() < deadline {
-        if condition() { return }
-        try? await Task.sleep(for: .milliseconds(Int64(intervalMs)))
-        intervalMs = min(intervalMs * 1.6, 50)
-    }
-}
-
 struct JobServiceTests {
-    /// 条件等待：满足即返回；轮询间隔 5ms 起步、指数退避到上限 50ms 封顶
-    /// （原实现固定 30ms）。超时后不吞错——由调用方断言，语义不变。
-    private func waitUntil(timeoutMs: Int64 = 4_000, _ condition: () -> Bool) async {
-        await sleepUntil(timeoutMs: timeoutMs, condition)
+    /// 以单调时钟等待，将超时报告在调用点。取消后不会在协作线程池里空转。
+    private func waitUntil(
+        timeoutMs: Int64 = 4_000, sourceLocation: SourceLocation = #_sourceLocation,
+        _ condition: () -> Bool
+    ) async {
+        let ready = await waitUntilCondition(timeout: Double(timeoutMs) / 1_000, interval: 0.005, condition)
+        #expect(ready, "等待任务状态超时", sourceLocation: sourceLocation)
     }
 
     // MARK: - 执行与准入
@@ -315,7 +306,7 @@ struct JobServiceTests {
         defer { Task { await env.service.stop() } }
 
         let job = try env.service.create(env.makeParams(type: .similarityAnalyze))
-        await waitUntil { (try? env.repo.get(job.id)?.status == .running) ?? false }
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
         #expect(try env.repo.get(job.id)?.status == .running)
 
         #expect(try env.service.cancel(job.id))
@@ -343,7 +334,7 @@ struct JobServiceTests {
         defer { Task { await env.service.stop() } }
 
         let job = try env.service.create(env.makeParams(type: .faceAnalyze))
-        await waitUntil { (try? env.repo.get(job.id)?.status == .running) ?? false }
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
         #expect(try env.service.cancel(job.id))
         #expect(try env.repo.get(job.id)?.status == .cancelling)
 
@@ -371,7 +362,7 @@ struct JobServiceTests {
         let first = try env.service.create(env.makeParams(type: .faceAnalyze, scopeId: "s1"))
         let second = try env.service.create(env.makeParams(type: .faceAnalyze, scopeId: "s2"))
         let third = try env.service.create(env.makeParams(type: .faceAnalyze, scopeId: "s3"))
-        await waitUntil { (try? env.repo.get(third.id)?.status == .queued) ?? false }
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 2 })
         #expect(try env.repo.get(third.id)?.status == .queued, "预算占满时第三个任务应排队")
 
         #expect(try env.service.cancel(third.id))
@@ -402,8 +393,8 @@ struct JobServiceTests {
         #expect(try env.service.cancel(job.id))
         env.service.start()
         defer { Task { await env.service.stop() } }
-        // 等 drain 认领该行（原先固定睡 150ms）；超时则照旧走后续断言。
-        await waitUntil(timeoutMs: 150) { (try? env.repo.get(job.id)?.status == .queued) == false }
+        // 取消已同步改行，单看行状态无法证明调度器已完成本轮扫描。
+        await waitUntil { env.service.lock.withLock { !env.service.pumping } }
         do {
             let _: String? = try await env.service.waitForResult(jobId: job.id, timeoutMs: 500)
             Issue.record("应抛 JobCancelledError")
@@ -427,7 +418,7 @@ struct JobServiceTests {
         defer { Task { await env.service.stop() } }
 
         let first = try env.service.create(env.makeParams(type: .faceAnalyze, scopeId: "s1"))
-        await waitUntil { (try? env.repo.get(first.id)?.status == .running) ?? false }
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
         #expect(try env.service.cancel(first.id))
         gate.release()
         await waitUntil { (try? env.repo.get(first.id)?.status == .cancelled) ?? false }
@@ -447,24 +438,24 @@ struct JobServiceTests {
         let observedAbort = BoolBox()
         env.service.registerExecutor(type: .duplicateScan, weight: 1) { _, context in
             await gate.wait()
-            // 等心跳（0 行返回）把中止信号置位：最多 250ms（≈5 个心跳周期），
+            // 等心跳（0 行返回）把中止信号置位：最多 2s，
             // 置位即返回；未置位则窗口结束后照旧断言 aborted == true。
-            await sleepUntil(timeoutMs: 250) { context.signal.aborted }
-            observedAbort.set(context.signal.aborted)
+            let aborted = await waitUntilCondition(timeout: 2, interval: 0.005) { context.signal.aborted }
+            observedAbort.set(aborted)
             return nil
         }
         env.service.start()
         defer { Task { await env.service.stop() } }
 
         let job = try env.service.create(env.makeParams(type: .duplicateScan))
-        await waitUntil { (try? env.repo.get(job.id)?.status == .running) ?? false }
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
         // 跨进程租约被夺：0 行返回 = 租约丢失。
         _ = try env.connection.prepare(
             "UPDATE analysis_jobs SET lease_owner = 'thief', updated_at = ? WHERE id = ?"
         ).run([.text(Date().ISO8601Format()), .text(job.id)])
 
         gate.release()
-        await waitUntil(timeoutMs: 2_000) { observedAbort.snapshot != nil }
+        await waitUntil { observedAbort.snapshot != nil }
         let aborted = observedAbort.snapshot
         #expect(aborted == true, "心跳 0 行必须在执行器内传播中止")
         #expect(try env.repo.get(job.id)?.status == .running,
@@ -480,20 +471,20 @@ struct JobServiceTests {
             await gate.wait()
             // 覆盖多个心跳周期（≥3 次抛错触发读回确认路径）。反向断言：
             // 400ms 窗口内一旦被置位立即失败，否则等满窗口。
-            await sleepUntil(timeoutMs: 400) { context.signal.aborted }
-            observedAbort.set(context.signal.aborted)
+            let aborted = await waitUntilCondition(timeout: 0.4, interval: 0.005) { context.signal.aborted }
+            observedAbort.set(aborted)
             return nil
         }
         env.service.start()
         defer { Task { await env.service.stop() } }
 
         let job = try env.service.create(env.makeParams(type: .duplicateScan))
-        await waitUntil { (try? env.repo.get(job.id)?.status == .running) ?? false }
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
 
         // 模拟瞬时 DB 故障：heartbeat UPDATE 持续抛错（表被外部改名）。
         _ = try env.connection.prepare("ALTER TABLE analysis_jobs RENAME TO analysis_jobs_hidden").run()
         gate.release()
-        await waitUntil(timeoutMs: 2_000) { observedAbort.snapshot != nil }
+        await waitUntil { observedAbort.snapshot != nil }
         let aborted = observedAbort.snapshot
         #expect(aborted == false, "SQL 抛错不得被当作取消/租约丢失")
 
@@ -579,7 +570,7 @@ struct JobServiceTests {
         }
         env.service.start()
         let job = try env.service.create(env.makeParams(type: .similarityAnalyze))
-        await waitUntil { (try? env.repo.get(job.id)?.status == .running) ?? false }
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
 
         await env.service.stop()
 
@@ -775,7 +766,7 @@ struct JobServiceTests {
         defer { Task { await env.service.stop() } }
 
         let job = try env.service.create(env.makeParams(type: .faceAnalyze))
-        await waitUntil { (try? env.repo.get(job.id)?.status == .running) ?? false }
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
         #expect(try env.service.cancel(job.id))
         #expect(try env.repo.get(job.id)?.status == .cancelling)
         #expect(try env.service.cancel(job.id), "cancelling 行的重复取消必须幂等受理")
@@ -798,7 +789,7 @@ struct JobServiceTests {
         defer { Task { await env.service.stop() } }
 
         let job = try env.service.create(env.makeParams(type: .duplicateScan))
-        await waitUntil { (try? env.repo.get(job.id)?.status == .running) ?? false }
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
         // 对端/第二实例只把行改成 cancelling，本进程的 AbortSignal 不会置位。
         _ = try env.connection.prepare(
             "UPDATE analysis_jobs SET status = 'cancelling' WHERE id = ?"
@@ -828,7 +819,7 @@ struct JobServiceTests {
         }
         env.service.start()
         let job = try env.service.create(env.makeParams(type: .similarityAnalyze))
-        await waitUntil { (try? env.repo.get(job.id)?.status == .running) ?? false }
+        try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
         #expect(try env.service.cancel(job.id))
         #expect(try env.repo.get(job.id)?.status == .cancelling)
 

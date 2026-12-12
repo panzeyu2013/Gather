@@ -260,6 +260,9 @@ public final class LibraryViewModel {
     @ObservationIgnored var fetchTask: Task<Void, Never>?
     @ObservationIgnored var eventRefreshTask: Task<Void, Never>?
     @ObservationIgnored var latestRequestID = 0
+    // 全量加载、事件刷新和单项写回可以重叠。每个列表只接受其最新读取。
+    @ObservationIgnored var supportReads: [PartialKeyPath<LibraryViewModel>: UUID] = [:]
+    @ObservationIgnored var needsInitialSupport = true
     var pendingPage: Int?
     @ObservationIgnored var committed = LibraryFilterState()
     // 分页与分面共用查询快照，避免「最近 N 天」的时间边界随翻页漂移。

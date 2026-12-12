@@ -110,6 +110,9 @@ extension CullingViewModel {
 
     func updateProjection(focusLead: Bool = false) {
         guard let base = unfilteredPage else { return }
+        // 正在等待的服务端查询可能失败。本地切换只更新屏幕上确已生效的两个条件。
+        displayedQuery?.filters.person = personFilter
+        displayedQuery?.filters.navigationGroupViewId = filterState.navigationGroupViewId
         displayPage(base, focusLead: focusLead)
     }
 
@@ -122,7 +125,10 @@ extension CullingViewModel {
                 assets: base.assets, person: personFilter, group: group)
             page = CullingPage(assets: assets, total: assets.count)
             loadedPhotoIds = Set(assets.lazy.map(\.photo.id))
-            selectedPhotoIds.formIntersection(loadedPhotoIds)
+            if !selectedPhotoIds.isSubset(of: loadedPhotoIds) {
+                selectedPhotoIds.formIntersection(loadedPhotoIds)
+                invalidateSelectionSnapshot()
+            }
             if let anchor = selectionAnchorId, !loadedPhotoIds.contains(anchor) { selectionAnchorId = nil }
             if focusLead, let group, assets.isEmpty {
                 notice = CullingNotice(
@@ -134,7 +140,6 @@ extension CullingViewModel {
             page = base
             loadedPhotoIds = Set(base.assets.lazy.map(\.photo.id))
         }
-        displayedQuery = (filterState, scopeMode, sortMode, selectedSimilarityGroupId)
         pageVersion &+= 1
         if focusLead, let lead = group?.leadPhotoId, loadedPhotoIds.contains(lead) {
             currentPhotoId = lead

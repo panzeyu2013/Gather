@@ -103,6 +103,41 @@ struct CullingCommitQueueTests {
         #expect(!vm.isCommitting && !vm.hasPendingCommit)
     }
 
+    enum DuringCommit { case advance, cancel, select }
+
+    @Test("连按只跟随自动前进，取消或切换目标后旧按键不能写入新照片",
+          arguments: [DuringCommit.advance, .cancel, .select])
+    func waitingWriteKeepsOriginalIntent(_ action: DuringCommit) async {
+        let (vm, api) = makeStack()
+        vm.page = b8CullingPage([b8CullingAsset("p1"), b8CullingAsset("p2"), b8CullingAsset("p3")])
+        let gate = AsyncGate()
+        defer { gate.release() }
+        api.updateGate = gate
+        let first = Task { await vm.commit(patch: CullingUpdatePatch(pickState: .picked)) }
+        #expect(await waitUntilAsync { gate.waitingCount == 1 })
+        let second = Task { await vm.commit(patch: CullingUpdatePatch(pickState: .rejected)) }
+        #expect(await waitUntilAsync { vm.commitGeneration == 2 })
+        switch action {
+        case .advance: break
+        case .cancel: second.cancel()
+        case .select: vm.selectCurrent("p3")
+        }
+        gate.release()
+        await first.value
+        await second.value
+        switch action {
+        case .advance:
+            #expect(api.updateInputs.map(\.photoId) == ["p1", "p2"])
+        case .cancel:
+            #expect(api.updateInputs.map(\.photoId) == ["p1"])
+        case .select:
+            #expect(vm.currentPhotoId == "p3" && vm.selectedPhotoIds == ["p3"])
+            await vm.commit(patch: CullingUpdatePatch(pickState: .picked))
+            #expect(api.updateInputs.map(\.photoId) == ["p1", "p3"])
+        }
+        #expect(!vm.isCommitting)
+    }
+
     @Test("loadPage 出口自动补执行排队的一拍")
     func loadPageFlushesQueuedCommit() async {
         let culling = B8CullingAPIStub()
@@ -141,6 +176,26 @@ struct CullingCommitQueueTests {
         #expect(culling.updateInputs.isEmpty, "目标已变时必须丢弃，不能把 X 写到 p2")
         #expect(viewModel.pendingCommit == nil)
         #expect(viewModel.notice != nil, "丢弃必须可见（notice），不能回到静默丢键")
+    }
+
+    @Test("首屏加载被更新请求替代时，旧按键不能落在新查询首张")
+    func supersededInitialLoadDropsQueuedCommit() async {
+        let api = B8CullingAPIStub()
+        let vm = makeCullingTestModel(culling: api)
+        let gate = AsyncGate()
+        defer { gate.release() }
+        api.pageGate = gate
+        let first = Task { await vm.loadPage(reset: true) }
+        #expect(await waitUntilAsync { gate.waitingCount == 1 })
+        await vm.commit(patch: CullingUpdatePatch(pickState: .rejected))
+        #expect(vm.hasPendingCommit)
+        api.pageGate = nil
+        api.pageResult = b8CullingPage([b8CullingAsset("new")])
+        await vm.setFilterState { $0.rating = 5 }
+        gate.release()
+        await first.value
+        #expect(vm.currentPhotoId == "new" && !vm.hasPendingCommit)
+        #expect(api.updateInputs.isEmpty)
     }
 
     @Test("目标照片未变化：flush 仍按原目标执行（B1 回归）")

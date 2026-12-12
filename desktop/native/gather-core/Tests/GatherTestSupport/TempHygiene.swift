@@ -17,9 +17,21 @@ public func writeTempFile(in dir: String, name: String, content: Data = Data("fa
         throw CocoaError(.fileWriteInvalidFileName)
     }
     let path = dir + "/" + name
-    let descriptor = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    // 新文件只需一次 open。重写时先验证已打开的文件，再截断同一描述符，
+    // 避免改写另一个夹具的硬链接，或在无读端的 FIFO 上一直等待。
+    let flags = O_WRONLY | O_CLOEXEC | O_NOFOLLOW
+    var descriptor = open(path, flags | O_CREAT | O_EXCL, 0o600)
+    let rewriting = descriptor < 0 && errno == EEXIST
+    if rewriting { descriptor = open(path, flags | O_NONBLOCK) }
     guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    if rewriting {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+            throw POSIXError(.EINVAL)
+        }
+        try file.truncate(atOffset: 0)
+    }
     try file.write(contentsOf: content)
     try file.close()
     return path

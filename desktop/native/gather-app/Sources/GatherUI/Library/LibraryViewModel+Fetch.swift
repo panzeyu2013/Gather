@@ -3,6 +3,17 @@ import Foundation
 import GatherProtocol
 
 extension LibraryViewModel {
+    /// 旧范围的照片、页数和分面不能继续在新条件下显示，尤其是新查询失败时。
+    /// 同范围的刷新和翻页依然保留可用结果。
+    func requestNewScope() {
+        page = 0
+        total = 0
+        photos = []
+        facets = []
+        phase = .loading
+        requestPage(0, refreshFacets: true)
+    }
+
     /// 明确刷新才滚动「最近 N 天」的起点，普通翻页复用原有快照。
     func refreshPage(_ target: Int) async {
         if !committed.recentDays.isEmpty, selectedAlbumId == nil {

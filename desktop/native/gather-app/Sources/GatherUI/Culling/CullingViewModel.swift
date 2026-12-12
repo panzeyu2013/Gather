@@ -85,6 +85,10 @@ public final class CullingViewModel: SessionPageModel {
     var isCommitting = false
     /// commit() 的 latest-wins 代数：只有最后一拍结束才复位 isCommitting。
     @ObservationIgnored var commitGeneration = 0
+    /// 只有上一拍成功后的自动前进可以把队列交给下一张。手动选择或切页改变目标后，
+    /// 在途操作不得夺回焦点，旧队列也不得把按键重放到新目标。
+    @ObservationIgnored private(set) var commitTargetVersion = 0
+    @ObservationIgnored var isAutoAdvancing = false
     /// 邻张预取任务（P0-4）：去抖后为当前照片 ±2 预热；切图/退出/隐藏时取消。
     @ObservationIgnored var preloadTask: Task<Void, Never>?
     /// 已向宿主发过预取命令的路径：同一页内不重复发（换页/关闭时清空）。
@@ -148,7 +152,11 @@ public final class CullingViewModel: SessionPageModel {
     /// 生产轮询间隔；测试可注入更短间隔，避免用 1.2s 负向窗口证明轮询已停。
     public static let defaultQualityPollIntervalMilliseconds = 500
     private let qualityPollIntervalMilliseconds: Int
-    public internal(set) var currentPhotoId: String?
+    public internal(set) var currentPhotoId: String? {
+        didSet {
+            if !isAutoAdvancing, currentPhotoId != oldValue { commitTargetVersion &+= 1 }
+        }
+    }
     /// `currentAsset` 的 O(1) 索引缓存（perf-ui task-10 / P0；task-22 增加复用）。
     ///
     /// 旧实现每次读取都线性扫 `page.assets.first(where:)`：CullingInspector 一帧
@@ -220,6 +228,18 @@ public final class CullingViewModel: SessionPageModel {
             return false
         }
         return true
+    }
+
+    /// 回显只改 state，照片顺序不变。复用位置索引并同步赋值代数，避免每次
+    /// 单张决策全页查找、再由 currentAsset 全页校验一次。
+    func applyDecisionStates(_ states: [AssetCullingState]) {
+        refreshTask?.cancel()
+        guard page != nil, !states.isEmpty else { return }
+        let positions = pageAssetIndex.assetIndexByPhotoID
+        page?.applyStates(states, positions: positions)
+        pageAssetIndexCache?.pageAssignmentCount = pageAssignmentCount
+        projectionBase?.applyStates(states)
+        pageVersion &+= 1
     }
 
     /// 当前照片资产（O(1) 读取；语义与旧实现完全一致）：
@@ -310,7 +330,10 @@ public final class CullingViewModel: SessionPageModel {
     public internal(set) var selectedPhotoIds: Set<String> = [] {
         // 选择集每次写入（含 insert/remove/formIntersection 等 mutate）都自增，
         // 供 selectionSummary / 后续派生缓存做 O(1) 失效键（见 +Actions）。
-        didSet { selectionVersion &+= 1 }
+        didSet {
+            selectionVersion &+= 1
+            if !isAutoAdvancing { commitTargetVersion &+= 1 }
+        }
     }
     /// ⇧ 范围选择的稳定锚点：普通/⌘ 点击更新，⇧ 点击只移动 current，不改锚点。
     /// 旧实现用 currentPhotoId 当锚点，第二次 ⇧ 会丢掉第一次的范围。
@@ -583,11 +606,22 @@ public final class CullingViewModel: SessionPageModel {
         guard change.matches(sessionId: sessionId),
               change.origin != Self.changeOrigin,
               [.culling, .metadata, .library].contains(change.domain) else { return }
-        guard isActive, !isLoading else {
+        guard isActive else {
             pendingDomainRefresh = true
             return
         }
         refreshSilently(forcePage: true)
+    }
+
+    func refreshSilently(forcePage: Bool = false) {
+        refreshTask?.cancel()
+        guard !isShutdown else { return }
+        // 整页加载与静默刷新不能发布同一代窗口，否则先返回的新数据会被旧响应覆盖。
+        guard !isLoading else {
+            pendingDomainRefresh = true
+            return
+        }
+        if page != nil { startSilentRefresh(forcePage: forcePage) }
     }
 
     /// 页面重新可见 / 当前刷新结束后的补刷出口（幂等）。
@@ -841,6 +875,28 @@ public final class CullingViewModel: SessionPageModel {
                 self.notice = CullingNotice("已请求取消质量分析")
             } catch {
                 self.errorMessage = CommandError(error)
+            }
+        }
+    }
+}
+
+private extension CullingPage {
+    mutating func applyStates(_ states: [AssetCullingState], positions: [String: Int]? = nil) {
+        if let positions, positions.count == assets.count {
+            for state in states {
+                guard let index = positions[state.photoId], state.revision >= assets[index].state.revision else { continue }
+                assets[index].state = state
+            }
+            return
+        }
+        // 投影原页与可见页顺序不同。多批共享变体或并发回复时只接受最新修订。
+        var byId: [String: AssetCullingState] = [:]
+        for state in states where state.revision >= (byId[state.photoId]?.revision ?? 0) {
+            byId[state.photoId] = state
+        }
+        for index in assets.indices {
+            if let state = byId[assets[index].photo.id], state.revision >= assets[index].state.revision {
+                assets[index].state = state
             }
         }
     }

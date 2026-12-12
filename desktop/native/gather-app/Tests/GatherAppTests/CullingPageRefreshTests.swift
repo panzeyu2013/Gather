@@ -7,6 +7,31 @@ import GatherTestSupport
 @Suite("挑片页加载与刷新")
 @MainActor
 struct CullingPageRefreshTests {
+    @Test("切换人物后服务端加载失败或取消，只回滚服务端条件，全选不能越界", arguments: [true, false])
+    func projectionDuringFailedLoad(cancel: Bool) async {
+        let api = B8CullingAPIStub()
+        let vm = makeCullingTestModel(culling: api)
+        api.pageResult = b8CullingPage([b8CullingAsset("a", people: ["Ann"])])
+        await vm.setFilterState { $0.unreviewedOnly = true }
+        await vm.setPersonFilter("Ann")
+        let gate = AsyncGate()
+        defer { gate.release() }
+        api.pageGate = gate
+        if !cancel { api.pageError = CommandError.localized("读取失败") }
+        let reset = Task { await vm.setFilterState { $0.unreviewedOnly = false } }
+        #expect(await waitUntilAsync { gate.waitingCount == 1 })
+        await vm.clearPersonFilter()
+        await vm.selectAllInScope()
+        #expect(api.selectionQueries.isEmpty)
+        if cancel { reset.cancel() }
+        gate.release()
+        await reset.value
+        #expect((vm.errorMessage == nil) == cancel)
+        #expect(vm.filterState.unreviewedOnly && vm.personFilter == nil && vm.scopeMode == .filtered)
+        await vm.selectAllInScope()
+        #expect(api.selectionQueries.last?.filters?.unreviewedOnly == true)
+    }
+
     @Test("清除筛选失败后保持原查询范围，全选仍然只包含屏幕上的人物")
     func failedResetKeepsSelectionScope() async {
         let api = B8CullingAPIStub()
@@ -39,6 +64,54 @@ struct CullingPageRefreshTests {
         #expect(vm.loadedPhotoIds == ["new"] && vm.summary != nil)
         await vm.clearPersonFilter()
         #expect(vm.loadedPhotoIds == ["new", "other"])
+    }
+
+    @Test("整页加载期间的静默刷新等落页后再读，较旧的整页结果不会盖掉新数据")
+    func refreshDuringReset() async {
+        let api = B8CullingAPIStub()
+        let vm = makeCullingTestModel(culling: api)
+        vm.setVisible(true)
+        api.pageResult = b8CullingPage([b8CullingAsset("original")])
+        await vm.loadPage(reset: true)
+        let gate = AsyncGate()
+        defer { gate.release() }
+        api.pageGate = gate
+        api.pageResult = b8CullingPage([b8CullingAsset("old")])
+        let reset = Task { await vm.loadPage(reset: true) }
+        #expect(await waitUntilAsync { gate.waitingCount == 1 })
+        api.pageGate = nil
+        api.pageResult = b8CullingPage([b8CullingAsset("new")])
+        vm.refreshSilently(forcePage: true)
+        await vm.refreshTask?.value
+        #expect(vm.currentPhotoId == "original")
+        gate.release()
+        await reset.value
+        await vm.refreshTask?.value
+        #expect(vm.currentPhotoId == "new" && api.pageQueries.count == 3)
+    }
+
+    @Test("迟到的单张写入结果不能覆盖更高修订的批量决策，退出人物视图也一致")
+    func staleWriteResult() async throws {
+        let api = B8CullingAPIStub()
+        let vm = makeCullingTestModel(culling: api)
+        vm.page = b8CullingPage([b8CullingAsset("b"), b8CullingAsset("a", people: ["Ann"])])
+        await vm.setPersonFilter("Ann")
+        let asset = try #require(vm.currentAsset)
+        let gate = AsyncGate()
+        defer { gate.release() }
+        api.updateGate = gate
+        api.updateResult = CullingUpdateResult(
+            states: [b8CullingState("a", revision: 2, pickState: .picked)], xmpPath: "", syncStatus: .clean)
+        let first = Task { await vm.update(asset, patch: CullingUpdatePatch(pickState: .picked)) }
+        #expect(await waitUntilAsync { gate.waitingCount == 1 })
+        api.batchUpdateResults = [CullingUpdateResult(
+            states: [b8CullingState("a", revision: 3, pickState: .rejected)], xmpPath: "", syncStatus: .clean)]
+        await vm.batchUpdate(patch: CullingUpdatePatch(pickState: .rejected), targets: ["a"])
+        gate.release()
+        await first.value
+        #expect(vm.currentAsset?.state.revision == 3)
+        await vm.clearPersonFilter()
+        #expect(vm.currentAsset?.state.pickState == .rejected && vm.currentAsset?.photo.id == "a")
     }
 
     @Test("快速翻片合并同一轮读取，清空照片后旧元数据不得回填")

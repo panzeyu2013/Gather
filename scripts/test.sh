@@ -3,7 +3,7 @@
 # 分层：core 多数用例 hermetic 并行；Logger/TraceLogging/LogFileSink/ReadPool
 # 改进程级 GatherLogger/慢事务阈值，自动扫描后单独串行第二遍（--skip-build 复用）。
 # core 指定 --filter 或 --no-parallel 时与 CI 一样只跑一轮串行。app 默认并行。
-# TEST_TIMEOUT/TEST_LOG 有值时本地也走同款 perl alarm + 日志 + 失败摘要。
+# TEST_TIMEOUT/TEST_LOG 有值时本地也走同款进程组看门狗 + 日志 + 失败摘要。
 #
 # >>> usage
 #   ./scripts/test.sh core|app|all [额外 swift test 参数]

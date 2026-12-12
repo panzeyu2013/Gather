@@ -91,7 +91,13 @@ public struct HashGraphTable: Sendable {
         guard !thresholds.isEmpty, count > 1 else {
             return thresholds.map { _ in [Int](repeating: 0, count: count) }
         }
-        if thresholds.count == 1 {
+        if width == 8, thresholds == [0] {
+            var counts: [UInt64: Int] = [:]
+            for word in words { counts[word, default: 0] += 1 }
+            onProgress?(count, count)
+            return [words.map { counts[$0, default: 1] - 1 }]
+        }
+        if thresholds.count == 1, (0..<maxDistance).contains(thresholds[0]) {
             var degrees = [Int](repeating: 0, count: count)
             forEachEdge(upTo: thresholds[0], onProgress: onProgress) { a, b, _ in
                 degrees[a] += 1
@@ -111,8 +117,17 @@ public struct HashGraphTable: Sendable {
     internal func scanTiers(
         sorted thresholds: [Int], onProgress: ((Int, Int) -> Void)?, onEdge: (Int, Int) -> Void
     ) -> [[Int]] {
-        var degrees = thresholds.map { _ in [Int](repeating: 0, count: count) }
-        guard let limit = thresholds.last, count > 0 else { return degrees }
+        // 全连接档位直接给出度数，不把每一对节点都写入并集，否则低档也会退化成全表扫描。
+        let end = thresholds.firstIndex { $0 >= maxDistance } ?? thresholds.endIndex
+        var degrees = thresholds.indices.map {
+            [Int](repeating: $0 < end ? 0 : count - 1, count: count)
+        }
+        guard count > 0 else { return degrees }
+        guard end > 0, thresholds[end - 1] >= 0 else {
+            onProgress?(count, count)
+            return degrees
+        }
+        let limit = thresholds[end - 1]
         var tier = 0
         let firstTier = (0...DHash.bitCount).map { distance in
             while tier < thresholds.count && thresholds[tier] < distance { tier += 1 }
@@ -128,7 +143,7 @@ public struct HashGraphTable: Sendable {
             degrees[index][b] += 1
             onEdge(a, b)
         }
-        for index in thresholds.indices.dropFirst() {
+        for index in 1..<end {
             let previous = degrees[index - 1]
             for node in 0..<count { degrees[index][node] += previous[node] }
         }
@@ -137,10 +152,20 @@ public struct HashGraphTable: Sendable {
 
     /// 每对只计算一次距离。最高档外的点对直接跳过，不触碰度数或位图。
     @inline(__always)
-    private func forEachEdge(
+    internal func forEachEdge(
         upTo limit: Int, onProgress: ((Int, Int) -> Void)?, _ edge: (Int, Int, Int) -> Void
     ) {
         let step = max(512, Int(Double(count) * 0.02))
+        if limit == 0, width == 8 {
+            // 零距离只可能出现在同一桶里；同值按原始输入顺序枚举一次。
+            var prior: [UInt64: [Int]] = [:]
+            for (b, word) in words.enumerated() {
+                if (b + 1) % step == 0 || b + 1 == count { onProgress?(b + 1, count) }
+                if let matches = prior[word] { for a in matches { edge(a, b, 0) } }
+                prior[word, default: []].append(b)
+            }
+            return
+        }
         @inline(__always)
         func scan(_ distance: (Int, Int) -> Int) {
             for a in 0..<count {

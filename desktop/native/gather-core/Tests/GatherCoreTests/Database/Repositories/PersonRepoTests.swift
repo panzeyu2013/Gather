@@ -116,7 +116,7 @@ struct PersonRepoTests {
         #expect(try repo.get(id: first)?.keywords == "[\"a\",\"b\"]")
 
         // 空关键词不触发更新。
-        try repo.upsertByName(name: "Alice", keywords: [])
+        _ = try repo.upsertByName(name: "Alice", keywords: [])
         #expect(try repo.get(id: first)?.keywords == "[\"a\",\"b\"]")
 
         // 另一名字创建新人物。

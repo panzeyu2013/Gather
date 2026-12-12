@@ -7,7 +7,7 @@
 //   - getNumber parseFloat/NaN 回退
 //   - getAll 默认值打底 + 缓存覆盖
 //   - reset 恢复默认值（库 + 缓存）
-//   - 默认值表 40 键规模与关键值
+//   - 默认值表与关键值
 
 import Foundation
 import Testing
@@ -213,20 +213,13 @@ struct SettingsServiceTests {
         #expect(harness.service.get("ingest.presets") == "[]")
     }
 
-    // TS: 默认值表规模与关键值对齐；删除 14 个无消费者的旧 Node 缓存/C1/防抖键后为 49，
-    // 之后随 P0/P1 迭代增补至 52；2026-10-27 增加 metadata.applyBatches.corrupt
-    // （仅作批次 JSON 解析失败的留证，无 UI 消费者）→ 53；2026-10-28 增加
-    // metadata.templates.corrupt（模板 JSON 损坏留证）→ 54。
-    // P2 交付闭环再补 output.recipes / triage_* / metadata_write_mode 等 → 57；
-    // 本轮补 output.deliveryRoot（交付目录记忆，避免每次手打绝对路径）→ 58。
-    // set 的键校验直接由此表派生，少一个键就意味着对应设置永远写不进去。
+    // 全量键与值的独立快照在 SettingsKeyTests，这里验证服务对外的关键设置。
     @Test func defaultsMatchTS() {
         let defaults = SettingsService.getDefaults()
-        // #9：5 个幽灵键转正（import_concurrency / asset_read_mode / similarity_* 三个），
-        // 默认值取其此前的调用点硬编码值（行为不变，只是从此可写）。
-        // Wave3 / task-21：导出后命令钩子两个键（模板 + 超时）→ 75。
-        // Wave5 batch3 / task-19：导入预设 + 最近使用两个键 → 77。
-        #expect(defaults.count == 77)
+        #expect(defaults.count == SettingsKey.allCases.count)
+        #expect(defaults["model_download_url"] == nil)
+        #expect(defaults["ingest.presets"] == "[]")
+        #expect(defaults["ingest.last_preset"] == "")
         #expect(defaults["output.deliveryRoot"] == "")
         #expect(defaults["grid_default_sort"] == "import")
         #expect(defaults["grid_density"] == "m")

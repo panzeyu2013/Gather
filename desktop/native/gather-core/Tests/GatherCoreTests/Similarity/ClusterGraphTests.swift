@@ -295,10 +295,23 @@ struct ClusterGraphPipelineEntryPointTests {
         ["0", "000", "1", "b", "B", "1ffffffffffffffff", "ffffffffffffffffffff"],
     ])
     func tierNeighborhoods(hashes: [String]) throws {
+        try compareNeighborhoods(hashes: hashes, thresholds: [65, -1, 0, 64, 2, 0, Int.max, 1])
+    }
+
+    @Test("空图、完全图和零距离桶与逐对判定一致，覆盖位图字边界", arguments: [0, 1, 64, 65])
+    func boundaryTiers(nodeCount: Int) throws {
+        let hashes = (0..<nodeCount).map { ["0", "00", "a", "A", "0A", "ff"][$0 % 6] }
+        for tiers in [[-1, 64, Int.max], [-1, 0, 64], [0, 1, 64]] {
+            try compareNeighborhoods(hashes: hashes, thresholds: tiers)
+        }
+    }
+
+    private func compareNeighborhoods(hashes: [String], thresholds: [Int]) throws {
         let table = try HashGraphTable(hashes: hashes)
-        let thresholds = [65, -1, 0, 64, 2, 0, Int.max, 1]
         let sorted = Set(thresholds).sorted()
-        let multi = MultiThresholdHashGraph(table: table, thresholds: sorted)
+        var progress = 0
+        let multi = MultiThresholdHashGraph(table: table, thresholds: sorted) { done, _ in progress = done }
+        #expect(progress == hashes.count)
         let degrees = table.degreesByTier(thresholds: thresholds)
 
         func rows(_ graph: some NeighborhoodGraph) -> [[Int]] {
@@ -312,11 +325,15 @@ struct ClusterGraphPipelineEntryPointTests {
             let expected = hashes.indices.map { node in
                 hashes.indices.filter { table.isNeighbor(node, $0, threshold: threshold) }
             }
+            let single = HashNeighborhoodGraph(table: table, threshold: threshold)
             let tier = multi.tierGraph(at: try #require(sorted.firstIndex(of: threshold)))
             let stream = StreamingNeighborhoodGraph(
                 table: table, threshold: threshold, degrees: degrees[index])
             #expect(degrees[index] == expected.map(\.count))
+            #expect(table.degreesByTier(thresholds: [threshold])[0] == degrees[index])
+            #expect(single.degreeSequence == degrees[index])
             #expect(hashes.indices.map { tier.degree(of: $0) } == degrees[index])
+            #expect(rows(single) == expected)
             #expect(rows(tier) == expected)
             #expect(rows(stream) == expected)
         }

@@ -196,6 +196,9 @@ struct CullingSortPaginationTests {
         try queryInsertSession(db, id: "s2")
         try queryInsertPhoto(db, id: "elsewhere", sessionId: "s2", assetId: "other")
         try queryInsertDecision(db, sessionId: "s2", photoId: "elsewhere", decision: "reject")
+        // 两列的外键独立校验，历史数据可能引用另一会话的照片。
+        try queryInsertPhoto(db, id: "mismatch", sessionId: "s2", assetId: "other")
+        try queryInsertDecision(db, sessionId: "s", photoId: "mismatch", decision: "reject")
 
         let repo = TriageRepo(connection: db)
         let summary = try repo.summary(sessionId: "s", policyVersion: "triage-v1", fingerprint: "fp")
@@ -211,6 +214,8 @@ struct CullingSortPaginationTests {
         #expect(try query.countFiltered(sessionId: "s", filter: filter) == 3)
         try repo.deleteSuggestionsForManualAssets(sessionId: "s")
         #expect(try repo.loadSuggestions(sessionId: "s").map(\.photoId) == ids.ids.sorted())
+        try insertTriage(db, photoId: "elsewhere", verdict: "keep", confidence: 0.5)
+        #expect(try repo.summary(sessionId: "s", policyVersion: "triage-v1", fingerprint: "fp").counts == summary.counts)
     }
 
     @Test("按组翻页：全量取最高分，筛选取首选 RAW 的评分，组内仍按导入序")

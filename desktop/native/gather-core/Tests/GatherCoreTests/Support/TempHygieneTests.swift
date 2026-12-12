@@ -27,10 +27,13 @@ struct TempHygieneTests {
     func temporaryFileRejectsInvalidPathsAndLinks() throws {
         let target = try writeTempFile(in: parent.path, name: "photo")
         try files.createSymbolicLink(atPath: parent.path + "/link", withDestinationPath: target)
+        try files.linkItem(atPath: target, toPath: parent.path + "/alias")
         for name in ["", "../outside", "photo\0.jpg"] {
             #expect(throws: CocoaError.self) { try writeTempFile(in: parent.path, name: name, content: Data()) }
         }
-        #expect(throws: POSIXError.self) { try writeTempFile(in: parent.path, name: "link", content: Data()) }
+        for name in ["alias", "link"] {
+            #expect(throws: POSIXError.self) { try writeTempFile(in: parent.path, name: name, content: Data()) }
+        }
         #expect(throws: POSIXError.self) { try writeTempFile(in: parent.path + "/missing", name: "photo") }
         #expect(files.contents(atPath: target) == Data("fake-image-bytes".utf8))
         #expect(try files.destinationOfSymbolicLink(atPath: parent.path + "/link") == target)

@@ -384,7 +384,7 @@ struct ExportServiceTests {
         #expect(first.exported == 1)
 
         // 模拟中断后的续跑状态：p1 已完成且文件仍在 → 名字必须复用。
-        var resume = NativeExportResumeState(destinations: ["p1": "sample.jpg"], completedPhotoIds: ["p1"])
+        let resume = NativeExportResumeState(destinations: ["p1": "sample.jpg"], completedPhotoIds: ["p1"])
         let executed = try service.execute(sessionId: session.id, options: options, resume: resume)
         #expect(executed.exported == 1)
         #expect(resume.destinations["p1"] == "sample.jpg", "续跑必须复用旧名，而不是改成 sample_2.jpg")

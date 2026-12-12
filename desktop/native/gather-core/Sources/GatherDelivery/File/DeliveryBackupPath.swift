@@ -41,6 +41,8 @@ enum DeliveryBackupPathError: Error, Equatable, CustomStringConvertible, Localiz
     case symbolicLink(String)
     /// 已存在的 backup_path 不是常规文件（目录/设备/FIFO 等）。
     case notRegularFile(String)
+    /// 路径类型无法核实（权限、父目录类型或 I/O 错误）。
+    case inspectionFailed(String)
     /// xmp_path 自身不安全（空/相对/含 NUL/含 .. 组件）。
     case unsafeXMPPath(String)
     /// xmp_path 不在 photo_path 的同目录（sidecar 必须与照片同目录）。
@@ -54,6 +56,7 @@ enum DeliveryBackupPathError: Error, Equatable, CustomStringConvertible, Localiz
         case .unexpectedName: return "XMP_BACKUP_PATH_UNEXPECTED_NAME"
         case .symbolicLink: return "XMP_BACKUP_PATH_SYMLINK"
         case .notRegularFile: return "XMP_BACKUP_PATH_NOT_REGULAR_FILE"
+        case .inspectionFailed: return "XMP_BACKUP_PATH_INSPECTION_FAILED"
         case .unsafeXMPPath: return "XMP_PATH_UNSAFE"
         case .xmpNotSiblingOfPhoto: return "XMP_PATH_NOT_SIBLING_OF_PHOTO"
         }
@@ -68,6 +71,7 @@ enum DeliveryBackupPathError: Error, Equatable, CustomStringConvertible, Localiz
              .unexpectedName(let path),
              .symbolicLink(let path),
              .notRegularFile(let path),
+             .inspectionFailed(let path),
              .unsafeXMPPath(let path),
              .xmpNotSiblingOfPhoto(let path):
             return "\(code): \(path)"
@@ -181,17 +185,17 @@ public enum DeliveryBackupPath {
     public static func validate(xmpPath: String, backupPath: String) throws -> String {
         let normalizedXMP = TSPath.normalize(xmpPath)
         guard !normalizedXMP.isEmpty else { throw DeliveryBackupPathError.emptyXMPPath }
-        guard !backupPath.isEmpty else {
+        guard backupPath.hasPrefix("/") else {
             throw DeliveryBackupPathError.notSibling(backupPath)
-        }
-        guard !backupPath.contains("\0") else {
-            throw DeliveryBackupPathError.traversal(backupPath)
         }
         // 先检查原始串，再归一化：standardizingPath 会折叠 /v/sub/../x，
         // 只看归一化结果会漏掉一次真实 traversal 输入。
-        let rawComponents = backupPath.components(separatedBy: "/")
-        guard !rawComponents.contains("..") else {
+        let rawComponents = backupPath.split(separator: "/", omittingEmptySubsequences: false)
+        guard !backupPath.contains("\0"), !rawComponents.contains("..") else {
             throw DeliveryBackupPathError.traversal(backupPath)
+        }
+        guard rawComponents.last != "", rawComponents.last != "." else {
+            throw DeliveryBackupPathError.unexpectedName(backupPath)
         }
 
         // standardizingPath 可能跟随末尾的符号链接，甚至得到另一个合法备份名。
@@ -216,7 +220,7 @@ public enum DeliveryBackupPath {
         let baseName = (normalizedXMP as NSString).lastPathComponent
         let backupName = (normalizedBackup as NSString).lastPathComponent
             .precomposedStringWithCanonicalMapping
-        let matchesControlledName = [".gather-backup-", ".gather-header-"].contains { marker in
+        let matchesControlledName = controlledMarkers.contains { marker in
             let prefix = (baseName + marker).precomposedStringWithCanonicalMapping
             return backupName.range(of: prefix, options: [.caseInsensitive, .anchored]) != nil
                 && backupName.count > prefix.count
@@ -231,8 +235,10 @@ public enum DeliveryBackupPath {
             let type = info.st_mode & S_IFMT
             if type == S_IFLNK { throw DeliveryBackupPathError.symbolicLink(normalizedBackup) }
             guard type == S_IFREG else { throw DeliveryBackupPathError.notRegularFile(normalizedBackup) }
+        } else if errno != ENOENT {
+            // 仅文件确实不存在时才交给调用方处理 backupMissing / 幂等删除。
+            throw DeliveryBackupPathError.inspectionFailed(normalizedBackup)
         }
-        // ENOENT/EACCES 不在这里判死：存在性交给文件端口，保持 backupMissing 语义。
         return normalizedBackup
     }
 }

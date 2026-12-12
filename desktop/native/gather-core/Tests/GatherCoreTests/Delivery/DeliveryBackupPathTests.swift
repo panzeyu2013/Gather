@@ -64,6 +64,24 @@ struct DeliveryBackupPathTests {
         #expect(try DeliveryBackupPath.validate(xmpPath: xmp, backupPath: sibling) == sibling)
     }
 
+    @Test func rejectsInvalidLeafAndUninspectableParent() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let xmp = directory.appendingPathComponent("IMG_1.xmp").path
+        let backup = xmp + ".gather-backup-a"
+        try Data().write(to: URL(fileURLWithPath: backup))
+        for path in [backup + "/", backup + "/."] {
+            #expect(throws: DeliveryBackupPathError.unexpectedName(path)) {
+                _ = try DeliveryBackupPath.validate(xmpPath: xmp, backupPath: path)
+            }
+        }
+        let nested = backup + "/IMG_2.xmp"
+        let invalid = nested + ".gather-backup-b"
+        #expect(throws: DeliveryBackupPathError.inspectionFailed(invalid)) {
+            _ = try DeliveryBackupPath.validate(xmpPath: nested, backupPath: invalid)
+        }
+    }
+
     @Test func rejectsSymbolicLinkAndDirectory() throws {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

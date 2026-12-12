@@ -14,6 +14,15 @@ public protocol NeighborhoodGraph: Sendable {
     func forEachNeighbor(of node: Int, _ body: (Int) -> Void)
 }
 
+/// 度为 0 或 n-1 时邻居集合已确定，三种图均无需查表。
+@inline(__always)
+private func emitTrivialNeighbors(_ node: Int, degree: Int, count: Int, _ body: (Int) -> Void) -> Bool {
+    if degree == 0 { return true }
+    guard degree == count - 1 else { return false }
+    for other in 0..<count where other != node { body(other) }
+    return true
+}
+
 // MARK: - 位集图
 
 /// n <= defaultMaxBitsetEntries（默认 32,768）的默认实现：对称位集邻接 + 度数。
@@ -39,66 +48,40 @@ public struct HashNeighborhoodGraph: NeighborhoodGraph, Sendable {
         let count = table.count
         self.nodeCount = count
         self.threshold = threshold
+        guard (0..<table.maxDistance).contains(threshold) else {
+            // 空图和完全图按度数直接枚举，不分配 O(n²) 位图。
+            self.rowWords = 0
+            self.rows = []
+            self.degrees = [Int](repeating: threshold < 0 ? 0 : count - 1, count: count)
+            if count > 0, threshold >= 0 { onProgress?(count, count) }
+            return
+        }
         let rowWords = (count + 63) >> 6
         self.rowWords = rowWords
-
         var rows = [UInt64](repeating: 0, count: count * rowWords)
         var degrees = [Int](repeating: 0, count: count)
-        let step = max(512, Int(Double(count) * 0.02))
-
-        if count > 0 {
-            if threshold >= table.maxDistance {
-                // 快路径：阈值不小于理论最大距离 => 任意两点相邻。逐行填满后清掉
-                // 自身位，并屏蔽最后一字中超出 count 的位（否则邻接枚举会越界）。
-                let remainder = count & 63
-                let tailMask: UInt64 = remainder == 0
-                    ? ~UInt64(0)
-                    : (UInt64(1) << UInt64(remainder)) - 1
-                for node in 0..<count {
-                    if (node + 1) % step == 0 || node + 1 == count {
-                        onProgress?(node + 1, count)
-                    }
-                    let base = node * rowWords
-                    for word in 0..<rowWords { rows[base + word] = ~UInt64(0) }
-                    rows[base + rowWords - 1] &= tailMask
-                    rows[base + (node >> 6)] &= ~(UInt64(1) << UInt64(node & 63))
-                    degrees[node] = count - 1
-                }
-            } else if threshold >= 0 && table.width == 8 {
-                // width 分派在循环外：dHash 常态（64 位 = 8 字节）走定宽快路径
-                // distance8（保留 words[a] 的边界检查），内层每对只剩 xor + popcount。
-                for a in 0..<count {
-                    if (a + 1) % step == 0 || a + 1 == count {
-                        onProgress?(a + 1, count)
-                    }
-                    let rowBase = a * rowWords
-                    for b in (a + 1)..<count {
-                        guard table.distance8(a, b) <= threshold else { continue }
-                        rows[rowBase + (b >> 6)] |= UInt64(1) << UInt64(b & 63)
-                        rows[b * rowWords + (a >> 6)] |= UInt64(1) << UInt64(a & 63)
-                        degrees[a] += 1
-                        degrees[b] += 1
-                    }
-                }
-            } else if threshold >= 0 {
-                // width > 8（更长的哈希）：逐字节冷路径，逐位语义不变。
-                for a in 0..<count {
-                    if (a + 1) % step == 0 || a + 1 == count {
-                        onProgress?(a + 1, count)
-                    }
-                    let rowBase = a * rowWords
-                    for b in (a + 1)..<count {
-                        guard table.distance(a, b) <= threshold else { continue }
-                        rows[rowBase + (b >> 6)] |= UInt64(1) << UInt64(b & 63)
-                        rows[b * rowWords + (a >> 6)] |= UInt64(1) << UInt64(a & 63)
-                        degrees[a] += 1
-                        degrees[b] += 1
-                    }
+        if table.width == 8, threshold > 0 {
+            // dHash 热路径保留直接内循环，避免逐对调用距离闭包。
+            let step = max(512, Int(Double(count) * 0.02))
+            for a in 0..<count {
+                if (a + 1) % step == 0 || a + 1 == count { onProgress?(a + 1, count) }
+                let rowBase = a * rowWords
+                for b in (a + 1)..<count {
+                    guard table.distance8(a, b) <= threshold else { continue }
+                    rows[rowBase + (b >> 6)] |= UInt64(1) << UInt64(b & 63)
+                    rows[b * rowWords + (a >> 6)] |= UInt64(1) << UInt64(a & 63)
+                    degrees[a] += 1
+                    degrees[b] += 1
                 }
             }
-            // threshold < 0：空图（度数保持 0）。
+        } else {
+            table.forEachEdge(upTo: threshold, onProgress: onProgress) { a, b, _ in
+                rows[a * rowWords + (b >> 6)] |= UInt64(1) << UInt64(b & 63)
+                rows[b * rowWords + (a >> 6)] |= UInt64(1) << UInt64(a & 63)
+                degrees[a] += 1
+                degrees[b] += 1
+            }
         }
-
         self.rows = rows
         self.degrees = degrees
     }
@@ -107,6 +90,7 @@ public struct HashNeighborhoodGraph: NeighborhoodGraph, Sendable {
 
     @inline(__always)
     public func forEachNeighbor(of node: Int, _ body: (Int) -> Void) {
+        guard !emitTrivialNeighbors(node, degree: degrees[node], count: nodeCount, body) else { return }
         let base = node * rowWords
         for word in 0..<rowWords {
             var bits = rows[base + word]
@@ -130,13 +114,8 @@ public struct HashNeighborhoodGraph: NeighborhoodGraph, Sendable {
 
 // MARK: - 多档位并集位图
 
-/// 多档位共享邻接的位集图（5b-1 的“多档并集行”）：只构造**最高档并集位图**
-/// （低档边是其子集），每个档位用 tierGraph(at:) 得到一张按当前阈值逐位
-/// 二次核验的只读视图。峰值内存与单档位图同阶，避免 4 档各 134 MB。
-///
-/// - 一次 O(n²) 距离遍历同时累加各档度数，并写入最高档并集行；
-/// - 档位视图枚举升序（与 waveBfsOverFilteredRows 的位序一致），因此每档
-///   的 DegreeGatedBFS.groups 与逐档独立位图逐位相同（由 parity 测试锁定）。
+/// 一次距离扫描只构造最高非全连接档的位图。低档遍历时复核距离，完全图直接枚举。
+/// 所有档位均按下标升序枚举，峰值内存与单档位图同阶。
 public struct MultiThresholdHashGraph: Sendable {
     public let nodeCount: Int
     /// 升序去重后的档位（构造前提）。
@@ -161,7 +140,8 @@ public struct MultiThresholdHashGraph: Sendable {
         self.nodeCount = count
         self.thresholds = thresholds
         self.table = table
-        let rowWords = (count + 63) >> 6
+        let needsRows = thresholds.contains { (0..<table.maxDistance).contains($0) }
+        let rowWords = needsRows ? (count + 63) >> 6 : 0
         self.rowWords = rowWords
 
         var unionRows = [UInt64](repeating: 0, count: count * rowWords)
@@ -221,7 +201,7 @@ public struct MultiThresholdTierGraph: NeighborhoodGraph, Sendable {
 
     @inline(__always)
     public func forEachNeighbor(of node: Int, _ body: (Int) -> Void) {
-        guard threshold >= 0 else { return }
+        guard !emitTrivialNeighbors(node, degree: degrees[node], count: nodeCount, body) else { return }
         let base = node * rowWords
         for word in 0..<rowWords {
             var bits = rows[base + word]
@@ -261,7 +241,7 @@ public struct StreamingNeighborhoodGraph: NeighborhoodGraph, Sendable {
     @inline(__always)
     public func forEachNeighbor(of node: Int, _ body: (Int) -> Void) {
         var remaining = degrees[node]
-        guard remaining > 0, threshold >= 0 else { return }
+        guard !emitTrivialNeighbors(node, degree: remaining, count: nodeCount, body) else { return }
         for other in 0..<nodeCount where other != node {
             if table.distance(node, other) <= threshold {
                 body(other)

@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 
 
@@ -21,9 +22,15 @@ with tempfile.TemporaryDirectory() as work:
     source = Path(__file__).resolve().parents[1]
     runner = shutil.copy(source / "test.sh", scripts)
     ci = shutil.copy(source / "run-swift-tests.sh", scripts)
+    (scripts / "validation").mkdir()
+    shutil.copy(source / "validation/test-watchdog.py", scripts / "validation")
     # 拦截 getconf，确保清理测试不触碰 macOS 的真实临时目录。
     swift = """printf swift; printf '\\t%s' "$@"; echo
 if [ "${FAIL:-0}" = 1 ]; then echo 'error: deliberate failure' >&2; exit 3; fi
+if [ -n "${LATE_WRITE:-}" ]; then
+    (trap '' TERM; sleep 1.6; echo orphan > "$LATE_WRITE") &
+    wait
+fi
 """
     for name, body in [("getconf", "exit 1"), ("swift", swift)]:
         stub = root / name
@@ -52,6 +59,8 @@ if [ "${FAIL:-0}" = 1 ]; then echo 'error: deliberate failure' >&2; exit 3; fi
     serial = core + ["--no-parallel"]
     # 这些调用不依赖 core 源码扫描。多个过滤条件按用户顺序传入，每个包只跑一次。
     check([app], "app")
+    output = run("app", RUN_SWIFT_TESTS_DRY_RUN="1", FAIL="1")
+    expect("swift test" in output and not calls(output), output)
     check([serial], "core", "--no-parallel")
     check([serial], "core", TEST_SERIAL="1")
     filters = ["--filter", "Alpha|Beta", "--filter", "LoggerTests", "--skip", "slow test"]
@@ -83,10 +92,17 @@ if [ "${FAIL:-0}" = 1 ]; then echo 'error: deliberate failure' >&2; exit 3; fi
     for script in (ci, runner):
         run("app", script=script, TEST_TIMEOUT="0", status=2)
 
-    # Perl exec 启动失败必须让命令失败，即使没有产生任何测试输出。
+    # 超时需让整组退出，包含忽略 TERM 的后台写入者。
+    late = root / "late"
+    output = run("app", script=ci, TEST_TIMEOUT="1", LATE_WRITE=late, status=1)
+    expect("error: test timeout after 1s" in output, output)
+    time.sleep(0.55)
+    expect(not late.exists(), "child survived the test timeout")
+
+    # 启动失败必须让命令失败，即使没有产生任何测试输出。
     tools = root / "without-swift"
     tools.mkdir()
-    for name in ("bash", "dirname", "perl", "grep", "head", "tail"):
+    for name in ("bash", "dirname", "python3", "grep", "head", "tail"):
         (tools / name).symlink_to(shutil.which(name))
     output = run("app", script=ci, PATH=tools, RUNNER_TEMP=root, status=1)
     expect("error: exec swift" in output, output)

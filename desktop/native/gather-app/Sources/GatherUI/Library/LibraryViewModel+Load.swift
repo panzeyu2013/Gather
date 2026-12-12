@@ -7,40 +7,83 @@ extension LibraryViewModel {
 
     // MARK: 加载
 
-    func load() async {
-        if photos.isEmpty { phase = .loading }
-        // 先展示照片，避免首屏等待五个辅助查询，也避免它们完成后强制跳回首页。
-        await refreshPage(0)
-        await reloadSessions()
-        await reloadSupport()
-    }
-
-    func reloadSessions() async {
-        do {
-            sessions = try await provider.listSessions()
-        } catch {
-            actionError = CommandError(error)
+    func loadIfNeeded() async {
+        guard !Task.isCancelled else { return }
+        if phase == .loading, !isFetching {
+            await load()
+        } else if needsInitialSupport {
+            // 导航离开可能在照片已显示后取消 SwiftUI 的 .task。返回时只补支持数据。
+            await loadSupport(request: beginSupportRead(includeSessions: true))
         }
     }
 
-    /// 各项独立失败，保留其余可用数据。
+    func load() async {
+        guard !Task.isCancelled else { return }
+        let request = beginSupportRead(includeSessions: true)
+        if photos.isEmpty { phase = .loading }
+        // 先展示照片，避免首屏等待五个辅助查询，也避免它们完成后强制跳回首页。
+        await refreshPage(0)
+        await loadSupport(request: request)
+    }
+
+    private func loadSupport(request: UUID) async {
+        await read(\.sessions, request: request) { try await provider.listSessions() }
+        await reloadSupport(request: request)
+        if !Task.isCancelled, supportReads[\.sessions] == request {
+            needsInitialSupport = false
+        }
+    }
+
+    /// 先登记本轮要读的列表。上一轮即使还卡在照片查询，也不能在稍后覆盖新数据。
+    func beginSupportRead(includeSessions: Bool = false) -> UUID {
+        let request = beginSupportRead([\.albums, \.assetCandidates, \.metadataOrphans, \.assetVolumes])
+        if includeSessions { supportReads[\.sessions] = request }
+        return request
+    }
+
+    private func beginSupportRead(_ fields: [PartialKeyPath<LibraryViewModel>]) -> UUID {
+        let request = UUID()
+        for field in fields { supportReads[field] = request }
+        return request
+    }
+
     public func reloadSupport() async {
-        do { albums = try await provider.listAlbums() }
-        catch { actionError = CommandError(error) }
-        do { assetCandidates = try await provider.listAssetCandidates() }
-        catch { actionError = CommandError(error) }
-        do { metadataOrphans = try await provider.listMetadataOrphans() }
-        catch { actionError = CommandError(error) }
-        do { assetVolumes = try await provider.listAssetVolumes() }
-        catch { actionError = CommandError(error) }
+        guard !Task.isCancelled else { return }
+        await reloadSupport(request: beginSupportRead())
+    }
+
+    func reloadSupport(request: UUID) async {
+        await read(\.albums, request: request) { try await provider.listAlbums() }
+        await read(\.assetCandidates, request: request) { try await provider.listAssetCandidates() }
+        await read(\.metadataOrphans, request: request) { try await provider.listMetadataOrphans() }
+        await read(\.assetVolumes, request: request) { try await provider.listAssetVolumes() }
+    }
+
+    private func read<Value: Sendable>(
+        _ field: ReferenceWritableKeyPath<LibraryViewModel, Value>, request: UUID,
+        fetch: () async throws -> Value
+    ) async {
+        guard !Task.isCancelled, supportReads[field] == request else { return }
+        do {
+            let result = try await fetch()
+            guard !Task.isCancelled, supportReads[field] == request else { return }
+            self[keyPath: field] = result
+        } catch {
+            guard !Task.isCancelled, supportReads[field] == request else { return }
+            actionError = CommandError(error)
+        }
     }
 
     /// 智能相册选择沿用 TS 的页码归零和 query key 语义。
     public func selectAlbum(_ albumId: String?) {
         guard selectedAlbumId != albumId else { return }
+        guard let albumId else {
+            // 退出相册时立即应用正在编辑的草稿，避免先查询一次旧条件。
+            commitFilter(exitAlbum: true)
+            return
+        }
         selectedAlbumId = albumId
-        page = 0
-        requestPage(0, refreshFacets: true)
+        requestNewScope()
     }
 
     public func createAlbum(name: String) async {
@@ -51,8 +94,8 @@ extension LibraryViewModel {
                 name: trimmed,
                 criteria: buildLibraryCriteria(self.filter)
             )
-            self.albums = try await self.provider.listAlbums()
-            Self.postLibraryChange()
+            let request = self.postLibraryChange(\.albums)
+            await self.reloadSupport(request: request)
         }
     }
 
@@ -63,9 +106,9 @@ extension LibraryViewModel {
                 albumId: albumId,
                 criteria: buildLibraryCriteria(self.filter)
             )
-            self.albums = try await self.provider.listAlbums()
-            Self.postLibraryChange()
+            let request = self.postLibraryChange(\.albums)
             if self.selectedAlbumId == albumId { await self.refreshPage(0) }
+            await self.reloadSupport(request: request)
         }
     }
 
@@ -75,12 +118,12 @@ extension LibraryViewModel {
     public func deleteAlbum(id: String, confirmed: Bool) async {
         await performSupportMutation {
             try await self.provider.deleteAlbum(albumId: id, confirmed: confirmed)
+            let request = self.postLibraryChange(\.albums)
             if self.selectedAlbumId == id {
                 self.selectAlbum(nil)
                 await self.fetchTask?.value
             }
-            self.albums = try await self.provider.listAlbums()
-            Self.postLibraryChange()
+            await self.reloadSupport(request: request)
         }
     }
 
@@ -97,10 +140,9 @@ extension LibraryViewModel {
                 accept: accept,
                 confirmed: confirmed
             )
-            self.assetCandidates = try await self.provider.listAssetCandidates()
-            self.assetVolumes = try await self.provider.listAssetVolumes()
-            Self.postLibraryChange()
+            let request = self.postLibraryChange(\.assetCandidates, \.assetVolumes)
             await self.refreshPage(0)
+            await self.reloadSupport(request: request)
         }
     }
 
@@ -120,9 +162,11 @@ extension LibraryViewModel {
                 throw GatherError(code: .METADATA_RESOLVE_ORPHAN_CONFIRM_REQUIRED)
             }
             let input = try MetadataResolveOrphanInput(xmpPath: orphan.xmpPath, action: action)
-            self.metadataOrphans = try await self.provider.resolveMetadataOrphan(
+            let remaining = try await self.provider.resolveMetadataOrphan(
                 Confirmed(input, source: .userDialog)
             )
+            self.supportReads[\.metadataOrphans] = nil
+            self.metadataOrphans = remaining
             Self.postMetadataChange()
         }
     }
@@ -158,18 +202,20 @@ extension LibraryViewModel {
             )
             self.lastRelink = LibraryRelinkOutcome(
                 oldRoot: oldRoot, newRoot: newRoot, fileCount: rewritten)
-            self.assetVolumes = try await self.provider.listAssetVolumes()
-            Self.postLibraryChange()
+            let request = self.postLibraryChange(\.assetVolumes)
             await self.refreshPage(0)
+            await self.reloadSupport(request: request)
         }
     }
 
     /// 本页发出的事件标识：监听方据此跳过自己触发的刷新（避免自触发重查）。
     public static let changeOrigin = "library"
 
-    /// 库级写成功后的广播（相册/资产/离线卷）：常驻页按域刷新自己的数据。
-    private static func postLibraryChange() {
+    /// 写入成功就广播。提前登记需刷新的列表，后续读失败或迟到不影响已完成的写入。
+    private func postLibraryChange(_ fields: PartialKeyPath<LibraryViewModel>...) -> UUID {
+        let request = beginSupportRead(fields)
         GatherEventCenter.postDomainChange(.library, sessionId: nil, origin: Self.changeOrigin)
+        return request
     }
 
     /// 元数据写成功后的广播（孤立 XMP 处置等 XMP 写回族）。

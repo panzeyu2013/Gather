@@ -149,7 +149,7 @@ struct BatchRunnerTests {
         let recorder = BatchRunnerRecorder()
         let task = Task {
             await gate.wait()
-            return try await batchAsync(Array(0..<64), concurrency: 8) { index in
+            return try await batchAsync(Array(0..<1_024), concurrency: .max) { index in
                 recorder.enter(index)
                 return index
             }

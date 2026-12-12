@@ -20,18 +20,15 @@ import GatherProtocol
 /// 由 DBConnection 串行化。标注集中在状态所有者，LiveSettingsAPI 等调用方因此
 /// 可以保持普通 Sendable，不再各自 @unchecked。
 public final class SettingsService: @unchecked Sendable {
-    /// TS: getDefaults() —— 73 键默认值表（68 注册键 + #9 转正的 5 个幽灵键）。
-    ///
-    /// #9：默认值不再在这里重复一份，而是从 SettingsKey（GatherProtocol）派生。
-    /// 唯一真相是枚举的 defaultValue；新增键漏写默认值会编译失败（switch 穷尽）。
+    /// 注册键和默认值只从 SettingsKey 派生一次。返回值按写时复制语义隔离各调用方。
+    private static let defaults = Dictionary(
+        uniqueKeysWithValues: SettingsKey.allCases.map { ($0.rawValue, $0.defaultValue) })
+
     public static func getDefaults() -> [String: String] {
-        Dictionary(
-            uniqueKeysWithValues: SettingsKey.allCases.map { ($0.rawValue, $0.defaultValue) })
+        defaults
     }
-    /// TS: KNOWN_SETTING_KEYS = new Set(Object.keys(getDefaults()))。
-    public static var knownSettingKeys: Set<String> {
-        Set(getDefaults().keys)
-    }
+
+    public static let knownSettingKeys = Set(defaults.keys)
 
     /// P1-5：reset 必须保留的“用户内容”键。
     ///

@@ -189,6 +189,25 @@ struct CullingNavigationViewTests {
         #expect(vm.errorMessage != nil && vm.notice == nil)
     }
 
+    @Test("保留请求已发出后取消，不再发起淘汰")
+    func cancelStopsRejection() async throws {
+        let api = B8CullingAPIStub()
+        api.pickVariants = [:]
+        let vm = makeCullingTestModel(culling: api)
+        vm.navigationGroups = [navViewGroup(photoIds: ["a", "b"], lead: "a")]
+        let plan = try #require(vm.prepareNavigationGroupDecision(groupId: "g1"))
+        let gate = AsyncGate()
+        defer { gate.release() }
+        api.batchUpdateGate = gate
+        let task = Task { await vm.performNavigationGroupDecision(Confirmed(plan, source: .userDialog)) }
+        #expect(await waitUntilAsync { gate.waitingCount == 1 })
+        task.cancel()
+        gate.release()
+        await task.value
+        #expect(api.batchUpdateInputs.map(\.photoIds) == [["a"]])
+        #expect(api.pageQueries.isEmpty && !vm.isNavigationBusy)
+    }
+
     @Test("保留或淘汰失败时中止，不整页重载或显示成功", arguments: [1, 2])
     func groupDecisionStopsAtFailure(step: Int) async throws {
         let api = B8CullingAPIStub()
@@ -256,8 +275,10 @@ struct CullingNavigationViewTests {
         #expect(api.pageQueries.count == 1)
     }
 
-    @Test("全选请求晚到，不能覆盖后来的点选或人物筛选", arguments: [true, false])
-    func staleSelectAll(isFilter: Bool) async {
+    enum SelectionChange { case filter, click, cancel }
+
+    @Test("全选请求晚到，不能覆盖点选、人物筛选或取消", arguments: [SelectionChange.filter, .click, .cancel])
+    func staleSelectAll(_ change: SelectionChange) async {
         let api = B8CullingAPIStub()
         let vm = makeCullingTestModel(culling: api)
         vm.page = b8CullingPage([b8CullingAsset("a", people: ["Ann"]), b8CullingAsset("b")])
@@ -267,15 +288,16 @@ struct CullingNavigationViewTests {
         api.selectionResult = CullingSelectionIds(ids: ["a", "b"], idsHash: "old")
         let all = Task { await vm.selectAllInScope() }
         #expect(await waitUntilAsync { gate.waitingCount == 1 })
-        if isFilter {
+        switch change {
+        case .filter:
             await vm.setPersonFilter("Ann")
             await vm.selectAllInScope()
-        } else {
-            vm.gridClick("a", modifiers: [])
+        case .click: vm.gridClick("a", modifiers: [])
+        case .cancel: all.cancel()
         }
         gate.release()
         await all.value
-        #expect(vm.selectedPhotoIds == ["a"] && vm.selectionSnapshot == nil)
+        #expect(vm.selectedPhotoIds == (change == .cancel ? [] : ["a"]) && vm.selectionSnapshot == nil)
     }
 
     @Test("混合已分析和缺分成员按稳定顺序展示，重复组员不复制照片")

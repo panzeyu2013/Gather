@@ -5,19 +5,26 @@ import GatherProtocol
 extension LibraryViewModel {
     /// 自由文本和规则编辑器防抖，其余字段立即提交。
     public func onFilterChanged() {
-        // 手动输入人物时解除此前选中的精确姓名，否则文本条件会被忽略。
-        if !filter.personFacet.isEmpty, filter.person != committed.person,
-           !filter.person.trimmingCharacters(in: .whitespaces).isEmpty {
-            filter.personFacet = ""
-        }
         debounceTask?.cancel()
-        let debouncedTouched = LibraryFilterState.debouncedFields.contains {
-            filter[keyPath: $0] != committed[keyPath: $0]
-        } || filter.rules != committed.rules
-        if debouncedTouched {
+        debounceTask = nil
+        guard filter != committed else { return }
+
+        // 文本输入尚在防抖窗口内时，点击星级或分面仍应立即提交整个草稿。
+        var immediate = filter
+        for field in LibraryFilterState.debouncedFields {
+            immediate[keyPath: field] = committed[keyPath: field]
+        }
+        immediate.rules = committed.rules
+        // 手动输入人物时解除此前选中的精确姓名，否则文本条件会被忽略。
+        if filter.person != committed.person, !filter.person.trimmingCharacters(in: .whitespaces).isEmpty {
+            if !filter.personFacet.isEmpty { filter.personFacet = "" }
+            immediate.personFacet = committed.personFacet
+        }
+        if immediate == committed {
             debounceTask = Task { [weak self] in
                 try? await Task.sleep(for: self?.debounceDelay ?? .milliseconds(300))
                 guard !Task.isCancelled else { return }
+                self?.debounceTask = nil
                 self?.commitFilter()
             }
         } else {
@@ -33,7 +40,6 @@ extension LibraryViewModel {
     public func clearFilters() {
         filter = LibraryFilterState()
         sessionFilter = ""
-        debounceTask?.cancel()
         commitFilter(exitAlbum: true)
     }
 
@@ -56,7 +62,6 @@ extension LibraryViewModel {
         } else {
             filter.directory = DirectoryFilterRule.prefix(for: normalized)
         }
-        debounceTask?.cancel()
         commitFilter(exitAlbum: true)
     }
 
@@ -64,7 +69,6 @@ extension LibraryViewModel {
     public func clearDirectoryFilter() {
         guard !filter.directory.isEmpty else { return }
         filter.directory = ""
-        debounceTask?.cancel()
         commitFilter()
     }
 
@@ -74,12 +78,12 @@ extension LibraryViewModel {
         if let folderRoot {
             let rootPrefix = DirectoryFilterRule.prefix(for: folderRoot)
             let current = filter.directory.trimmingCharacters(in: .whitespaces)
-            if !current.isEmpty, !current.hasPrefix(rootPrefix) {
+            if !current.isEmpty, !current.hasPrefix(rootPrefix),
+               !DirectoryFilterRule.isSelected(path: folderRoot, filterPrefix: current) {
                 filter.directory = ""
             }
         }
         // 相册接口无法应用工作区范围，显式切换工作区时回到按条件查询。
-        debounceTask?.cancel()
         commitFilter(exitAlbum: true)
     }
 
@@ -104,7 +108,9 @@ extension LibraryViewModel {
         values.count { !$0.isEmpty && !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     }
 
-    private func commitFilter(exitAlbum: Bool = false) {
+    func commitFilter(exitAlbum: Bool = false) {
+        debounceTask?.cancel()
+        debounceTask = nil
         let leavingAlbum = exitAlbum && selectedAlbumId != nil
         let sessionID = sessionFilter.isEmpty ? nil : sessionFilter
         guard leavingAlbum || filter != committed || sessionID != committedSessionID else { return }
@@ -116,7 +122,6 @@ extension LibraryViewModel {
         // 编辑智能相册规则时只更新草稿，保存后才需要重新查询相册。
         if leavingAlbum { selectedAlbumId = nil }
         guard selectedAlbumId == nil else { return }
-        page = 0
-        requestPage(0, refreshFacets: true)
+        requestNewScope()
     }
 }
