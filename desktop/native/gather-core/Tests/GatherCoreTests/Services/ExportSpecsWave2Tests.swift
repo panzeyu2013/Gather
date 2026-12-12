@@ -275,7 +275,7 @@ struct ExportSpecsWave2Tests {
         ExportOptions(
             scope: .session,
             format: .tiff,
-            tiffCompression: .none,
+            tiffCompression: ExportTiffCompression.none,
             watermark: ExportWatermark(
                 type: .image,
                 content: logo.path,

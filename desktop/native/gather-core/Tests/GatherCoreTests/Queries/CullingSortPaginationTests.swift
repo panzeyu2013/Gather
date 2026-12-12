@@ -1,23 +1,17 @@
 // desktop/native/gather-core/Tests/GatherCoreTests/Queries/CullingSortPaginationTests.swift
-// P0 / G0：排序资产组 keyset 分页（真实 SQLite + Schema V3）。
+// P0 / G0：排序资产组 keyset 分页（真实 SQLite + SchemaCurrent）。
 //
 // 覆盖：capture/rating/triage 三种排序、NULL 归一、并列 first_rowid、
-// 20 页无重漏、triage verdict 过滤、非法游标/筛选校验、nextCursor 往返。
+// 多页无重漏、triage verdict 过滤、非法游标/筛选校验、nextCursor 往返。
 import Foundation
 import Testing
-import GatherTestSupport
 import GatherProtocol
 @testable import GatherPersistence
 
-private struct SortTestDB {
-    let db: DBConnection
-}
-
-private func makeSortTestDB() throws -> SortTestDB {
-    // task-45：本套只测排序/分页查询语义，不测 Database.open 的版本/形态门禁；
-    // 用 makeTestDB（:memory: + SchemaCurrent.ddl）省掉 openInMemory 的建库后形态校验
-    //（Linux 微基准 15.6ms → 3.2ms/次，见 .gather/round7/db-bench.txt D2/A1）。
-    SortTestDB(db: try makeTestDB())
+private func makeSortTestDB() throws -> DBConnection {
+    let db = try makeQueryTestDB()
+    try queryInsertSession(db, id: "s")
+    return db
 }
 
 private func seedAsset(
@@ -32,15 +26,7 @@ private func seedAsset(
         db, id: assetId, sessionId: sessionId,
         filepath: "/s/\(assetId).jpg", assetId: assetId
     )
-    _ = try db.prepare("""
-        INSERT INTO photo_metadata_cache
-          (photo_id, session_id, date_taken, rating, keywords, cached_at, updated_at)
-        VALUES (?, ?, ?, ?, '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
-        """).run([
-            .text(assetId), .text(sessionId),
-            date.map { DBValue.text($0) } ?? .null,
-            rating.map { DBValue.int(Int64($0)) } ?? .null,
-        ])
+    try queryInsertCache(db, photoId: assetId, sessionId: sessionId, rating: rating, dateTaken: date)
 }
 
 private func insertTriage(
@@ -73,17 +59,16 @@ private func day(_ index: Int) -> String {
 struct CullingSortPaginationTests {
     @Test("An anchored page is the suffix of the same ordering for every sort")
     func seekUsesTheSameSortAndTieBreakAsPagination() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
-        try queryInsertSession(fixture.db, id: "other")
+        let db = try makeSortTestDB()
+        defer { db.close() }
+        try queryInsertSession(db, id: "other")
         for index in 1...16 {
             let id = "a\(index)"
-            try seedAsset(fixture.db, assetId: id, date: day(index % 4 + 1), rating: index % 3)
-            try insertTriage(fixture.db, photoId: id, verdict: "review", confidence: Double(index % 4) / 10)
+            try seedAsset(db, assetId: id, date: day(index % 4 + 1), rating: index % 3)
+            try insertTriage(db, photoId: id, verdict: "review", confidence: Double(index % 4) / 10)
         }
-        try seedAsset(fixture.db, sessionId: "other", assetId: "foreign", date: nil, rating: nil)
-        let query = CullingAssetPageQuery(connection: fixture.db)
+        try seedAsset(db, sessionId: "other", assetId: "foreign", date: nil, rating: nil)
+        let query = CullingAssetPageQuery(connection: db)
         for sort in CullingSort.allCases {
             let sorted = try query.pageSorted(
                 sessionId: "s", scope: .all, filter: .init(), similarity: nil, sort: sort, cursor: nil, limit: 20)
@@ -103,7 +88,7 @@ struct CullingSortPaginationTests {
             sessionId: "s", scope: .filtered, filter: .init(ratings: [2]), similarity: nil,
             sort: .ratingDesc, cursor: nil, limit: 5, startAtPhotoId: "a1")
         #expect(filtered.rows.isEmpty)
-        _ = try fixture.db.prepare("UPDATE photos SET archived_at = 'now' WHERE id = 'a2'").run()
+        _ = try db.prepare("UPDATE photos SET archived_at = 'now' WHERE id = 'a2'").run()
         for unavailable in ["a2", "foreign", "missing"] {
             let page = try query.pageSorted(
                 sessionId: "s", scope: .all, filter: .init(), similarity: nil,
@@ -113,15 +98,13 @@ struct CullingSortPaginationTests {
         }
     }
 
-    @Test("capture_desc：20 页无重漏，nextCursor 可续页")
+    @Test("capture_desc：多页无重漏，nextCursor 可续页")
     func captureDescPagination() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
+        let db = try makeSortTestDB()
         for index in 1...25 {
-            try seedAsset(fixture.db, assetId: String(format: "a%02d", index), date: day(index), rating: index % 6)
+            try seedAsset(db, assetId: String(format: "a%02d", index), date: day(index), rating: index % 6)
         }
-        let query = CullingAssetPageQuery(connection: fixture.db)
+        let query = CullingAssetPageQuery(connection: db)
 
         var cursor: CullingPageCursor?
         var collected: [String] = []
@@ -147,13 +130,11 @@ struct CullingSortPaginationTests {
 
     @Test("capture：无拍摄时间按空串，ASC 最前、DESC 最后")
     func nullDatesNormalizeToEmptyString() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
-        try seedAsset(fixture.db, assetId: "undated", date: nil, rating: nil)
-        try seedAsset(fixture.db, assetId: "early", date: day(1), rating: 1)
-        try seedAsset(fixture.db, assetId: "late", date: day(2), rating: 2)
-        let query = CullingAssetPageQuery(connection: fixture.db)
+        let db = try makeSortTestDB()
+        try seedAsset(db, assetId: "undated", date: nil, rating: nil)
+        try seedAsset(db, assetId: "early", date: day(1), rating: 1)
+        try seedAsset(db, assetId: "late", date: day(2), rating: 2)
+        let query = CullingAssetPageQuery(connection: db)
 
         let asc = try query.pageSorted(
             sessionId: "s", scope: .filtered, filter: CullingPageFilter(),
@@ -172,14 +153,12 @@ struct CullingSortPaginationTests {
 
     @Test("rating_desc：并列按 first_rowid；无评分按 0")
     func ratingDescTiesUseRowid() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
-        try seedAsset(fixture.db, assetId: "five-a", date: day(1), rating: 5)
-        try seedAsset(fixture.db, assetId: "five-b", date: day(2), rating: 5)
-        try seedAsset(fixture.db, assetId: "three", date: day(3), rating: 3)
-        try seedAsset(fixture.db, assetId: "none", date: day(4), rating: nil)
-        let query = CullingAssetPageQuery(connection: fixture.db)
+        let db = try makeSortTestDB()
+        try seedAsset(db, assetId: "five-a", date: day(1), rating: 5)
+        try seedAsset(db, assetId: "five-b", date: day(2), rating: 5)
+        try seedAsset(db, assetId: "three", date: day(3), rating: 3)
+        try seedAsset(db, assetId: "none", date: day(4), rating: nil)
+        let query = CullingAssetPageQuery(connection: db)
 
         let page = try query.pageSorted(
             sessionId: "s", scope: .filtered, filter: CullingPageFilter(),
@@ -193,21 +172,19 @@ struct CullingSortPaginationTests {
 
     @Test("triage verdict 过滤 + triageConfidenceAsc：只返回 review，按置信度升序")
     func triageFilterAndConfidenceSort() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
-        try seedAsset(fixture.db, assetId: "lowest", date: day(1), rating: nil)
-        try seedAsset(fixture.db, assetId: "middle", date: day(2), rating: nil)
-        try seedAsset(fixture.db, assetId: "highest", date: day(3), rating: nil)
-        try seedAsset(fixture.db, assetId: "keep", date: day(4), rating: nil)
-        try seedAsset(fixture.db, assetId: "no-suggestion", date: day(5), rating: nil)
+        let db = try makeSortTestDB()
+        try seedAsset(db, assetId: "lowest", date: day(1), rating: nil)
+        try seedAsset(db, assetId: "middle", date: day(2), rating: nil)
+        try seedAsset(db, assetId: "highest", date: day(3), rating: nil)
+        try seedAsset(db, assetId: "keep", date: day(4), rating: nil)
+        try seedAsset(db, assetId: "no-suggestion", date: day(5), rating: nil)
 
-        try insertTriage(fixture.db, photoId: "middle", verdict: "review", confidence: 0.3)
-        try insertTriage(fixture.db, photoId: "lowest", verdict: "review", confidence: 0.1)
-        try insertTriage(fixture.db, photoId: "highest", verdict: "review", confidence: 0.6)
-        try insertTriage(fixture.db, photoId: "keep", verdict: "keep", confidence: 0.9)
+        try insertTriage(db, photoId: "middle", verdict: "review", confidence: 0.3)
+        try insertTriage(db, photoId: "lowest", verdict: "review", confidence: 0.1)
+        try insertTriage(db, photoId: "highest", verdict: "review", confidence: 0.6)
+        try insertTriage(db, photoId: "keep", verdict: "keep", confidence: 0.9)
 
-        let query = CullingAssetPageQuery(connection: fixture.db)
+        let query = CullingAssetPageQuery(connection: db)
         let filter = CullingPageFilter(triageVerdicts: ["review"])
         let page = try query.pageSorted(
             sessionId: "s", scope: .filtered, filter: filter,
@@ -229,21 +206,14 @@ struct CullingSortPaginationTests {
 
     @Test("triage 过滤排除人工决策资产（建议行仍在也不命中）")
     func triageFilterExcludesManualDecision() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
-        try seedAsset(fixture.db, assetId: "auto", date: day(1), rating: nil)
-        try seedAsset(fixture.db, assetId: "manual", date: day(2), rating: nil)
-        try insertTriage(fixture.db, photoId: "auto", verdict: "review", confidence: 0.5)
-        try insertTriage(fixture.db, photoId: "manual", verdict: "review", confidence: 0.5)
-        _ = try fixture.db.prepare("""
-            INSERT INTO culling_decisions
-              (session_id, photo_id, group_id, decision, rating, color_label,
-               decision_source, revision, created_at, updated_at)
-            VALUES ('s', 'manual', 'ungrouped', 'keep', 0, 'None', 'manual', 1, 't', 't')
-            """).run([])
+        let db = try makeSortTestDB()
+        try seedAsset(db, assetId: "auto", date: day(1), rating: nil)
+        try seedAsset(db, assetId: "manual", date: day(2), rating: nil)
+        try insertTriage(db, photoId: "auto", verdict: "review", confidence: 0.5)
+        try insertTriage(db, photoId: "manual", verdict: "review", confidence: 0.5)
+        try queryInsertDecision(db, sessionId: "s", photoId: "manual", decision: "keep")
 
-        let query = CullingAssetPageQuery(connection: fixture.db)
+        let query = CullingAssetPageQuery(connection: db)
         let filter = CullingPageFilter(triageVerdicts: ["review"])
         let page = try query.pageSorted(
             sessionId: "s", scope: .filtered, filter: filter, similarity: nil,
@@ -252,19 +222,112 @@ struct CullingSortPaginationTests {
         #expect(try query.countFiltered(sessionId: "s", filter: filter) == 1)
     }
 
+    @Test("人工决策按资产和会话排除，筛选、全选、摘要和清理口径一致")
+    func decisionsOnVariants() throws {
+        let db = try makeSortTestDB()
+        for (id, verdict) in [("pair", "keep"), ("pending", "reject"), ("ai", "review"), ("other", "keep")] {
+            try seedAsset(db, assetId: id, date: nil, rating: 3)
+            try insertTriage(db, photoId: id, verdict: verdict, confidence: 0.5,
+                             fingerprint: id == "pair" ? "outdated" : "fp")
+        }
+        try queryInsertPhoto(db, id: "sibling", sessionId: "s", assetId: "pair")
+        try queryInsertDecision(db, sessionId: "s", photoId: "sibling", decision: "reject", source: "imported")
+        try queryInsertDecision(db, sessionId: "s", photoId: "pending", decision: "pending")
+        try queryInsertDecision(db, sessionId: "s", photoId: "ai", decision: "keep", source: "ai")
+        try queryInsertSession(db, id: "s2")
+        try queryInsertPhoto(db, id: "elsewhere", sessionId: "s2", assetId: "other")
+        try queryInsertDecision(db, sessionId: "s2", photoId: "elsewhere", decision: "reject")
+        // 两列的外键独立校验，历史数据可能引用另一会话的照片。
+        try queryInsertPhoto(db, id: "mismatch", sessionId: "s2", assetId: "other")
+        try queryInsertDecision(db, sessionId: "s", photoId: "mismatch", decision: "reject")
+
+        let repo = TriageRepo(connection: db)
+        let summary = try repo.summary(sessionId: "s", policyVersion: "triage-v1", fingerprint: "fp")
+        #expect(summary.counts == TriageCounts(keep: 1, reject: 1, review: 1, total: 3, coverage: 0))
+        #expect(!summary.stale)
+        #expect(try repo.summary(sessionId: "s", policyVersion: "old", fingerprint: "fp").stale)
+        let query = CullingAssetPageQuery(connection: db)
+        let filter = CullingPageFilter(ratings: [3], triageVerdicts: ["keep", "reject", "review"])
+        let ids = try query.representativeIds(sessionId: "s", scope: .filtered, filter: filter,
+                                              similarity: nil, limit: 3)
+        #expect(ids.ids == ["pending", "ai", "other"])
+        #expect(!ids.truncated)
+        #expect(try query.countFiltered(sessionId: "s", filter: filter) == 3)
+        try repo.deleteSuggestionsForManualAssets(sessionId: "s")
+        #expect(try repo.loadSuggestions(sessionId: "s").map(\.photoId) == ids.ids.sorted())
+        try insertTriage(db, photoId: "elsewhere", verdict: "keep", confidence: 0.5)
+        #expect(try repo.summary(sessionId: "s", policyVersion: "triage-v1", fingerprint: "fp").counts == summary.counts)
+    }
+
+    @Test("分诊指纹和覆盖率只看代表行，覆盖率按最新分析取值并容忍损坏 JSON")
+    func triageRepresentativeQuality() throws {
+        let db = try makeSortTestDB()
+        try seedAsset(db, assetId: "jpg", date: nil, rating: 5)
+        try queryInsertPhoto(db, id: "raw", sessionId: "s", filepath: "/s/a.NEF", assetId: "jpg")
+        try queryInsertPhoto(db, id: "other", sessionId: "s")
+        try db.exec("""
+            INSERT INTO asset_files(id, normalized_path, filename, created_at, updated_at)
+            SELECT id, filepath, filename, created_at, updated_at FROM photos;
+            UPDATE photos SET asset_file_id = id;
+            """)
+        let triage = TriageRepo(connection: db)
+        func fingerprint() throws -> String {
+            try triage.fingerprint(sessionId: "s", policyVersion: "v", thresholdsDigest: "h")
+        }
+        func coverage() throws -> Double {
+            try triage.summary(sessionId: "s", policyVersion: "v", fingerprint: "fp").counts.coverage
+        }
+        let baseline = try fingerprint()
+        let insert = try db.prepare("""
+            INSERT INTO asset_analysis(asset_file_id, analysis_type, result_json, input_fingerprint, created_at, updated_at)
+            VALUES (?, 'technical_quality', ?, ?, 't', 't')
+            """)
+        let success = DBValue.text(#"{"status":"succeeded"}"#)
+        _ = try insert.run([.text("jpg"), success, .text("v1")])
+        #expect(try fingerprint() == baseline)
+        #expect(try coverage() == 0)
+        _ = try insert.run([.text("raw"), success, .text("v1")])
+        #expect(try fingerprint() != baseline)
+        #expect(try coverage() == 0.5)
+        _ = try insert.run([.text("raw"), .text("invalid"), .text("v2")])
+        #expect(try coverage() == 0)
+    }
+
+    @Test("按组翻页：全量取最高分，筛选取首选 RAW 的评分，组内仍按导入序")
+    func variantSortAndCursor() throws {
+        let db = try makeSortTestDB()
+        try seedAsset(db, assetId: "pair", date: nil, rating: 5)
+        try seedAsset(db, assetId: "single", date: nil, rating: 3)
+        try queryInsertPhoto(db, id: "raw", sessionId: "s", filepath: "/s/pair.NEF", assetId: "pair")
+        try queryInsertCache(db, photoId: "raw", sessionId: "s", rating: 1)
+        let query = CullingAssetPageQuery(connection: db)
+        for scope in [CullingScope.all, .filtered] {
+            let first = try query.pageSorted(
+                sessionId: "s", scope: scope, filter: CullingPageFilter(), similarity: nil,
+                sort: .ratingDesc, cursor: nil, limit: 1)
+            let cursor = try #require(first.cursor)
+            #expect(first.rows.map(\.id) == (scope == .all ? ["pair", "raw"] : ["single"]))
+            #expect(cursor.rowId == (scope == .all ? 1 : 2))
+            #expect(cursor.numberKey == (scope == .all ? 5 : 3))
+            let second = try query.pageSorted(
+                sessionId: "s", scope: scope, filter: CullingPageFilter(), similarity: nil,
+                sort: .ratingDesc, cursor: cursor, limit: 2)
+            #expect(second.rows.map(\.id) == (scope == .all ? ["single"] : ["pair", "raw"]))
+            #expect(second.cursor == nil)
+        }
+    }
+
     @Test("triageRows 页模式只取本页照片，不读整会话")
     func triageRowsPageScoped() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
+        let db = try makeSortTestDB()
         for id in ["a1", "a2", "a3"] {
-            try seedAsset(fixture.db, assetId: id, date: day(1), rating: nil)
-            try insertTriage(fixture.db, photoId: id, verdict: "review", confidence: 0.5)
+            try seedAsset(db, assetId: id, date: day(1), rating: nil)
+            try insertTriage(db, photoId: id, verdict: "review", confidence: 0.5)
         }
-        let rows = try CullingReadQuery(connection: fixture.db).triageRows(
+        let rows = try CullingReadQuery(connection: db).triageRows(
             sessionId: "s", photoIds: ["a1", "a3"])
         #expect(Set(rows.map(\.gid)) == ["a1", "a3"])
-        #expect(try CullingReadQuery(connection: fixture.db).triageRows(
+        #expect(try CullingReadQuery(connection: db).triageRows(
             sessionId: "s", photoIds: []).isEmpty)
     }
 
@@ -279,12 +342,10 @@ struct CullingSortPaginationTests {
 
     @Test("all scope 也支持排序（不依赖 filtered 谓词）")
     func allScopeSorts() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
-        try seedAsset(fixture.db, assetId: "one", date: day(1), rating: 1)
-        try seedAsset(fixture.db, assetId: "two", date: day(2), rating: 2)
-        let query = CullingAssetPageQuery(connection: fixture.db)
+        let db = try makeSortTestDB()
+        try seedAsset(db, assetId: "one", date: day(1), rating: 1)
+        try seedAsset(db, assetId: "two", date: day(2), rating: 2)
+        let query = CullingAssetPageQuery(connection: db)
         let page = try query.pageSorted(
             sessionId: "s", scope: .all, filter: CullingPageFilter(),
             similarity: nil,
@@ -354,13 +415,11 @@ struct CullingSortPaginationTests {
 
     @Test("nextCursor 编解码与续页不重不漏")
     func nextCursorRoundTrip() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
-        try seedAsset(fixture.db, assetId: "a", date: day(1), rating: nil)
-        try seedAsset(fixture.db, assetId: "b", date: day(2), rating: nil)
-        try seedAsset(fixture.db, assetId: "c", date: day(3), rating: nil)
-        let query = CullingAssetPageQuery(connection: fixture.db)
+        let db = try makeSortTestDB()
+        try seedAsset(db, assetId: "a", date: day(1), rating: nil)
+        try seedAsset(db, assetId: "b", date: day(2), rating: nil)
+        try seedAsset(db, assetId: "c", date: day(3), rating: nil)
+        let query = CullingAssetPageQuery(connection: db)
 
         let first = try query.pageSorted(
             sessionId: "s", scope: .filtered, filter: CullingPageFilter(),
@@ -382,16 +441,14 @@ struct CullingSortPaginationTests {
 
     @Test("all scope + triageConfidenceAsc：无建议排最后（2.0 哨兵）")
     func allScopeTriageNullsLast() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
-        try seedAsset(fixture.db, assetId: "lowest", date: day(1), rating: nil)
-        try seedAsset(fixture.db, assetId: "middle", date: day(2), rating: nil)
-        try seedAsset(fixture.db, assetId: "no-suggestion", date: day(3), rating: nil)
-        try insertTriage(fixture.db, photoId: "lowest", verdict: "review", confidence: 0.1)
-        try insertTriage(fixture.db, photoId: "middle", verdict: "review", confidence: 0.5)
+        let db = try makeSortTestDB()
+        try seedAsset(db, assetId: "lowest", date: day(1), rating: nil)
+        try seedAsset(db, assetId: "middle", date: day(2), rating: nil)
+        try seedAsset(db, assetId: "no-suggestion", date: day(3), rating: nil)
+        try insertTriage(db, photoId: "lowest", verdict: "review", confidence: 0.1)
+        try insertTriage(db, photoId: "middle", verdict: "review", confidence: 0.5)
 
-        let query = CullingAssetPageQuery(connection: fixture.db)
+        let query = CullingAssetPageQuery(connection: db)
         let page = try query.pageSorted(
             sessionId: "s", scope: .all, filter: CullingPageFilter(),
             similarity: nil,
@@ -403,21 +460,19 @@ struct CullingSortPaginationTests {
 
     @Test("triageRows：只按代表行返回，变体映射到同一 gid")
     func triageRowsMapRepresentative() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
-        try queryInsertAsset(fixture.db, id: "asset")
+        let db = try makeSortTestDB()
+        try queryInsertAsset(db, id: "asset")
         try queryInsertPhoto(
-            fixture.db, id: "raw", sessionId: "s",
+            db, id: "raw", sessionId: "s",
             filepath: "/s/raw.NEF", assetId: "asset"
         )
         try queryInsertPhoto(
-            fixture.db, id: "jpg", sessionId: "s",
+            db, id: "jpg", sessionId: "s",
             filepath: "/s/jpg.JPG", assetId: "asset"
         )
-        try insertTriage(fixture.db, photoId: "raw", verdict: "review", confidence: 0.4, score: 0.6)
+        try insertTriage(db, photoId: "raw", verdict: "review", confidence: 0.4, score: 0.6)
 
-        let rows = try CullingReadQuery(connection: fixture.db).triageRows(sessionId: "s")
+        let rows = try CullingReadQuery(connection: db).triageRows(sessionId: "s")
         #expect(rows.count == 1)
         #expect(rows.first?.gid == "asset")
         #expect(rows.first?.photoId == "raw")
@@ -427,15 +482,13 @@ struct CullingSortPaginationTests {
 
     @Test("capture_desc/asc：EXIF 冒号日期与 ISO 混排时按真实时间序")
     func captureSortNormalizesExifDates() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
-        try seedAsset(fixture.db, assetId: "exif-old", date: "2024:05:01 10:20:30", rating: nil)
-        try seedAsset(fixture.db, assetId: "iso-new", date: "2024-05-02T10:20:30.000Z", rating: nil)
-        try seedAsset(fixture.db, assetId: "iso-old", date: "2024-05-01T10:20:30.000Z", rating: nil)
-        try seedAsset(fixture.db, assetId: "exif-new", date: "2024:05:02 10:20:30", rating: nil)
-        try seedAsset(fixture.db, assetId: "none", date: nil, rating: nil)
-        let query = CullingAssetPageQuery(connection: fixture.db)
+        let db = try makeSortTestDB()
+        try seedAsset(db, assetId: "exif-old", date: "2024:05:01 10:20:30", rating: nil)
+        try seedAsset(db, assetId: "iso-new", date: "2024-05-02T10:20:30.000Z", rating: nil)
+        try seedAsset(db, assetId: "iso-old", date: "2024-05-01T10:20:30.000Z", rating: nil)
+        try seedAsset(db, assetId: "exif-new", date: "2024:05:02 10:20:30", rating: nil)
+        try seedAsset(db, assetId: "none", date: nil, rating: nil)
+        let query = CullingAssetPageQuery(connection: db)
 
         let desc = try query.pageSorted(
             sessionId: "s", scope: .filtered, filter: CullingPageFilter(),
@@ -452,16 +505,14 @@ struct CullingSortPaginationTests {
 
     @Test("rating_desc：跨页游标覆盖 0-5 星，不重不漏")
     func ratingSortPaginatesAllRatings() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
+        let db = try makeSortTestDB()
         var seeded: [String] = []
         for index in 0..<24 {
             let id = String(format: "r%02d", index)
             seeded.append(id)
-            try seedAsset(fixture.db, assetId: id, date: day(index + 1), rating: index % 6)
+            try seedAsset(db, assetId: id, date: day(index + 1), rating: index % 6)
         }
-        let query = CullingAssetPageQuery(connection: fixture.db)
+        let query = CullingAssetPageQuery(connection: db)
         var cursor: CullingPageCursor?
         var ids: [String] = []
         repeat {
@@ -485,17 +536,15 @@ struct CullingSortPaginationTests {
 
     @Test("triage 门控：指纹/策略不匹配的行不参与过滤与排序")
     func triageGateFiltersStaleRows() throws {
-        let fixture = try makeSortTestDB()
-        defer { fixture.db.close() }
-        try queryInsertSession(fixture.db, id: "s")
-        try seedAsset(fixture.db, assetId: "current", date: day(1), rating: nil)
-        try seedAsset(fixture.db, assetId: "stale", date: day(2), rating: nil)
-        try insertTriage(fixture.db, photoId: "current", verdict: "review",
+        let db = try makeSortTestDB()
+        try seedAsset(db, assetId: "current", date: day(1), rating: nil)
+        try seedAsset(db, assetId: "stale", date: day(2), rating: nil)
+        try insertTriage(db, photoId: "current", verdict: "review",
                          confidence: 0.2, fingerprint: "fp")
-        try insertTriage(fixture.db, photoId: "stale", verdict: "review",
+        try insertTriage(db, photoId: "stale", verdict: "review",
                          confidence: 0.9, fingerprint: "fp-old")
 
-        let query = CullingAssetPageQuery(connection: fixture.db)
+        let query = CullingAssetPageQuery(connection: db)
         let gated = CullingPageFilter(
             triageVerdicts: ["review"],
             triageFingerprint: "fp",

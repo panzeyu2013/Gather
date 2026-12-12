@@ -51,8 +51,8 @@ struct SessionServiceCreateFromDirectoryTests {
     func createsLocalSessionRow() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(atPath: dir) }
-        try writeTempFile(in: dir, name: "a.jpg")
-        try writeTempFile(in: dir, name: "b.jpg")
+        _ = try writeTempFile(in: dir, name: "a.jpg")
+        _ = try writeTempFile(in: dir, name: "b.jpg")
 
         let harness = try makeHarness()
         let session = try harness.service.createFromDirectory(name: "Wedding", sourcePath: dir)
@@ -73,7 +73,7 @@ struct SessionServiceCreateFromDirectoryTests {
     func derivesNameFromBasename() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(atPath: dir) }
-        try writeTempFile(in: dir, name: "a.jpg")
+        _ = try writeTempFile(in: dir, name: "a.jpg")
 
         let harness = try makeHarness()
         let session = try harness.service.createFromDirectory(name: "   ", sourcePath: dir)

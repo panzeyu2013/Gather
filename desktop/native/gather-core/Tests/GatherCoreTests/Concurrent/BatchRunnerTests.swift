@@ -1,13 +1,11 @@
 // desktop/native/gather-core/Tests/GatherCoreTests/Concurrent/BatchRunnerTests.swift
 // 共享 batchAsync 包装体的直接语义测试：并发上限、保序、错误传播（完成序 +
 // 停发新号 + 取消在飞项）、调用方取消、空输入/非正并发。全部为小规模内存用例，
-// 无文件/DB/真实 sleep 长路径（最长一次 sleep 20ms，其余用 continuation 门控）。
+// 用 AsyncGate 控制完成次序，只有验证取消时才使用可取消的 sleep。
 import Testing
 import Foundation
-@testable import GatherApplication
-@testable import GatherProtocol
-@testable import GatherPersistence
-@testable import GatherAnalysis
+import GatherTestSupport
+import GatherPersistence
 
 private enum BatchRunnerTestError: Error, Equatable {
     case slow
@@ -45,52 +43,49 @@ private final class BatchRunnerRecorder: @unchecked Sendable {
     }
 }
 
-/// 一次性门闩：把在飞 body 卡住，直到测试显式放行（用于确定性地构造并发/取消时序）。
-private actor BatchRunnerGate {
-    private var isOpen = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    func wait() async {
-        if isOpen { return }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            if isOpen { continuation.resume() } else { waiters.append(continuation) }
-        }
-    }
-
-    func open() {
-        isOpen = true
-        for waiter in waiters { waiter.resume() }
-        waiters.removeAll()
-    }
-}
-
 struct BatchRunnerTests {
     /// 并发上限：worker 数 = min(concurrency, count)，在飞 body 数从不超过该值，
     /// 且能真正跑满（滑动窗口，不是串行）；24 项不重不漏。
     @Test func concurrencyCapIsRespectedAndSaturated() async throws {
         let recorder = BatchRunnerRecorder()
-        let results = try await batchAsync(Array(0..<24), concurrency: 4) { index -> Int in
-            recorder.enter(index)
-            try? await Task.sleep(nanoseconds: 20_000_000)
-            recorder.leave()
-            return index
+        let gate = AsyncGate()
+        let task = Task {
+            try await batchAsync(Array(0..<24), concurrency: 4) { index in
+                recorder.enter(index)
+                await gate.wait()
+                recorder.leave()
+                return index
+            }
         }
+        #expect(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 4 })
+        gate.release()
+        let results = try await task.value
         #expect(results == Array(0..<24))
         let snap = recorder.snapshot
         #expect(snap.peak == 4)                     // 4 个 worker 全部入场（真并发）
-        #expect(snap.peak <= 4)                     // 上限不被越过
         #expect(snap.starts.count == 24)            // 不重不漏
         #expect(Set(snap.starts) == Set(0..<24))
     }
 
-    /// 保序：返回数组按输入索引，而非完成顺序（本用例完成序与输入序相反）。
+    /// 首项挂起，第二个 worker 连续处理其余项；nil 也是应保留的有效返回值。
     @Test func resultsPreserveInputOrderRegardlessOfCompletionOrder() async throws {
         let items = Array(0..<8)
-        let results = try await batchAsync(items, concurrency: 8) { index -> Int in
-            try? await Task.sleep(nanoseconds: UInt64((items.count - index) * 5_000_000))
-            return index * 2
+        let gate = AsyncGate()
+        let recorder = BatchRunnerRecorder()
+        let task = Task {
+            try await batchAsync(items, concurrency: 2) { index -> Int? in
+                recorder.enter(index)
+                if index == 0 { await gate.wait() }
+                recorder.leave()
+                return index.isMultiple(of: 2) ? index * 2 : nil
+            }
         }
-        #expect(results == items.map { $0 * 2 })
+        #expect(await waitUntilCondition(interval: 0.001) {
+            gate.waitingCount == 1 && recorder.snapshot.starts.count == items.count
+        })
+        gate.release()
+        let results = try await task.value
+        #expect(results == [0, nil, 4, nil, 8, nil, 12, nil])
     }
 
     /// 错误传播：1 号先抛 .fast、0 号在飞（睡 2s，只能被取消唤醒）时，抛出 .fast
@@ -104,11 +99,7 @@ struct BatchRunnerTests {
                 recorder.enter(index)
                 if index == 1 {
                     // 等慢项确实入场后再失败，保证“完成序 vs 输入索引序”可判定。
-                    var spins = 0
-                    while recorder.snapshot.starts.count < 2 && spins < 100_000 {
-                        await Task.yield()
-                        spins += 1
-                    }
+                    #expect(await waitUntilCondition(interval: 0.001) { recorder.snapshot.starts.count == 2 })
                     recorder.leave()
                     throw BatchRunnerTestError.fast
                 }
@@ -135,7 +126,7 @@ struct BatchRunnerTests {
     /// 返回已完成项的部分结果（body 不抛，故包装体不抛）。
     @Test func cancellingCallerStopsNewDispatch() async throws {
         let recorder = BatchRunnerRecorder()
-        let gate = BatchRunnerGate()
+        let gate = AsyncGate()
         let task = Task { () -> [Int] in
             try await batchAsync(Array(0..<64), concurrency: 2) { index -> Int in
                 recorder.enter(index)
@@ -144,17 +135,30 @@ struct BatchRunnerTests {
                 return index
             }
         }
-        var spins = 0
-        while recorder.snapshot.starts.count < 2 && spins < 100_000 {
-            try? await Task.sleep(nanoseconds: 1_000_000)
-            spins += 1
-        }
+        #expect(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 2 })
         #expect(recorder.snapshot.starts.count == 2)   // 并发上限：只启动 2 项
         task.cancel()
-        await gate.open()
+        gate.release()
         let results = try await task.value
         #expect(results == [0, 1])                      // 取消后不再取号：停在第 2 项
         #expect(recorder.snapshot.starts.count == 2)
+    }
+
+    @Test func cancellationBeforeDispatchReturnsNoResults() async throws {
+        let gate = AsyncGate()
+        let recorder = BatchRunnerRecorder()
+        let task = Task {
+            await gate.wait()
+            return try await batchAsync(Array(0..<1_024), concurrency: .max) { index in
+                recorder.enter(index)
+                return index
+            }
+        }
+        task.cancel()
+        gate.release()
+        let results = try await task.value
+        #expect(results.isEmpty)
+        #expect(recorder.snapshot.starts.isEmpty)
     }
 
     /// 边界：空输入不建 task group、body 零调用；concurrency <= 0 视为 1 且仍全部执行。

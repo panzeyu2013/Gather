@@ -64,6 +64,24 @@ struct DeliveryBackupPathTests {
         #expect(try DeliveryBackupPath.validate(xmpPath: xmp, backupPath: sibling) == sibling)
     }
 
+    @Test func rejectsInvalidLeafAndUninspectableParent() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let xmp = directory.appendingPathComponent("IMG_1.xmp").path
+        let backup = xmp + ".gather-backup-a"
+        try Data().write(to: URL(fileURLWithPath: backup))
+        for path in [backup + "/", backup + "/."] {
+            #expect(throws: DeliveryBackupPathError.unexpectedName(path)) {
+                _ = try DeliveryBackupPath.validate(xmpPath: xmp, backupPath: path)
+            }
+        }
+        let nested = backup + "/IMG_2.xmp"
+        let invalid = nested + ".gather-backup-b"
+        #expect(throws: DeliveryBackupPathError.inspectionFailed(invalid)) {
+            _ = try DeliveryBackupPath.validate(xmpPath: nested, backupPath: invalid)
+        }
+    }
+
     @Test func rejectsSymbolicLinkAndDirectory() throws {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -80,6 +98,20 @@ struct DeliveryBackupPathTests {
         }
         #expect(throws: DeliveryBackupPathError.notRegularFile(dirBackup)) {
             _ = try DeliveryBackupPath.validate(xmpPath: xmp, backupPath: dirBackup)
+        }
+    }
+
+    @Test("指向另一个合法备份名或已断开的链接都不得作为备份", arguments: [true, false])
+    func rejectsLinksToControlledNames(targetExists: Bool) throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let xmp = directory.appendingPathComponent("IMG_1.xmp").path
+        let target = xmp + ".gather-backup-original"
+        if targetExists { try Data("original".utf8).write(to: URL(fileURLWithPath: target)) }
+        let link = xmp + ".gather-backup-alias"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: target)
+        #expect(throws: DeliveryBackupPathError.symbolicLink(link)) {
+            _ = try DeliveryBackupPath.validate(xmpPath: xmp, backupPath: link)
         }
     }
 

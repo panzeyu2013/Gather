@@ -121,10 +121,10 @@ struct EmbeddedMetadataWriterTests {
         #expect(attributesReadBack.descriptive?.creator == ["wedding"])
         #expect(attributesReadBack.keywords == ["wedding", "probe"])
 
-        let iimValues = try #require(after.photoshopIRB).flatMap {
-            try? PhotoshopIRBList.parse($0)
-        }?.first(where: { $0.resourceID == PhotoshopIRB.iptcNAA }).flatMap {
-            try? IPTCIIM.parse($0.data)
+        let irb: Data = try #require(after.photoshopIRB)
+        let resources = try PhotoshopIRBList.parse(irb)
+        let iimValues = try resources.first(where: { $0.resourceID == PhotoshopIRB.iptcNAA }).map {
+            try IPTCIIM.parse($0.data)
         }
         #expect(iimValues?.values(for: .caption) == ["新标题"])
         #expect(iimValues?.values(for: .keywords) == ["wedding", "probe"])

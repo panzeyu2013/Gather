@@ -3,7 +3,7 @@
 //
 // 与 StubAPIs.swift（B5b）、StubExportMetadataAPIs.swift（B6b）同款结构：
 // final class + LockedBox（@unchecked Sendable），方法可在任意隔离域调用；
-// 记录每个类型化入参供断言，可注入错误/延迟。Culling/Face/Similarity 相关
+// 记录每个类型化入参供断言，可注入错误或控制放行时机。Culling/Face/Similarity 相关
 // 测试不再以字符串命令 + JSONValue 为骨架。
 //
 // 命名带 B8 前缀：CullingViewModelAPITests / APIFaceUITests / APISimilarityUITests
@@ -11,11 +11,7 @@
 
 import Foundation
 import GatherProtocol
-import GatherPersistence
-import GatherAnalysis
-import GatherApplication
-@testable import GatherUI
-@testable import GatherHost
+import GatherTestSupport
 
 // MARK: - 摘要/实体夹具
 
@@ -77,17 +73,22 @@ func b8CullingAsset(
     revision: Int = 1,
     pickState: PickState = .unreviewed,
     sessionId: String = "s1",
-    keywords: [String] = []
+    keywords: [String] = [],
+    people: [String] = [],
+    qualityScore: Double? = nil
 ) -> CullingAsset {
     CullingAsset(
         photo: b8CullingPhoto(id, sessionId: sessionId),
         state: b8CullingState(id, revision: revision, pickState: pickState),
         xmpPath: "/shoot/\(id).xmp",
         syncStatus: .clean,
-        people: [],
+        people: people,
         keywords: keywords,
         linkedVariantCount: 1,
-        faceBboxes: []
+        faceBboxes: [],
+        quality: qualityScore.map {
+            CullingQuality(status: .succeeded, score: $0, sharpness: $0, exposure: $0, warnings: [])
+        }
     )
 }
 
@@ -178,7 +179,15 @@ struct B8CullingState {
     /// Wave1 / G2：手动 reload ack 的调用记录。
     var acknowledgeManualReloadCalls: [String] = []
     var acknowledgeManualReloadError: (any Error)?
-    var responseDelay = Duration.zero
+    /// 请求在锁内记录入参并快照结果，锁外等待测试放行。
+    var pageGate: AsyncGate?
+    var selectionGate: AsyncGate?
+    var batchFailureOnCall: Int?
+    /// 模拟挑片决定联动同一逻辑资产的所有文件。nil 保留自定义返回值。
+    var pickVariants: [String: [String]]?
+    var updateGate: AsyncGate?
+    var batchUpdateGate: AsyncGate?
+    var syncStatusGate: AsyncGate?
 
     var pageQueries: [CullingPageQuery] = []
     var historyQueries: [CullingHistoryQuery] = []
@@ -191,11 +200,6 @@ struct B8CullingState {
     var selectionQueries: [CullingSelectionQuery] = []
     var moveRejectedInputs: [Confirmed<CullingMoveRejectedInput>] = []
     var syncStatusCalls: [String] = []
-    /// B8.2e：按调用顺序覆盖 syncStatus 的结果/延迟（用于验证 async 刷新乱序）。
-    /// 队列非空时按调用顺序消费；空时回退到 `syncStatusResult`。
-    var syncStatusResults: [CullingSyncStatus] = []
-    /// 与 `syncStatusResults` 对齐的每次调用延迟；空时按 `responseDelay`。
-    var syncStatusDelays: [Duration] = []
     var resetInputs: [Confirmed<CullingResetInput>] = []
     var writebackInputs: [Confirmed<CullingWritebackInput>] = []
     var flushCalls: [String] = []
@@ -218,22 +222,17 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
         set { box.lock.withLock { box[dynamicMember: keyPath] = newValue } }
     }
 
-    private func delayIfNeeded() async throws {
-        let delay = box.lock.withLock { box.responseDelay }
-        if delay > .zero { try await Task.sleep(for: delay) }
-    }
     func page(_ query: CullingPageQuery) async throws -> CullingPage {
-        try await delayIfNeeded()
-        let (error, result): ((any Error)?, CullingPage) = box.lock.withLock {
+        let (error, result, gate): ((any Error)?, CullingPage, AsyncGate?) = box.lock.withLock {
             box.pageQueries.append(query)
-            return (box.pageError, box.pageResult)
+            return (box.pageError, box.pageResult, box.pageGate)
         }
+        await gate?.wait()
         if let error { throw error }
         return result
     }
 
     func history(_ query: CullingHistoryQuery) async throws -> [CullingHistoryOperation] {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, [CullingHistoryOperation]) = box.lock.withLock {
             box.historyQueries.append(query)
             return (box.historyError, box.historyResult)
@@ -243,7 +242,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func applyHistory(_ input: CullingApplyHistoryInput) async throws -> [CullingUpdateResult] {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, [CullingUpdateResult]) = box.lock.withLock {
             box.applyHistoryInputs.append(input)
             return (box.applyHistoryError, box.applyHistoryResults)
@@ -253,21 +251,29 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func update(_ input: CullingUpdateInput) async throws -> CullingUpdateResult {
-        try await delayIfNeeded()
-        let (error, result): ((any Error)?, CullingUpdateResult) = box.lock.withLock {
+        let (error, result, gate): ((any Error)?, CullingUpdateResult, AsyncGate?) = box.lock.withLock {
             box.updateInputs.append(input)
-            return (box.updateError, box.updateResult)
+            return (box.updateError, box.updateResult, box.updateGate)
         }
+        await gate?.wait()
         if let error { throw error }
         return result
     }
 
     func batchUpdate(_ input: CullingBatchUpdateInput) async throws -> [CullingUpdateResult] {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, [CullingUpdateResult]) = box.lock.withLock {
             box.batchUpdateInputs.append(input)
-            return (box.batchUpdateError, box.batchUpdateResults)
+            let shouldFail = box.batchFailureOnCall == nil || box.batchFailureOnCall == box.batchUpdateInputs.count
+            if shouldFail, let error = box.batchUpdateError { return (error, []) }
+            if let variants = box.pickVariants, let state = input.patch.pickState {
+                let states = input.photoIds.flatMap { variants[$0] ?? [$0] }.map {
+                    b8CullingState($0, revision: 2, pickState: state)
+                }
+                return (nil, [CullingUpdateResult(states: states, xmpPath: "", syncStatus: .clean)])
+            }
+            return (nil, box.batchUpdateResults)
         }
+        await self.batchUpdateGate?.wait()
         if let error { throw error }
         return result
     }
@@ -275,7 +281,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     func updateSelection(
         _ input: CullingSelectionUpdateInput
     ) async throws -> CullingSelectionUpdateResult {
-        try await delayIfNeeded()
         return CullingSelectionUpdateResult(
             requested: input.expectedCount,
             applied: 0,
@@ -283,7 +288,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func decideGroup(_ input: CullingDecideGroupInput) async throws -> [CullingUpdateResult] {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, [CullingUpdateResult]) = box.lock.withLock {
             box.decideGroupInputs.append(input)
             return (box.decideGroupError, box.decideGroupResults)
@@ -293,7 +297,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func groups(_ sessionId: String) async throws -> [CullingGroup] {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, [CullingGroup]) = box.lock.withLock {
             box.groupCalls.append(sessionId)
             return (box.groupsError, box.groupsResult)
@@ -303,7 +306,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func summary(_ sessionId: String) async throws -> CullingSummary {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, CullingSummary) = box.lock.withLock {
             box.summaryCalls.append(sessionId)
             return (box.summaryError, box.summaryResult)
@@ -323,32 +325,26 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func selection(_ query: CullingSelectionQuery) async throws -> CullingSelectionIds {
-        let (error, result): ((any Error)?, CullingSelectionIds) = box.lock.withLock {
+        let (error, result, gate): ((any Error)?, CullingSelectionIds, AsyncGate?) = box.lock.withLock {
             box.selectionQueries.append(query)
-            return (box.selectionError, box.selectionResult)
+            return (box.selectionError, box.selectionResult, box.selectionGate)
         }
+        await gate?.wait()
         if let error { throw error }
         return result
     }
 
     func syncStatus(_ sessionId: String) async throws -> CullingSyncStatus {
-        let (error, result, delay): ((any Error)?, CullingSyncStatus, Duration) = box.lock.withLock {
+        let (error, result, gate): ((any Error)?, CullingSyncStatus, AsyncGate?) = box.lock.withLock {
             box.syncStatusCalls.append(sessionId)
-            let delay = box.syncStatusDelays.isEmpty
-                ? box.responseDelay
-                : box.syncStatusDelays.removeFirst()
-            let result = box.syncStatusResults.isEmpty
-                ? box.syncStatusResult
-                : box.syncStatusResults.removeFirst()
-            return (box.syncStatusError, result, delay)
+            return (box.syncStatusError, box.syncStatusResult, box.syncStatusGate)
         }
-        if delay > .zero { try await Task.sleep(for: delay) }
+        await gate?.wait()
         if let error { throw error }
         return result
     }
 
     func reset(_ input: Confirmed<CullingResetInput>) async throws -> Bool {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, Bool) = box.lock.withLock {
             box.resetInputs.append(input)
             return (box.resetError, box.resetResult)
@@ -358,7 +354,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func writeback(_ input: Confirmed<CullingWritebackInput>) async throws -> WritebackResult {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, WritebackResult) = box.lock.withLock {
             box.writebackInputs.append(input)
             return (box.writebackError, box.writebackResult)
@@ -368,7 +363,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func flush(_ sessionId: String) async throws -> MetadataSyncSummary {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, MetadataSyncSummary) = box.lock.withLock {
             box.flushCalls.append(sessionId)
             return (box.flushError, box.flushSummary)
@@ -378,7 +372,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func retrySync(_ sessionId: String) async throws -> MetadataSyncSummary {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, MetadataSyncSummary) = box.lock.withLock {
             box.retrySyncCalls.append(sessionId)
             return (box.retrySyncError, box.retrySyncSummary)
@@ -388,7 +381,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func retryFailedWriteback(_ input: Confirmed<SessionReference>) async throws -> WritebackResult {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, WritebackResult) = box.lock.withLock {
             box.retryFailedInputs.append(input)
             return (box.retryFailedError, box.retryFailedResult)
@@ -398,7 +390,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func cleanup(_ input: Confirmed<SessionReference>) async throws -> CleanupResult {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, CleanupResult) = box.lock.withLock {
             box.cleanupInputs.append(input)
             return (box.cleanupError, box.cleanupResult)
@@ -408,7 +399,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func finalizeSync(_ input: Confirmed<SessionReference>) async throws -> MetadataSyncSummary {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, MetadataSyncSummary) = box.lock.withLock {
             box.finalizeInputs.append(input)
             return (box.finalizeError, box.finalizeSummary)
@@ -418,7 +408,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func confirmSync(_ sessionId: String) async throws -> Bool {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, Bool) = box.lock.withLock {
             box.confirmSyncCalls.append(sessionId)
             return (box.confirmSyncError, box.confirmSyncResult)
@@ -429,7 +418,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
 
     // Wave1 / G2：手动 reload ack（默认成功；记录 sessionId，可注入错误）。
     func acknowledgeManualReload(_ sessionId: String) async throws -> Bool {
-        try await delayIfNeeded()
         let error: (any Error)? = box.lock.withLock {
             box.acknowledgeManualReloadCalls.append(sessionId)
             return box.acknowledgeManualReloadError
@@ -440,7 +428,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
 
     // P0 / T0：可配置返回/错误，并记录入参。
     func generateTriage(_ input: TriageGenerateInput) async throws -> TriageSummary {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, TriageSummary?) = box.lock.withLock {
             box.triageGenerateInputs.append(input)
             return (box.triageGenerateError, box.triageSummaryResult)
@@ -456,14 +443,12 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func modelReview(_ photoId: String) async throws -> ModelReviewResult? {
-        try await delayIfNeeded()
         return box.lock.withLock { box.modelReviewResult }
     }
 
     func importClientSelection(
         _ input: Confirmed<ClientSelectionImportInput>
     ) async throws -> ClientSelectionImportReport {
-        try await delayIfNeeded()
         let result = box.lock.withLock { box.clientSelectionResult }
         return ClientSelectionImportReport(
             picked: result.picked, applied: result.applied,
@@ -471,7 +456,6 @@ final class B8CullingAPIStub: CullingAPI, @unchecked Sendable {
     }
 
     func applyTriage(_ input: Confirmed<TriageApplyInput>) async throws -> TriageApplyResult {
-        try await delayIfNeeded()
         let (error, result): ((any Error)?, TriageApplyResult) = box.lock.withLock {
             box.applyTriageInputs.append(input)
             return (box.applyTriageError, box.applyTriageResult)

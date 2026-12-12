@@ -126,43 +126,25 @@ class Seeder:
     # ---- 通用行构建：显式语义列 + 其余 NOT NULL 无默认列按类型补 ----
     def insert(self, table: str, count: int, overrides):
         cols = table_columns(self.conn, table)
+        primary = [c for c in cols if c[5]]
         auto_pk = None
-        if len([c for c in cols if c[5] == 1]) == 1:
-            pk = [c for c in cols if c[5] == 1][0]
-            if pk[2].strip().upper() == "INTEGER":
-                auto_pk = pk[1]
-        names, rows = [], []
+        if len(primary) == 1 and primary[0][2].strip().upper() == "INTEGER":
+            auto_pk = primary[0][1]
+
+        # 按 table_info 顺序确定列和类型。逐行喂给 executemany，避免为整张表再存一份元组。
         sample = overrides(0) if count else {}
-        generic_cols = []
-        for cid, name, ctype, notnull, dflt, pk in cols:
-            if name == auto_pk:
-                continue
-            if name in sample:
-                names.append(name)
-            elif notnull and dflt is None:
-                generic_cols.append((name, (ctype or "").upper(), pk))
-                names.append(name)
-        # 列集合：显式列 + 通用列（顺序沿用 table_info）
-        names = []
-        explicit = set(sample.keys())
-        for cid, name, ctype, notnull, dflt, pk in cols:
-            if name == auto_pk:
-                continue
-            if name in explicit or (notnull and dflt is None):
-                names.append(name)
+        columns = {name: (ctype or "").upper() for _, name, ctype, notnull, dflt, _ in cols
+                   if name != auto_pk and (name in sample or (notnull and dflt is None))}
         allowed = self.allowed.get(table, {})
-        for i in range(count):
-            sem = overrides(i)
-            row = []
-            for name in names:
-                if name in sem:
-                    row.append(sem[name])
-                else:
-                    ctype = next(c[2] for c in cols if c[1] == name).upper()
-                    row.append(self.generic_value(table, name, ctype, i, allowed))
-            rows.append(tuple(row))
-        sql = f"INSERT INTO {table} ({', '.join(names)}) VALUES ({', '.join('?' for _ in names)})"
-        self.conn.executemany(sql, rows)
+
+        def rows():
+            for i in range(count):
+                sem = overrides(i)
+                yield tuple(sem[name] if name in sem else self.generic_value(table, name, ctype, i, allowed)
+                            for name, ctype in columns.items())
+
+        sql = f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})"
+        self.conn.executemany(sql, rows())
 
     def generic_value(self, table, name, ctype, i, allowed):
         if name in allowed:
@@ -206,7 +188,12 @@ class Seeder:
                 asset_of_photo.append(f"a{i // 2:08d}")          # RAW/JPEG 对
             else:
                 asset_of_photo.append(f"a{i:08d}")               # 单文件资产
-        asset_ids = sorted({a for a in asset_of_photo if a})
+        # 一次记录每个资产的首张照片，避免为每个资产从头查找。
+        first_photo = {}
+        for i, aid in enumerate(asset_of_photo):
+            if aid:
+                first_photo.setdefault(aid, i)
+        asset_ids = sorted(first_photo)
         session_of_photo = [sessions[i % nsess] for i in range(rows)]
 
         def assets_overrides(i):
@@ -226,19 +213,14 @@ class Seeder:
             i = member_photo_indexes[j]
             return {"asset_id": asset_of_photo[i], "file_id": f"f{i:08d}",
                     "member_role": "camera_jpeg", "is_primary": 1,
-                    "binding_source": "backfill"}
+                    "binding_source": "backfill", "created_at": ID_TIME}
 
         # 每个资产一条 session_assets（display_file_id = 资产的首个文件）
-        first_file_of_asset = {}
-        for i, aid in enumerate(asset_of_photo):
-            if aid and aid not in first_file_of_asset:
-                first_file_of_asset[aid] = f"f{i:08d}"
-        sa = [(session_of_photo[asset_of_photo.index(aid)], aid) for aid in asset_ids]
-
         def session_assets_overrides(i):
-            aid = sa[i][1]
-            return {"session_id": sa[i][0], "asset_id": aid,
-                    "display_file_id": first_file_of_asset.get(aid),
+            aid = asset_ids[i]
+            photo = first_photo[aid]
+            return {"session_id": session_of_photo[photo], "asset_id": aid,
+                    "display_file_id": f"f{photo:08d}",
                     "import_order": i, "added_at": ID_TIME}
 
         def photos_overrides(i):
@@ -333,7 +315,7 @@ class Seeder:
         self.insert("assets", len(asset_ids), assets_overrides)
         self.insert("asset_files", rows, files_overrides)
         self.insert("asset_members", len(member_photo_indexes), members_overrides)
-        self.insert("session_assets", len(sa), session_assets_overrides)
+        self.insert("session_assets", len(asset_ids), session_assets_overrides)
         self.insert("photos", rows, photos_overrides)
         npersons = max(10, rows // 100)
         person_ids = [f"per{i:04d}" for i in range(npersons)]

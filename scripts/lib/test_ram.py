@@ -669,6 +669,10 @@ def main(argv):
         return 2
 
     command = argv
+    # 2 GB 的备份性能测试写入源库、WAL 和副本，默认 256 MiB 卷无法容纳。
+    # 将选择传给子入口，避免再次尝试建卷。显式的 RAM 设置始终优先。
+    if os.environ.get('GATHER_BACKUP_PERF') == '1':
+        os.environ.setdefault(RAM_OFF_ENV, '0')
     if os.environ.get(RAM_OFF_ENV, '1') == '0' or inherits_test_ram():
         return run_plain(command)
 

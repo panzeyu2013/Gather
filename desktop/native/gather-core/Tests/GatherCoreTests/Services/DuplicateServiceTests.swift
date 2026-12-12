@@ -513,7 +513,7 @@ struct DuplicateScanTests {
             try await harness.service.scanDuplicates(sessionId: harness.sessionId)
         }
         // 等首扫进入视觉 hash 阶段（provider 已卡在 gate 上）。
-        let entered = try await waitUntilCondition { calls.value > 0 }
+        let entered = await waitUntilCondition { calls.value > 0 }
         #expect(entered)
 
         // 不同参数 → busy（经 Task 包装制造真实挂起点，避免无 async 操作警告）。

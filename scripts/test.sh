@@ -2,11 +2,12 @@
 # 统一测试入口（本地与 CI 同口径；CI 单包走 scripts/run-swift-tests.sh）。
 # 分层：core 多数用例 hermetic 并行；Logger/TraceLogging/LogFileSink/ReadPool
 # 改进程级 GatherLogger/慢事务阈值，自动扫描后单独串行第二遍（--skip-build 复用）。
-# app 并行稳定（2026-10-29 SIGSEGV 已修）；CI 固定串行 + 1200s 看门狗。
-# TEST_TIMEOUT/TEST_LOG 有值时本地也走同款 perl alarm + 日志 + 失败摘要。
+# core 指定 --filter 或 --no-parallel 时与 CI 一样只跑一轮串行。app 默认并行。
+# TEST_TIMEOUT/TEST_LOG 有值时本地也走同款进程组看门狗 + 日志 + 失败摘要。
 #
 # >>> usage
 #   ./scripts/test.sh core|app|all [额外 swift test 参数]
+#   ./scripts/test.sh core --filter ReadPoolTests   # 指定范围只跑一轮串行
 #   ./scripts/test.sh --clean-temp [--apply]   # 统计/清理 >1 天测试残留
 #   SWIFT_TEST_FLAGS="--disable-sandbox" ./scripts/test.sh core
 #   TEST_TIMEOUT=1200 TEST_LOG=/tmp/g.log ./scripts/test.sh --no-parallel app
@@ -19,7 +20,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CORE="$ROOT/desktop/native/gather-core"
 APP="$ROOT/desktop/native/gather-app"
 # 默认把本轮一次性写入搬进内存卷。--clean-temp / --help 不建卷。
-if [ "${GATHER_TEST_RAM_INHERITED:-0}" != "1" ] && [ "${GATHER_TEST_RAM:-1}" != "0" ]; then
+if [ "${RUN_SWIFT_TESTS_DRY_RUN:-0}" != 1 ] && [ "${GATHER_TEST_RAM_INHERITED:-0}" != "1" ] && [ "${GATHER_TEST_RAM:-1}" != "0" ]; then
     case " $* " in
         *" --clean-temp "*|*" -h "*|*" --help "*) ;;
         *) exec python3 "$ROOT/scripts/lib/test_ram.py" "$0" "$@" ;;
@@ -38,113 +39,84 @@ usage() {
         | sed -e '1d' -e '$d' -e 's/^# //' -e 's/^#$//'
 }
 
-# --clean-temp：统计/清理两个 temp root 里 >1 天的 Gather 残留（原
-# scripts/clean-test-temp.sh 已并入，T11）。只统计除非 --apply；gather-models-*
-# 是历史下载器残留（ModelInstaller 已于 2026-11-23 删除，仅保留清理规则），不动；CoreML 不认 $TMPDIR，
-# 始终写 DARWIN_USER_TEMP_DIR，所以两个 root 都要看。
-clean_temp_summary() {
-    local label="$1" root="$2" count size
-    if [ ! -d "$root" ]; then
-        echo "  $label: 0 项 / 0 MB"
-        return 0
-    fi
-    count="$(find "$root" -maxdepth 1 \( -name 'gather-*' -o -name 'SFace_*' \) \
-        ! -name 'gather-models-*' -mmin +1440 2>/dev/null | wc -l | tr -d ' ')"
-    if [ "$count" -eq 0 ]; then
-        echo "  $label: 0 项 / 0 MB"
-        return 0
-    fi
-    size="$(find "$root" -maxdepth 1 \( -name 'gather-*' -o -name 'SFace_*' \) \
-        ! -name 'gather-models-*' -mmin +1440 -print0 2>/dev/null \
-        | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END {printf "%.1f", s/1024}')"
-    echo "  $label: ${count} 项 / ${size:-0} MB"
-}
-
-clean_toolchain_summary() {
-    local darwin_tmp="$1" count size
-    count="$(find "$darwin_tmp" -maxdepth 1 \( -name 'TemporaryDirectory.*' -o -name 'swift-generated-sources' \) -mmin +1440 2>/dev/null | wc -l | tr -d ' ')"
-    if [ "$count" -eq 0 ]; then
-        echo "  工具链 scratch: 0 项 / 0 MB"
-        return 0
-    fi
-    size="$(find "$darwin_tmp" -maxdepth 1 \( -name 'TemporaryDirectory.*' -o -name 'swift-generated-sources' \) -mmin +1440 -print0 2>/dev/null | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END {printf "%.1f", s/1024}')"
-    echo "  工具链 scratch: ${count} 项 / ${size:-0} MB（>1 天，TMPDIR 管不到）"
-}
-
-clean_plist_summary() {
-    local prefs="$HOME/Library/Preferences" count size
-    count="$(find "$prefs" -maxdepth 1 \( -name 'CullingViewStateStoreTests-*.plist' -o -name 'culling-viewstate-*.plist' \) -mmin +1440 2>/dev/null | wc -l | tr -d ' ')"
-    if [ "$count" -eq 0 ]; then
-        echo "  测试 UserDefaults 残留: 0 项 / 0 MB"
-        return 0
-    fi
-    size="$(find "$prefs" -maxdepth 1 \( -name 'CullingViewStateStoreTests-*.plist' -o -name 'culling-viewstate-*.plist' \) -mmin +1440 -print0 2>/dev/null | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END {printf "%.1f", s/1024}')"
-    echo "  测试 UserDefaults 残留: ${count} 项 / ${size:-0} MB（~/.Library/Preferences）"
-}
-
-clean_e5rt_summary() {
-    local root="$HOME/Library/Caches/swiftpm-testing-helper/com.apple.e5rt.e5bundlecache" count size
-    if [ ! -d "$root" ]; then
-        echo "  CoreML e5rt 图缓存: 0 组 / 0 MB"
-        return 0
-    fi
-    count="$(find "$root" -mindepth 2 -maxdepth 2 -type d -mmin +1440 2>/dev/null | wc -l | tr -d ' ')"
-    if [ "$count" -eq 0 ]; then
-        echo "  CoreML e5rt 图缓存: 0 组 / 0 MB"
-        return 0
-    fi
-    size="$(find "$root" -mindepth 2 -maxdepth 2 -type d -mmin +1440 -print0 2>/dev/null | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END {printf "%.1f", s/1024}')"
-    echo "  CoreML e5rt 图缓存: ${count} 组 / ${size:-0} MB（>1 天，swiftpm-testing-helper）"
-}
-
+# 只回收 TempHygiene 创建、且所属进程已经退出的整轮测试目录。
+# 旧的无标记目录、日志、模型缓存及其它同名前缀的用户文件一律保留。
 clean_temp() {
-    local tmp_root darwin_tmp root
-    tmp_root="${TMPDIR:-/tmp}"
-    darwin_tmp="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo "$tmp_root")"
-    echo "临时目录残留统计（仅统计，未删除）："
-    clean_temp_summary "TMPDIR   ($tmp_root)" "$tmp_root"
-    clean_temp_summary "CoreML   ($darwin_tmp)" "$darwin_tmp"
-    clean_toolchain_summary "$darwin_tmp"
-    clean_plist_summary
-    clean_e5rt_summary
-    if [ "$APPLY" != "1" ]; then
-        echo
-        echo "确认无误后执行：$0 --clean-temp --apply   （只删 1 天前的条目）"
-        return 0
-    fi
-    for root in "$tmp_root" "$darwin_tmp"; do
-        [ -d "$root" ] || continue
-        find "$root" -maxdepth 1 -mmin +1440 \( -name 'gather-*' -o -name 'SFace_*' \) \
-            ! -name 'gather-models-*' -print0 2>/dev/null \
-            | xargs -0 rm -rf 2>/dev/null || true
-    done
-    # 工具链 scratch（SwiftPM 的 TemporaryDirectory.* / 宏生成源码）：TMPDIR 管不到，
-    # 只能按年龄清理；这些目录由工具链自建，>1 天未用即安全。
-    find "$darwin_tmp" -maxdepth 1 \( -name 'TemporaryDirectory.*' -o -name 'swift-generated-sources' \) \
-        -mmin +1440 -print0 2>/dev/null | xargs -0 rm -rf 2>/dev/null || true
-    # 测试 UserDefaults suite（UUID 命名，removePersistentDomain 不删文件）：
-    # 仅匹配本仓测试专用前缀，>1 天清理；生产不用这些 suite。
-    while IFS= read -r plist; do
-        [ -n "$plist" ] || continue
-        defaults delete "$(basename "$plist" .plist)" >/dev/null 2>&1 || true
-        rm -f "$plist"
-    done < <(find "$HOME/Library/Preferences" -maxdepth 1 \
-        \( -name 'CullingViewStateStoreTests-*.plist' -o -name 'culling-viewstate-*.plist' \) \
-        -mmin +1440 2>/dev/null)
-    # CoreML e5rt 图缓存：每个 <OSBuild>/<hash> 是一次模型编译产物（~37 MB/组）；
-    # >1 天未用即安全删除（仅影响下次冷编译，不影响模型源文件）。
-    e5rt_root="$HOME/Library/Caches/swiftpm-testing-helper/com.apple.e5rt.e5bundlecache"
-    if [ -d "$e5rt_root" ]; then
-        find "$e5rt_root" -mindepth 2 -maxdepth 2 -type d -mmin +1440 -print0 2>/dev/null \
-            | xargs -0 rm -rf 2>/dev/null || true
-    fi
-    echo
-    echo "已删除 1 天前的残留。剩余："
-    clean_temp_summary "TMPDIR   ($tmp_root)" "$tmp_root"
-    clean_temp_summary "CoreML   ($darwin_tmp)" "$darwin_tmp"
-    clean_toolchain_summary "$darwin_tmp"
-    clean_plist_summary
-    clean_e5rt_summary
+    python3 - "$APPLY" "${TMPDIR:-/tmp}" "$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)" <<'PY_CLEAN'
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import time
+
+apply = sys.argv[1] == "1"
+cutoff = time.time() - 86400
+name = re.compile(r"gather-repo-tests-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+
+
+def output_ids(value):
+    # 保留日志路径经过的每个目录，包括中途再次指向目录外的符号链接。
+    pending = list(reversed((Path.cwd() / value).parts))
+    node = Path("/")
+    links = 0
+    while pending:
+        part = pending.pop()
+        node = node.parent if part == ".." else node / part
+        try:
+            info = node.lstat()
+        except FileNotFoundError:
+            continue
+        yield (info.st_dev, info.st_ino)
+        if stat.S_ISLNK(info.st_mode):
+            links += 1
+            if links > 40:
+                raise SystemExit(f"无法核实输出路径 {value}，已停止清理")
+            pending.extend(reversed(Path(os.readlink(node)).parts))
+            node = node.parent
+
+
+protected = {item for key in ("TEST_LOG", "TEST_EVENT_STREAM") if os.environ.get(key)
+             for item in output_ids(os.environ[key])}
+
+
+def abandoned(path):
+    if not name.fullmatch(path.name):
+        return False
+    marker = path / ".gather-temp-owner"
+    try:
+        folder = path.lstat()
+        if (folder.st_dev, folder.st_ino) in protected:
+            return False
+        if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid() or folder.st_mtime >= cutoff:
+            return False
+        owner = marker.lstat()
+        if not stat.S_ISREG(owner.st_mode) or owner.st_uid != os.getuid() or owner.st_mtime >= cutoff:
+            return False
+        if owner.st_size > 11:
+            return False
+        pid = marker.read_bytes()
+        if not re.fullmatch(rb"[1-9][0-9]{0,9}\n", pid):
+            return False
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        pass  # 归属无法核实，保留。
+    return False
+
+
+for root in sorted({Path(p).resolve() for p in sys.argv[2:] if p}):
+    if root.is_dir():
+        count = 0
+        for path in root.iterdir():
+            if abandoned(path):
+                if apply:
+                    shutil.rmtree(path)
+                count += 1
+        print(f"{root}  {count} 个超过 24 小时的中断测试目录（{'已删除' if apply else '未删除'}）")
+PY_CLEAN
 }
 
 # 参数面：前置开关（--no-parallel / --clean-temp [--apply] / -h），首个非开关参数
@@ -180,224 +152,124 @@ if [ "$CLEAN_TEMP" = 1 ]; then
     exit 0
 fi
 
-source "$ROOT/scripts/lib/swift-test-env.sh"
-
-# 进程级兜底（2026-10-30）：TempHygiene(atexit) 覆盖不到 SIGKILL / Ctrl-C，且个别
-# 跨进程 rendezvous（gather-replay-*.lock）不保证删。这里用「运行开始标记 + mtime」
-# 在退出时清掉本次运行新增的临时条目；gather-models-* 是已删除下载器的历史残留。
-TEST_TEMP_MARK="$(mktemp "${TMPDIR:-/tmp}/.gather-test-run.XXXXXX")"
-cleanup_test_temp() {
-    local root
-    # 只有督导模式（GATHER_TEMP_ROOT 指向一次性卷）才做本进程兜底清理；卷随督导
-    # 卸载，删不到别的 run。裸跑（GATHER_TEST_RAM=0）时测试进程的 TempHygiene
-    # 已清同进程新建的 gather-*，这里不再扫共享系统 temp（否则并发 run 会互删；
-    # 2026-12-08 审计 P1-3）。SIGKILL 残留交给 --clean-temp。
-    if [ -z "${GATHER_TEMP_ROOT:-}" ]; then
-        rm -f "$TEST_TEMP_MARK"
-        return 0
-    fi
-    local roots=("$GATHER_TEMP_ROOT")
-    for root in "${roots[@]}"; do
-        [[ -n "$root" && -d "$root" ]] || continue
-        find "$root" -maxdepth 1 \( -name 'gather-*' -o -name 'SFace_*' \) \
-            -not -name 'gather-models-*' -newer "$TEST_TEMP_MARK" -print0 2>/dev/null \
-            | xargs -0 rm -rf 2>/dev/null || true
-    done
-    # 测试 UserDefaults suite（UUID 命名）：removePersistentDomain 不删 42 B 空 plist，
-    # 按本轮标记清理本次新建的测试专用前缀文件，避免每轮 +12 个无限累积。
-    local prefs="$HOME/Library/Preferences" f
-    for f in "$prefs"/CullingViewStateStoreTests-*.plist "$prefs"/culling-viewstate-*.plist; do
-        [ -e "$f" ] || continue
-        [ "$f" -nt "$TEST_TEMP_MARK" ] || continue
-        defaults delete "$(basename "$f" .plist)" >/dev/null 2>&1 || true
-        rm -f "$f"
-    done
-    rm -f "$TEST_TEMP_MARK"
-}
-trap cleanup_test_temp EXIT
-
-# 进程级状态的套件：只能串行，且与主批分开进程执行。
-# P3-7：不再手工维护名单——扫描 core 测试里直接触碰进程级日志/慢事务阈值的
-# 文件，按文件名生成 filter，新增同类套件自动进入串行批。
-CORE_SERIAL_FILTER="$(grep -rlE 'GatherLogger|slowTransaction' \
-    "$CORE/Tests/GatherCoreTests" --include='*.swift' 2>/dev/null \
-    | sed 's#.*/##; s#\.swift$##' | sort -u | paste -sd'|' -)"
-if [ -z "$CORE_SERIAL_FILTER" ]; then
-    echo "test.sh: FAIL 未发现进程级状态套件（GatherLogger/slowTransaction），名单推导失效" >&2
-    exit 1
-fi
-# 文件名必须真的声明同名 suite/type，否则 --filter 会静默 0 命中。
-for name in ${CORE_SERIAL_FILTER//|/ }; do
-    if ! grep -rqE "(struct|final class|class) ${name}([ :{]|$)" "$CORE/Tests/GatherCoreTests"; then
-        echo "test.sh: FAIL 串行名单 ${name} 在测试目录找不到同名类型" >&2
-        exit 1
-    fi
-done
-
-# TEST_TIMEOUT/TEST_LOG 任一有值时，走与 scripts/run-swift-tests.sh 相同的
-# 「perl alarm 看门狗 + 输出落盘 + 失败摘要」；两者都没设时原样直跑（历史行为）。
-# TEST_LOG 给定时 core 两批共用一份日志（第二批前空行分隔），失败摘要看整份。
-TEST_LOG_STARTED=0
-run_swift_test() {
-    local log timeout
-    if [ -z "${TEST_TIMEOUT:-}" ] && [ -z "${TEST_LOG:-}" ]; then
-        "$@"
-        return $?
-    fi
-    timeout="${TEST_TIMEOUT:-1200}"
-    case "$timeout" in
-        ''|*[!0-9]*)
-            echo "test.sh: TEST_TIMEOUT 必须是正整数秒（当前 '$timeout'）" >&2
-            exit 2
-            ;;
-    esac
-    log="${TEST_LOG:-}"
-    # all 并行时每个包独立日志：显式 TEST_LOG 也派生 -core/-app，避免两包互截。
-    if [ -n "$log" ] && [ -n "${GATHER_TEST_LOG_SUFFIX:-}" ]; then
-        log="${TEST_LOG%.log}${GATHER_TEST_LOG_SUFFIX}.log"
-    fi
-    if [ -z "$log" ] && [ -n "${GATHER_TEST_RAM_ROOT:-}" ]; then
-        # 内存卷随督导卸载：默认日志落 .gather/（gitignored）；两批共用一份并加分隔行。
+# 测试临时文件由 GatherTestSupport 显式登记清理。退出时按名称或 mtime
+# 扫描共享临时目录会误删用户日志、另一路测试和其他进程的文件。
+# shellcheck source=run-swift-tests.sh
+source "$ROOT/scripts/run-swift-tests.sh"
+if [ "${RUN_SWIFT_TESTS_DRY_RUN:-0}" != "1" ]; then
+    source "$ROOT/scripts/lib/swift-test-env.sh"
+    if [ -n "${TEST_TIMEOUT:-}" ] && [ -z "${TEST_LOG:-}" ] && [ -n "${GATHER_TEST_RAM_ROOT:-}" ]; then
         mkdir -p "$ROOT/.gather/test-logs"
-        log="$ROOT/.gather/test-logs/gather-test-$$${GATHER_TEST_LOG_SUFFIX:-}.log"
+        TEST_LOG="$ROOT/.gather/test-logs/gather-test-$$.log"
     fi
-    if [ -z "$log" ]; then
-        log="$(mktemp "${TMPDIR:-/tmp}/gather-test.XXXXXX")"
-    elif [ "$TEST_LOG_STARTED" = 1 ]; then
-        printf '\n===== 下一批 =====\n' >>"$log"
-    else
-        : >"$log"
-        TEST_LOG_STARTED=1
+fi
+
+# 仅 core 并行主批需要分组。命中进程级状态的文件须声明同名套件，
+# 直接在该文件校验，避免为每个套件重新遍历整个测试目录。
+core_serial_filter() {
+    local files file name
+    if ! files="$(grep -rlE --include='*.swift' 'GatherLogger|slowTransaction' "$CORE/Tests/GatherCoreTests")"; then
+        echo "test.sh: FAIL 未发现进程级状态套件（GatherLogger/slowTransaction），名单推导失效" >&2
+        return 1
     fi
-    perl -e 'alarm shift; exec @ARGV' "$timeout" "$@" >>"$log" 2>&1
-    local rc=$?
-    if [ "$rc" -ne 0 ]; then
-        echo "::error::tests failed or timed out（看门狗 ${timeout}s，日志：${log}）"
-        echo "=== failures ==="
-        grep -nE '✘|recorded an issue|^error:' "$log" | head -40 || true
-        echo "=== tail ==="
-        tail -120 "$log"
-        return "$rc"
-    fi
-    tail -20 "$log"
+    while IFS= read -r file; do
+        name="${file##*/}"
+        name="${name%.swift}"
+        if ! grep -qE "(struct|class) ${name}([ :{]|$)" "$file"; then
+            echo "test.sh: FAIL 串行名单 ${name} 在 $file 找不到同名类型" >&2
+            return 1
+        fi
+        printf '%s\n' "$name"
+    done <<< "$files" | sort -u | paste -sd'|' -
 }
 
-# macOS 自带 bash 3.2：空数组在 set -u 下展开 "${arr[@]}" 会报 unbound variable
-#（bash 3.2 的历史缺陷，CI 的 /bin/bash 正是 3.2）。只在非空时展开。
-# 目标之后的 --no-parallel 同样识别（文档示例 `test.sh core --no-parallel`），其余
-# 参数原样透传；TEST_SERIAL=1 与 --no-parallel 等价（文档兼容别名）。
+run_swift_test() {
+    run_swift_batch "$@" ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"}
+}
+
+# 合并环境变量和命令行再分批。由脚本为每批设置并发参数，避免调用方
+# 的 --parallel 覆盖全局套件的串行保护。bash 3.2 + set -u 需守卫空数组。
 TARGET="${1:-all}"
 if [ "$#" -gt 0 ]; then
     shift
 fi
+set -- ${FLAGS[@]+"${FLAGS[@]}"} "$@"
 SWIFT_ARGS=()
-for arg in "$@"; do
-    case "$arg" in
+PARALLEL_ARGS=(--parallel)
+FILTERED=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
         --no-parallel) NO_PARALLEL=1 ;;
-        *) SWIFT_ARGS=("${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"}" "$arg") ;;
+        --parallel) ;;  # 已是并行批默认值
+        --num-workers)
+            if [ "$#" -lt 2 ]; then
+                echo "test.sh: --num-workers 需要参数" >&2
+                exit 2
+            fi
+            PARALLEL_ARGS+=("$1" "$2")
+            shift ;;
+        --num-workers=*) PARALLEL_ARGS+=("$1") ;;
+        --filter|--filter=*) FILTERED=1; SWIFT_ARGS+=("$1") ;;
+        *) SWIFT_ARGS+=("$1") ;;
     esac
+    shift
 done
-# --no-parallel 时主批/app 显式传 --no-parallel（与 CI 同口径）；串行批本来就是串行。
-CONCURRENCY_FLAG=(--parallel)
-if [ "$NO_PARALLEL" = 1 ]; then
-    CONCURRENCY_FLAG=(--no-parallel)
-fi
 
 run_core() {
-    if [ "$NO_PARALLEL" = 1 ]; then
-        echo "== gather-core：串行（--no-parallel）"
-        run_swift_test swift test --package-path "$CORE" --no-parallel \
-            --explicit-target-dependency-import-check error ${FLAGS[@]+"${FLAGS[@]}"} "$@" || return $?
+    # Swift Testing 取多条 --filter 的并集。定向执行若再追加全局套件
+    # 过滤器，会重复跑选中的测试并带上无关套件。串行单批由 Swift 自行匹配。
+    if [ "$NO_PARALLEL" = 1 ] || [ "$FILTERED" = 1 ]; then
+        echo "== gather-core：串行（单批）"
+        run_swift_test "$CORE" --no-parallel
         return
     fi
+    local serial_filter
+    serial_filter="$(core_serial_filter)"
     echo "== gather-core：并行主批（跳过全局状态套件）"
-    run_swift_test swift test --package-path "$CORE" \
-        ${CONCURRENCY_FLAG[@]+"${CONCURRENCY_FLAG[@]}"} \
-        --explicit-target-dependency-import-check error \
-        --skip "$CORE_SERIAL_FILTER" ${FLAGS[@]+"${FLAGS[@]}"} "$@" || return $?
+    run_swift_test "$CORE" "${PARALLEL_ARGS[@]}" --skip "$serial_filter"
     echo "== gather-core：全局状态套件串行批"
-    run_swift_test swift test --package-path "$CORE" --no-parallel --skip-build \
-        --explicit-target-dependency-import-check error \
-        --filter "$CORE_SERIAL_FILTER" ${FLAGS[@]+"${FLAGS[@]}"} "$@" || return $?
+    run_swift_test "$CORE" --no-parallel --skip-build --filter "$serial_filter"
 }
 
 run_app() {
     if [ "$NO_PARALLEL" = 1 ]; then
-        echo "== gather-app：串行（--no-parallel）"
+        echo "== gather-app：串行"
+        run_swift_test "$APP" --no-parallel
     else
-        echo "== gather-app：并行（AppKit 窗口生命周期 SIGSEGV 已修复）"
+        echo "== gather-app：并行"
+        run_swift_test "$APP" "${PARALLEL_ARGS[@]}"
     fi
-    run_swift_test swift test --package-path "$APP" \
-        ${CONCURRENCY_FLAG[@]+"${CONCURRENCY_FLAG[@]}"} \
-        --explicit-target-dependency-import-check error ${FLAGS[@]+"${FLAGS[@]}"} "$@" || return $?
 }
 
-# core 与 app 是两个独立 SwiftPM 包（各自 .build，app 以 path 依赖 core），本地默认
-# 并行跑：总墙钟从 core+app 降到 max(core, app)。两边共享本轮内存卷的 TMPDIR/模块缓存，
-# 测试临时目录带随机名，互不冲突；CI 不用 all（两个 job 天然并行），--no-parallel 或
-# GATHER_TEST_SERIAL_PACKAGES=1 可退回串行（排障/低配机器）。
-# 非督导并行（GATHER_TEST_RAM=0）：TempHygiene 只清本进程登记项，未登记的 gather-*
-# 与测试 plist 需要父进程在两包都退出后兜一次（同机并发非督导 run 仍可能互删，
-# 文档已注明这种用法不推荐）。
-cleanup_shared_temp_once() {
-    local root
-    for root in "${TMPDIR:-/tmp}" "$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"; do
-        [ -n "$root" ] && [ -d "$root" ] || continue
-        find "$root" -maxdepth 1 \( -name 'gather-*' -o -name 'SFace_*' \) \
-            -not -name 'gather-models-*' -newer "$TEST_TEMP_MARK" -print0 2>/dev/null \
-            | xargs -0 rm -rf 2>/dev/null || true
-    done
-    local prefs="$HOME/Library/Preferences" f
-    for f in "$prefs"/CullingViewStateStoreTests-*.plist "$prefs"/culling-viewstate-*.plist; do
-        [ -e "$f" ] || continue
-        [ "$f" -nt "$TEST_TEMP_MARK" ] || continue
-        defaults delete "$(basename "$f" .plist)" >/dev/null 2>&1 || true
-        rm -f "$f" 2>/dev/null || true
-    done
-}
-
+# 两包独立记录退出状态和日志。即使其中一个失败，也等另一包退出再卸载卷。
 run_packages_parallel() {
-    local logs_dir core_log app_log core_rc app_rc
-    logs_dir="$ROOT/.gather/test-logs"
-    mkdir -p "$logs_dir"
-    core_log="$logs_dir/all-core-$$.log"
-    app_log="$logs_dir/all-app-$$.log"
-    echo "== 并行包：gather-core ∥ gather-app（日志在两包结束后按序打印）"
-    # macOS 的 Foundation 不认 TMPDIR：FileManager.default.temporaryDirectory 恒为
-    # /var/folders/.../T（两包共享）。TempHygiene 退出时按"本进程启动后新增的
-    # gather-*"扫该目录，先退出的 core 会删掉 app 正在用的临时目录（实测 C1 session
-    # 目录被删而假红）。并行模式下置 GATHER_TEST_TEMP_MULTIPROCESS=1 让 sweep 跳过
-    # 未登记条目（只删各自登记的），残留由本脚本 EXIT 的 cleanup_test_temp 统一清。
-    ( set +e; GATHER_TEST_TEMP_MULTIPROCESS=1 GATHER_TEST_LOG_SUFFIX=-core run_core ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} >"$core_log" 2>&1; rc=$?; echo "$rc" >"$core_log.rc"; exit "$rc" ) &
-    local core_pid=$!
-    ( set +e; GATHER_TEST_TEMP_MULTIPROCESS=1 GATHER_TEST_LOG_SUFFIX=-app run_app ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} >"$app_log" 2>&1; rc=$?; echo "$rc" >"$app_log.rc"; exit "$rc" ) &
-    local app_pid=$!
-    wait "$core_pid" || true
-    wait "$app_pid" || true
-    core_rc="$(cat "$core_log.rc" 2>/dev/null || echo 1)"
-    app_rc="$(cat "$app_log.rc" 2>/dev/null || echo 1)"
-    echo "== gather-core（并行包，exit ${core_rc}）"
-    sed 's/^/[core] /' "$core_log"
-    echo "== gather-app（并行包，exit ${app_rc}）"
-    sed 's/^/[app] /' "$app_log"
-    rm -f "$core_log" "$app_log" "$core_log.rc" "$app_log.rc"
-    if [ -z "${GATHER_TEMP_ROOT:-}" ]; then
-        cleanup_shared_temp_once
-    fi
-    if [ "$core_rc" != 0 ] || [ "$app_rc" != 0 ]; then
-        echo "::error::并行包失败（core=$core_rc app=${app_rc}）"
-        if [ "$core_rc" != 0 ]; then exit "$core_rc"; fi
-        exit "$app_rc"
-    fi
+    local core_pid app_pid core_rc=0 app_rc=0
+    PACKAGE_OUTPUT="$(mktemp -d "${TMPDIR:-/tmp}/.gather-packages.XXXXXX")"
+    trap 'rm -f "$PACKAGE_OUTPUT/core" "$PACKAGE_OUTPUT/app"; rmdir "$PACKAGE_OUTPUT"' EXIT
+    (
+        if [ -n "${TEST_LOG:-}" ]; then TEST_LOG="${TEST_LOG%.log}-core.log"; fi
+        run_core
+    ) >"$PACKAGE_OUTPUT/core" 2>&1 &
+    core_pid=$!
+    (
+        if [ -n "${TEST_LOG:-}" ]; then TEST_LOG="${TEST_LOG%.log}-app.log"; fi
+        run_app
+    ) >"$PACKAGE_OUTPUT/app" 2>&1 &
+    app_pid=$!
+    wait "$core_pid" || core_rc=$?
+    wait "$app_pid" || app_rc=$?
+    cat "$PACKAGE_OUTPUT/core" "$PACKAGE_OUTPUT/app"
+    if [ "$core_rc" != 0 ]; then return "$core_rc"; fi
+    return "$app_rc"
 }
 
 case "$TARGET" in
-    core) run_core ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} ;;
-    app) run_app ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} ;;
+    core) run_core ;;
+    app) run_app ;;
     all)
-        if [ "$NO_PARALLEL" = 1 ] || [ "${GATHER_TEST_SERIAL_PACKAGES:-0}" = "1" ]; then
-            run_core ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"}
-            run_app ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"}
+        if [ "$NO_PARALLEL" = 1 ] || [ "${GATHER_TEST_SERIAL_PACKAGES:-0}" = 1 ]; then
+            run_core
+            run_app
         else
             run_packages_parallel
         fi

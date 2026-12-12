@@ -1,7 +1,7 @@
 // desktop/native/gather-app/Tests/GatherAppTests/LibraryViewModelTests.swift
 // Phase 3.2 Library 视图模型行为测试。
 // 覆盖：buildCriteria 映射对账（TS Library.tsx:52-91）、分页（offset 语义/
-// 页码边界）、筛选防抖（300ms 注入缩短）、criteriaKey 变更页码归零、
+// 页码边界）、筛选防抖（300ms 注入缩短）、查询条件变更页码归零、
 // 错误态（stub 注入）；集成用例用真实临时 SQLite + 路由直连。
 
 import Foundation
@@ -16,161 +16,146 @@ import GatherTestSupport
 
 // MARK: - Stub（错误态与调用记录）
 
-/// Swift 6 迁移：LibraryDataProvider 现经协议继承 Sendable，测试替身必须可跨隔离域。
-/// 可变状态全部收归共享 LockedBox（Support/LockedBox.swift；NSLock 保护的锁盒）：
-/// sessions/photos/total/listError/photosError/photosThrownError/fetchCalls/
-/// destructiveCalls/albums/listAlbumsError。对外属性一律经锁内 get/set 转发
-/// （测试调用点不变），stub 方法在临界区内取快照后立即释放锁，绝不持锁 await。
+/// 端口均为异步调用，替身与测试同在主线程，只有显式闸门会暂停响应。
+@MainActor
 private final class StubLibraryProvider: LibraryDataProvider {
-    /// stub 的可变状态；只能经 `box.lock.withLock` 访问（与旧私有 LockedBox 同一纪律）。
-    private struct BoxState {
-        var sessions: [SessionData] = []
-        var photos: [GlobalPhotoResult] = []
-        var total = 0
-        var listError: String?
-        var photosError: String?
-        var photosThrownError: Error?
-        var fetchCalls: [(criteria: FilterGroup, sessionId: String?, limit: Int, offset: Int)] = []
-        var destructiveCalls: [(command: String, confirmed: Bool)] = []
-        var albums: [SmartAlbumData] = []
-        var listAlbumsError: String?
-        var orphans: [MetadataOrphan] = []
-        var orphanCalls = 0
-        var metadataInputs: [Confirmed<MetadataResolveOrphanInput>] = []
+    var sessions: [SessionData] = []
+    var photos: [GlobalPhotoResult] = []
+    var total = 0
+    var photosError: String?
+    var photosThrownError: Error?
+    var albums: [SmartAlbumData] = []
+    var deleteAlbumError: String?
+    var listAlbumsError: String?
+    var listCandidatesError: String?
+    var listVolumesError: String?
+    var orphans: [MetadataOrphan] = []
+    var sessionsGate: AsyncGate?
+    var nextPageGate: AsyncGate?
+    var nextFacetGate: AsyncGate?
+    var nextAlbumsGate: AsyncGate?
+    var nextOrphanGate: AsyncGate?
+    private(set) var fetchCalls: [(criteria: FilterGroup, sessionId: String?, limit: Int, offset: Int)] = []
+    private(set) var facetCalls: [(criteria: FilterGroup, sessionId: String?)] = []
+    private(set) var albumCalls = 0
+    private(set) var destructiveCalls: [(command: String, confirmed: Bool)] = []
+    private(set) var orphanCalls = 0
+    private(set) var volumeCalls = 0
+    private(set) var metadataInputs: [Confirmed<MetadataResolveOrphanInput>] = []
+
+    func createAlbum(name: String, criteria: FilterGroup) async throws -> SmartAlbumData {
+        let album = SmartAlbumData(
+            id: name, schemaVersion: 1, name: name, description: "", filterCriteria: criteria,
+            sortBy: "filename", sortOrder: "asc", icon: "", createdAt: "", updatedAt: "")
+        albums.append(album)
+        return album
     }
 
-    private let box = LockedBox(BoxState())
-
-    var sessions: [SessionData] {
-        get { box.lock.withLock { box.sessions } }
-        set { box.lock.withLock { box.sessions = newValue } }
-    }
-
-    var photos: [GlobalPhotoResult] {
-        get { box.lock.withLock { box.photos } }
-        set { box.lock.withLock { box.photos = newValue } }
-    }
-
-    var total: Int {
-        get { box.lock.withLock { box.total } }
-        set { box.lock.withLock { box.total = newValue } }
-    }
-
-    var listError: String? {
-        get { box.lock.withLock { box.listError } }
-        set { box.lock.withLock { box.listError = newValue } }
-    }
-
-    var photosError: String? {
-        get { box.lock.withLock { box.photosError } }
-        set { box.lock.withLock { box.photosError = newValue } }
-    }
-
-    /// 类型化错误注入（APIError/BridgeError 等）：NSError 形态覆盖不到
-    /// 「非 LocalizedError 枚举桥接丢码 / 单冒号参数形被门槛误判」的回归。
-    var photosThrownError: Error? {
-        get { box.lock.withLock { box.photosThrownError } }
-        set { box.lock.withLock { box.photosThrownError = newValue } }
-    }
-
-    var fetchCalls: [(criteria: FilterGroup, sessionId: String?, limit: Int, offset: Int)] {
-        box.lock.withLock { box.fetchCalls }
-    }
-
-    /// 破坏性命令的 (命令名, confirmed) 记录：断言 VM 不会把取消伪造成确认。
-    var destructiveCalls: [(command: String, confirmed: Bool)] {
-        box.lock.withLock { box.destructiveCalls }
-    }
-
-    var albums: [SmartAlbumData] {
-        get { box.lock.withLock { box.albums } }
-        set { box.lock.withLock { box.albums = newValue } }
-    }
-
-    var listAlbumsError: String? {
-        get { box.lock.withLock { box.listAlbumsError } }
-        set { box.lock.withLock { box.listAlbumsError = newValue } }
-    }
-
-    var orphans: [MetadataOrphan] {
-        get { box.lock.withLock { box.orphans } }
-        set { box.lock.withLock { box.orphans = newValue } }
-    }
-
-    var orphanCalls: Int { box.lock.withLock { box.orphanCalls } }
-
-    var metadataInputs: [Confirmed<MetadataResolveOrphanInput>] {
-        box.lock.withLock { box.metadataInputs }
+    func updateAlbum(albumId: String, criteria: FilterGroup) async throws {
+        if let index = albums.firstIndex(where: { $0.id == albumId }) {
+            albums[index].filterCriteria = criteria
+        }
     }
 
     func deleteAlbum(albumId: String, confirmed: Bool) async throws {
-        box.lock.withLock {
-            box.destructiveCalls.append(("album.delete", confirmed))
-            box.albums.removeAll { $0.id == albumId }
+        destructiveCalls.append(("album.delete", confirmed))
+        if let deleteAlbumError {
+            throw NSError(domain: "stub", code: 3, userInfo: [NSLocalizedDescriptionKey: deleteAlbumError])
         }
+        if confirmed { albums.removeAll { $0.id == albumId } }
+    }
+
+    func listAssetCandidates() async throws -> [AssetLinkCandidateData] {
+        if let listCandidatesError {
+            throw NSError(domain: "stub", code: 4, userInfo: [NSLocalizedDescriptionKey: listCandidatesError])
+        }
+        return []
     }
 
     func updateAssetCandidate(candidateId: String, accept: Bool, confirmed: Bool) async throws {
-        box.lock.withLock {
-            box.destructiveCalls.append((accept ? "assets.accept_candidate" : "assets.reject_candidate", confirmed))
-        }
+        destructiveCalls.append((accept ? "assets.accept_candidate" : "assets.reject_candidate", confirmed))
     }
 
     func relinkAssetRoot(oldRoot: String, newRoot: String, confirmed: Bool) async throws -> Int {
-        box.lock.withLock { box.destructiveCalls.append(("assets.relink_root", confirmed)) }
+        destructiveCalls.append(("assets.relink_root", confirmed))
         return 0
     }
 
     func listMetadataOrphans() async throws -> [MetadataOrphan] {
-        box.lock.withLock {
-            box.orphanCalls += 1
-            return box.orphans
+        orphanCalls += 1
+        let snapshot = orphans
+        let gate = nextOrphanGate
+        nextOrphanGate = nil
+        await gate?.wait()
+        return snapshot
+    }
+
+    func listAssetVolumes() async throws -> [AssetVolumeData] {
+        volumeCalls += 1
+        if let listVolumesError {
+            throw NSError(domain: "stub", code: 5, userInfo: [NSLocalizedDescriptionKey: listVolumesError])
         }
+        return []
     }
 
     func resolveMetadataOrphan(
         _ input: Confirmed<MetadataResolveOrphanInput>
     ) async throws -> [MetadataOrphan] {
-        box.lock.withLock {
-            box.metadataInputs.append(input)
-            box.destructiveCalls.append((
-                "metadata.resolve_orphan." + input.value.action.rawValue,
-                true
-            ))
-        }
+        metadataInputs.append(input)
+        destructiveCalls.append(("metadata.resolve_orphan." + input.value.action.rawValue, true))
         return []
     }
 
     func listSessions() async throws -> [SessionData] {
-        let (error, sessions): (String?, [SessionData]) = box.lock.withLock { (box.listError, box.sessions) }
-        if let error {
-            throw NSError(domain: "stub", code: 1, userInfo: [NSLocalizedDescriptionKey: error])
-        }
-        return sessions
+        let snapshot = sessions
+        let gate = sessionsGate
+        sessionsGate = nil
+        await gate?.wait()
+        return snapshot
     }
 
-    func globalPhotos(criteria: FilterGroup, sessionId: String?, limit: Int, offset: Int) async throws -> (photos: [GlobalPhotoResult], total: Int) {
-        let (thrown, error, photos, total): (Error?, String?, [GlobalPhotoResult], Int) = box.lock.withLock {
-            (box.photosThrownError, box.photosError, box.photos, box.total)
+    func globalPhotos(
+        criteria: FilterGroup, sessionId: String?, limit: Int, offset: Int
+    ) async throws -> (photos: [GlobalPhotoResult], total: Int) {
+        if let photosThrownError { throw photosThrownError }
+        if let photosError {
+            throw NSError(domain: "stub", code: 1, userInfo: [NSLocalizedDescriptionKey: photosError])
         }
-        if let thrown { throw thrown }
-        if let error {
-            throw NSError(domain: "stub", code: 1, userInfo: [NSLocalizedDescriptionKey: error])
-        }
-        box.lock.withLock { box.fetchCalls.append((criteria, sessionId, limit, offset)) }
+        fetchCalls.append((criteria, sessionId, limit, offset))
+        let snapshot = (photos, total)
+        let gate = nextPageGate
+        nextPageGate = nil
+        await gate?.wait()
+        return snapshot
+    }
+
+    func albumPhotos(
+        albumId: String, limit: Int, offset: Int
+    ) async throws -> (photos: [GlobalPhotoResult], total: Int) {
+        albumCalls += 1
         return (photos, total)
     }
 
-    func albumPhotos(albumId: String, limit: Int, offset: Int) async throws -> (photos: [GlobalPhotoResult], total: Int) {
-        box.lock.withLock { (box.photos, box.total) }
+    func facets(
+        criteria: FilterGroup, sessionId: String?, dimensions: [String], limit: Int
+    ) async throws -> [PhotoFacetGroup] {
+        facetCalls.append((criteria, sessionId))
+        let gate = nextFacetGate
+        nextFacetGate = nil
+        await gate?.wait()
+        return [PhotoFacetGroup(dimension: "camera", buckets: [])]
     }
 
     func listAlbums() async throws -> [SmartAlbumData] {
-        let (error, albums): (String?, [SmartAlbumData]) = box.lock.withLock { (box.listAlbumsError, box.albums) }
-        if let error {
-            throw NSError(domain: "stub", code: 2, userInfo: [NSLocalizedDescriptionKey: error])
+        let snapshot = albums
+        let failure = listAlbumsError
+        let gate = nextAlbumsGate
+        nextAlbumsGate = nil
+        await gate?.wait()
+        if let failure {
+            throw NSError(domain: "stub", code: 2, userInfo: [NSLocalizedDescriptionKey: failure])
         }
-        return albums
+        return snapshot
     }
 
     static func session(
@@ -221,7 +206,7 @@ private func chineseRangeText(_ viewModel: LibraryViewModel) -> String {
 }
 
 @MainActor
-private func makeStubVM(delay: Duration = .milliseconds(5)) -> (LibraryViewModel, StubLibraryProvider) {
+private func makeStubVM(delay: Duration = .zero) -> (LibraryViewModel, StubLibraryProvider) {
     let stub = StubLibraryProvider()
     return (LibraryViewModel(provider: stub, debounceDelay: delay), stub)
 }
@@ -283,10 +268,6 @@ struct LibraryViewModelTests {
         let criteria = buildLibraryCriteria(state)
         #expect(criteria.logic == .and)
         #expect(criteria.conditions.count == 10)
-        let rules = criteria.conditions.compactMap { condition -> FilterRule? in
-            if case .rule(let rule) = condition { return rule }
-            return nil
-        }
         // P1 / C：搜索是 OR 子组。查找顺序必须"先顶层再嵌套"，
         // 否则会先撞上搜索组里的同名 keywords 规则（语义不同：containsAny 搜词）。
         func findRule(_ field: String, in conditions: [FilterCondition]) -> FilterRule? {
@@ -383,26 +364,31 @@ struct LibraryViewModelTests {
         #expect(chineseRangeText(viewModel) == "第 1–60 张")
 
         viewModel.nextPage()
-        #expect(await waitUntilAsync { viewModel.page == 1 })
+        await viewModel.fetchTask?.value
+        #expect(viewModel.page == 1)
         #expect(stub.fetchCalls.last?.offset == LibraryViewModel.pageSize)
 
         viewModel.nextPage()
-        #expect(await waitUntilAsync { viewModel.page == 2 })
+        await viewModel.fetchTask?.value
+        #expect(viewModel.page == 2)
         #expect(stub.fetchCalls.last?.offset == 2 * LibraryViewModel.pageSize)
 
         viewModel.nextPage()
         // 第 3 页 (offset 180 < 250) 允许。
-        #expect(await waitUntilAsync { viewModel.page == 3 })
+        await viewModel.fetchTask?.value
+        #expect(viewModel.page == 3)
         viewModel.nextPage()
         // 第 4 页 (offset 240)：TS 按钮禁用条件 (page+1)*PAGE >= total
         // → (3+1)*60=240 < 250 仍可进入；第 5 页 (300 >= 250) 才禁。
-        #expect(await waitUntilAsync { viewModel.page == 4 })
+        await viewModel.fetchTask?.value
+        #expect(viewModel.page == 4)
         viewModel.nextPage()
         // goToPage 的边界守卫是同步早退（不派发取数 Task）：page 不变可立即断言。
         #expect(viewModel.page == 4, "超出 total 的页码不应前进")
 
         viewModel.prevPage()
-        #expect(await waitUntilAsync { viewModel.page == 3 })
+        await viewModel.fetchTask?.value
+        #expect(viewModel.page == 3)
     }
 
     // ── 筛选提交与防抖 ──
@@ -416,7 +402,8 @@ struct LibraryViewModelTests {
 
         viewModel.filter.rating = "4"
         viewModel.onFilterChanged()
-        #expect(await waitUntilAsync { stub.fetchCalls.count == 2 })
+        await viewModel.fetchTask?.value
+        #expect(stub.fetchCalls.count == 2)
         let call = stub.fetchCalls[1]
         let rules = call.criteria.conditions.compactMap { condition -> FilterRule? in
             if case .rule(let rule) = condition { return rule }
@@ -438,10 +425,12 @@ struct LibraryViewModelTests {
         // 防抖窗口内不应提交：防抖 Task 与测试同在 MainActor，测试不挂起它就
         // 绝无机会运行 —— 立即断言是确定性的，不需要「睡 2ms 抢窗口」。
         #expect(stub.fetchCalls.count == 1)
-        // 窗口过后提交一次（连续输入合并）：条件等待，满足即返回。
+        // 窗口过后只提交最后一次输入。
         viewModel.filter.search = "DSC_00"
         viewModel.onFilterChanged()
-        #expect(await waitUntilAsync { stub.fetchCalls.count == 2 })
+        await viewModel.debounceTask?.value
+        await viewModel.fetchTask?.value
+        #expect(stub.fetchCalls.count == 2)
         let call = stub.fetchCalls[1]
         func findRule(_ field: String, in conditions: [FilterCondition]) -> FilterRule? {
             for condition in conditions {
@@ -457,7 +446,7 @@ struct LibraryViewModelTests {
         #expect(findRule("filename", in: call.criteria.conditions)?.value == .string("DSC_00"))
     }
 
-    // criteriaKey 变更 → 页码归零（TS useEffect setPage(0)）。
+    // 查询条件变更 → 页码归零（TS useEffect setPage(0)）。
     @Test func criteriaChangeResetsPageToZero() async {
         let (viewModel, stub) = makeStubVM()
         stub.total = 250
@@ -465,13 +454,15 @@ struct LibraryViewModelTests {
         await viewModel.load()
 
         viewModel.nextPage()
-        #expect(await waitUntilAsync { viewModel.page == 1 })
+        await viewModel.fetchTask?.value
+        #expect(viewModel.page == 1)
 
         viewModel.filter.label = "Red"
         viewModel.onFilterChanged()
         // commitFilter 同步归零页码；再等新首页取数落定校验 offset。
         #expect(viewModel.page == 0)
-        #expect(await waitUntilAsync { stub.fetchCalls.last?.offset == 0 })
+        await viewModel.fetchTask?.value
+        #expect(stub.fetchCalls.last?.offset == 0)
     }
 
     // 会话筛选：sessionFilter 生效（传 sessionId 且页码归零）。
@@ -484,7 +475,8 @@ struct LibraryViewModelTests {
         viewModel.sessionFilter = "s2"
         viewModel.onSessionFilterChanged()
         #expect(viewModel.page == 0)
-        #expect(await waitUntilAsync { stub.fetchCalls.last?.sessionId == "s2" })
+        await viewModel.fetchTask?.value
+        #expect(stub.fetchCalls.last?.sessionId == "s2")
     }
 
     // 清除筛选：字段归零并提交。
@@ -502,17 +494,300 @@ struct LibraryViewModelTests {
         // activeFilterCount/advancedFilterCount 读草稿态：无需等提交即成立。
         #expect(viewModel.activeFilterCount == 3)
         #expect(viewModel.advancedFilterCount == 1)
-        // search 是防抖字段：等它提交，拿到「会话筛选已进入 criteriaKey」的基线。
-        #expect(await waitUntilAsync { stub.fetchCalls.count == 2 })
-        #expect(stub.fetchCalls.last?.sessionId == "s1", "会话筛选必须并入 criteriaKey")
+        // search 是防抖字段：等它提交，拿到「会话筛选已进入查询」的基线。
+        await viewModel.debounceTask?.value
+        await viewModel.fetchTask?.value
+        #expect(stub.fetchCalls.count == 2)
+        #expect(stub.fetchCalls.last?.sessionId == "s1", "会话筛选必须并入查询")
 
         viewModel.clearFilters()
         #expect(viewModel.activeFilterCount == 0)
         #expect(viewModel.filter == LibraryFilterState())
         #expect(viewModel.sessionFilter == "")
         // 清除筛选必须真的重新取数一次（而不是沿用上一条结果）。
-        #expect(await waitUntilAsync { stub.fetchCalls.count == 3 })
+        await viewModel.fetchTask?.value
+        #expect(stub.fetchCalls.count == 3)
         #expect(stub.fetchCalls.last?.sessionId == nil)
+    }
+
+    @Test func firstPageIsUsableBeforeSupportArrives() async throws {
+        let (vm, stub) = makeStubVM()
+        let gate = AsyncGate()
+        stub.sessionsGate = gate
+        defer { gate.release() }
+        stub.total = 120
+        stub.photos = [StubLibraryProvider.photo("first")]
+        let loading = Task { await vm.load() }
+        try #require(await waitUntilAsync(interval: 0.001) { gate.waitingCount == 1 })
+        #expect(vm.phase == .loaded)
+        #expect(vm.photos.first?.photoId == "first")
+        vm.nextPage()
+        await vm.fetchTask?.value
+        gate.release()
+        await loading.value
+        #expect(vm.page == 1)
+        #expect(stub.fetchCalls.map(\.offset) == [0, 60])
+    }
+
+    @Test func olderLoadCannotReplaceSessionsOrRestartSupportQueries() async throws {
+        let (vm, stub) = makeStubVM()
+        let gate = AsyncGate()
+        stub.sessionsGate = gate
+        defer { gate.release() }
+        stub.sessions = [StubLibraryProvider.session("old")]
+        let old = Task { await vm.load() }
+        try #require(await waitUntilAsync(interval: 0.001) { gate.waitingCount == 1 })
+        stub.sessions = [StubLibraryProvider.session("new")]
+        await vm.load()
+        gate.release()
+        await old.value
+        #expect(vm.sessions.map(\.id) == ["new"])
+        #expect(stub.orphanCalls == 1)
+        #expect(stub.volumeCalls == 1)
+    }
+
+    @Test func cancelledInitialLoadResumesOnlySupportOnReturn() async throws {
+        let (vm, stub) = makeStubVM()
+        let gate = AsyncGate()
+        stub.sessionsGate = gate
+        defer { gate.release() }
+        stub.sessions = [StubLibraryProvider.session("s")]
+        let loading = Task { await vm.loadIfNeeded() }
+        try #require(await waitUntilAsync(interval: 0.001) { gate.waitingCount == 1 })
+        loading.cancel()
+        gate.release()
+        await loading.value
+        #expect(vm.sessions.isEmpty)
+        #expect(stub.orphanCalls == 0)
+        await vm.loadIfNeeded()
+        await vm.loadIfNeeded()
+        #expect(vm.sessions.map(\.id) == ["s"])
+        #expect(stub.fetchCalls.count == 1)
+        #expect(stub.orphanCalls == 1)
+    }
+
+    @Test func lateOrphanReadCannotUndoResolutionOrBlockVolumes() async throws {
+        let (vm, stub) = makeStubVM()
+        let orphan = b6bOrphan()
+        stub.orphans = [orphan]
+        let gate = AsyncGate()
+        stub.nextOrphanGate = gate
+        defer { gate.release() }
+        let old = Task { await vm.reloadSupport() }
+        try #require(await waitUntilAsync(interval: 0.001) { gate.waitingCount == 1 })
+        await vm.resolveOrphan(orphan, action: .keep, confirmed: true)
+        gate.release()
+        await old.value
+        #expect(stub.metadataInputs.count == 1)
+        #expect(vm.metadataOrphans.isEmpty)
+        #expect(stub.volumeCalls == 1)
+    }
+
+    @Test func obsoleteSupportFailureDoesNotShowOrStartMoreRequests() async throws {
+        let (vm, stub) = makeStubVM()
+        let gate = AsyncGate()
+        defer { gate.release() }
+        stub.nextAlbumsGate = gate
+        stub.listAlbumsError = "OBSOLETE"
+        let old = Task { await vm.reloadSupport() }
+        try #require(await waitUntilAsync(interval: 0.001) { gate.waitingCount == 1 })
+        stub.listAlbumsError = nil
+        await vm.reloadSupport()
+        gate.release()
+        await old.value
+        #expect(vm.actionError == nil)
+        #expect(stub.orphanCalls == 1)
+        #expect(stub.volumeCalls == 1)
+    }
+
+    @Test func changingScopeClearsOldResultsEvenOnFailure() async {
+        let (vm, stub) = makeStubVM()
+        stub.photos = [StubLibraryProvider.photo("old")]
+        stub.total = 120
+        await vm.load()
+        await vm.refreshFacets()
+        #expect(!vm.facets.isEmpty)
+        stub.photosError = "NEW_SCOPE_FAILED"
+        vm.sessionFilter = "new"
+        vm.onSessionFilterChanged()
+        #expect(vm.photos.isEmpty && vm.total == 0 && vm.facets.isEmpty)
+        await vm.fetchTask?.value
+        #expect(vm.phase.error?.diagnostic == "NEW_SCOPE_FAILED")
+        #expect(!vm.hasNextPage)
+    }
+
+    @Test func immediateChangesCommitPendingTextOnce() async {
+        let (vm, stub) = makeStubVM(delay: .seconds(60))
+        defer { vm.debounceTask?.cancel() }
+        vm.filter.search = "DSC"
+        vm.onFilterChanged()
+        let text = vm.debounceTask
+        vm.filter.rating = "4"
+        vm.onFilterChanged()
+        #expect(text?.isCancelled == true)
+        #expect(vm.debounceTask == nil)
+        await vm.fetchTask?.value
+        #expect(stub.fetchCalls.count == 1)
+        #expect(stub.fetchCalls.last?.criteria == buildLibraryCriteria(vm.filter))
+
+        vm.selectAlbum("saved")
+        await vm.fetchTask?.value
+        vm.filter.keyword = "海边"
+        vm.onFilterChanged()
+        vm.selectAlbum(nil)
+        #expect(vm.debounceTask == nil)
+        await vm.fetchTask?.value
+        #expect(stub.fetchCalls.count == 2)
+        #expect(stub.fetchCalls.last?.criteria == buildLibraryCriteria(vm.filter))
+    }
+
+    @Test func supersededPageNeverStartsAndEquivalentFiltersDoNotRefetch() async {
+        let (vm, stub) = makeStubVM()
+        stub.total = 120
+        await vm.load()
+        vm.nextPage()
+        let queued = vm.fetchTask
+        vm.filter.rating = "4"
+        vm.onFilterChanged()
+        vm.nextPage() // 新筛选尚无 total，不能用旧结果切页。
+        await queued?.value
+        await vm.fetchTask?.value
+        vm.onFilterChanged()
+        vm.filter.search = "   "
+        vm.onFilterChanged()
+        await vm.debounceTask?.value
+        await vm.fetchTask?.value
+        #expect(stub.fetchCalls.map(\.offset) == [0, 0])
+        #expect(vm.page == 0)
+        #expect(!vm.isFetching)
+    }
+
+    @Test func eventRefreshKeepsPendingPageAndRejectsLateResults() async throws {
+        let (vm, stub) = makeStubVM()
+        stub.total = 121
+        stub.photos = [StubLibraryProvider.photo("old")]
+        await vm.load()
+        let gate = AsyncGate()
+        stub.nextPageGate = gate
+        defer { gate.release() }
+        vm.nextPage()
+        let old = vm.fetchTask
+        try #require(await waitUntilAsync(interval: 0.001) { gate.waitingCount == 1 })
+        vm.nextPage()
+        #expect(vm.fetchTask == old)
+        stub.photos = [StubLibraryProvider.photo("new")]
+        await vm.refreshOnEvent()
+        gate.release()
+        await old?.value
+        #expect(vm.page == 1)
+        #expect(stub.fetchCalls.map(\.offset) == [0, 60, 60])
+        #expect(vm.photos.map(\.photoId) == ["new"])
+        #expect(!vm.isFetching)
+    }
+
+    @Test func shrinkingResultSetMovesToLastValidPage() async {
+        let (vm, stub) = makeStubVM()
+        stub.total = 121
+        await vm.load()
+        vm.goToPage(2)
+        await vm.fetchTask?.value
+        stub.total = 120
+        await vm.refreshOnEvent()
+        #expect(stub.fetchCalls.map(\.offset) == [0, 120, 120, 60])
+        #expect(vm.page == 1)
+        stub.total = 0
+        await vm.refreshOnEvent()
+        #expect(vm.page == 0)
+        #expect(stub.fetchCalls.count == 5)
+    }
+
+    @Test func facetsUseCommittedQueryAndIgnoreAlbumAndLateResponses() async throws {
+        let (vm, stub) = makeStubVM()
+        vm.filter.recentDays = "7"
+        vm.sessionFilter = "s1"
+        vm.onSessionFilterChanged()
+        await vm.fetchTask?.value
+        let gate = AsyncGate()
+        stub.nextFacetGate = gate
+        defer { gate.release() }
+        let pending = Task { await vm.refreshFacets() }
+        try #require(await waitUntilAsync(interval: 0.001) { gate.waitingCount == 1 })
+        #expect(stub.facetCalls.first?.criteria == stub.fetchCalls.first?.criteria)
+        #expect(stub.facetCalls.first?.sessionId == "s1")
+
+        vm.selectAlbum("a")
+        await vm.fetchTask?.value
+        vm.filter.rating = "5"
+        vm.onFilterChanged()
+        await vm.fetchTask?.value
+        await vm.refreshFacets()
+        gate.release()
+        await pending.value
+        #expect(stub.facetCalls.count == 1)
+        #expect(stub.albumCalls == 1)
+        #expect(vm.facets.isEmpty)
+        vm.sessionFilter = "s2"
+        vm.onSessionFilterChanged(folderRoot: nil)
+        await vm.fetchTask?.value
+        #expect(vm.selectedAlbumId == nil)
+        #expect(stub.fetchCalls.last?.sessionId == "s2")
+        #expect(stub.fetchCalls.last?.criteria == vm.committedCriteria)
+    }
+
+    @Test func emptyScopedResultsCanAlwaysBeCleared() async {
+        let (vm, stub) = makeStubVM()
+        await vm.load()
+        #expect(!vm.hasActiveFilters)
+        vm.sessionFilter = "s"
+        #expect(vm.hasActiveFilters)
+        vm.sessionFilter = ""
+        vm.filter.scene = "海滩"
+        #expect(vm.hasActiveFilters)
+        vm.filter.scene = ""
+        vm.filter.personFacet = "张三"
+        #expect(vm.hasActiveFilters)
+        vm.onFilterChanged()
+        await vm.fetchTask?.value
+        vm.filter.person = "张"
+        vm.onFilterChanged()
+        await vm.debounceTask?.value
+        await vm.fetchTask?.value
+        #expect(vm.filter.personFacet.isEmpty)
+        #expect(stub.fetchCalls.last?.criteria == buildLibraryCriteria(vm.filter))
+        vm.clearFilters()
+        await vm.fetchTask?.value
+        vm.selectAlbum("empty")
+        await vm.fetchTask?.value
+        #expect(vm.hasActiveFilters)
+        let before = stub.fetchCalls.count
+        vm.clearFilters()
+        await vm.fetchTask?.value
+        #expect(!vm.hasActiveFilters)
+        #expect(stub.fetchCalls.count == before + 1)
+    }
+
+    @Test func successfulFilterRecoversFromFirstPageFailure() async {
+        let (vm, stub) = makeStubVM()
+        stub.photosError = "FIRST_FAILED"
+        await vm.load()
+        #expect(vm.phase.error != nil)
+        stub.photosError = nil
+        stub.photos = [StubLibraryProvider.photo("p")]
+        stub.total = 1
+        vm.filter.rating = "4"
+        vm.onFilterChanged()
+        await vm.fetchTask?.value
+        #expect(vm.phase == .loaded)
+        #expect(vm.photos.map(\.photoId) == ["p"])
+    }
+
+    @Test func supportFailureRemainsVisibleAfterPhotoAndFacetSuccess() async {
+        let (vm, stub) = makeStubVM()
+        stub.listAlbumsError = "ALBUM_FAILED"
+        await vm.load()
+        await vm.refreshFacets()
+        #expect(vm.phase == .loaded)
+        #expect(vm.actionError?.diagnostic == "ALBUM_FAILED")
     }
 
     // ── 错误态 ──
@@ -540,7 +815,8 @@ struct LibraryViewModelTests {
 
         stub.photosError = "PAGE_FAILED"
         viewModel.nextPage()
-        #expect(await waitUntilAsync { viewModel.actionError != nil })
+        await viewModel.fetchTask?.value
+        #expect(viewModel.actionError != nil)
         #expect(viewModel.phase == .loaded)
         // P3：非错误码/未映射码不得直显 —— 界面回退通用文案，原始诊断只进诊断位。
         let error = viewModel.actionError
@@ -597,27 +873,31 @@ struct LibraryViewModelTests {
 
     // ── 跨页刷新：库级/元数据写成功后必须广播领域变更（review §4.7）──
 
-    @Test func successfulMutationsPublishDomainChanges() async throws {
-        let (viewModel, _) = makeStubVM()
-        let received = NotificationRecorder<(domain: GatherChangeDomain, origin: String?)>()
-        let token = NotificationCenter.default.addObserver(
+    private var candidate: AssetLinkCandidateData {
+        AssetLinkCandidateData(
+            id: "c1", leftFileId: "f1", rightFileId: "f2",
+            leftPath: "/x/a.NEF", rightPath: "/x/a.JPG",
+            confidence: 0.9, status: .pending, evidence: [:])
+    }
+
+    private func observeLibraryChanges(_ received: NotificationRecorder<GatherApplicationChange>) -> NSObjectProtocol {
+        // 其他并行套件也会广播相同领域，按发布者过滤。
+        let origin = LibraryViewModel.changeOrigin
+        return NotificationCenter.default.addObserver(
             forName: GatherEventCenter.domainChanged, object: nil, queue: nil
         ) { notification in
-            // R7 P0-2：domainChanged 是进程级通知，并行套件（挑片/人物/相似度写回）
-            // 也会发同一条通知。只收本发布者的 origin，避免把别人的事件算进
-            // 「恰好四条」与「origin 必须一致」两个断言。
-            guard let change = notification.object as? GatherApplicationChange,
-                  change.origin == LibraryViewModel.changeOrigin else { return }
-            received.append((change.domain, change.origin))
+            guard let change = notification.object as? GatherApplicationChange, change.origin == origin else { return }
+            received.append(change)
         }
+    }
+
+    @Test func successfulMutationsPublishDomainChanges() async throws {
+        let (viewModel, _) = makeStubVM()
+        let received = NotificationRecorder<GatherApplicationChange>()
+        let token = observeLibraryChanges(received)
         defer { NotificationCenter.default.removeObserver(token) }
 
         await viewModel.deleteAlbum(id: "album-1", confirmed: true)
-        let candidate = AssetLinkCandidateData(
-            id: "c1", leftFileId: "f1", rightFileId: "f2",
-            leftPath: "/x/a.NEF", rightPath: "/x/a.JPG",
-            confidence: 0.9, status: .pending, evidence: [:]
-        )
         await viewModel.updateCandidate(candidate, accept: true, confirmed: true)
         await viewModel.relinkVolume(root: "/Volumes/A", newRoot: "/Users/me/A", confirmed: true)
         let orphan = MetadataOrphan(
@@ -634,23 +914,68 @@ struct LibraryViewModelTests {
 
     @Test func failedMutationsPublishNothing() async {
         let (viewModel, stub) = makeStubVM()
-        stub.listAlbumsError = "ALBUM_FAILED"
-        // 与上一个用例同理：只统计本发布者的事件；并行套件的 domainChanged
-        // 不得被误判成「失败也广播」。
+        stub.deleteAlbumError = "DELETE_FAILED"
         let received = NotificationRecorder<GatherApplicationChange>()
-        let token = NotificationCenter.default.addObserver(
-            forName: GatherEventCenter.domainChanged, object: nil, queue: nil
-        ) { notification in
-            guard let change = notification.object as? GatherApplicationChange,
-                  change.origin == LibraryViewModel.changeOrigin else { return }
-            received.append(change)
-        }
+        let token = observeLibraryChanges(received)
         defer { NotificationCenter.default.removeObserver(token) }
 
         await viewModel.deleteAlbum(id: "album-1", confirmed: true)
 
         #expect(received.count == 0, "写失败不得广播（否则常驻页会白刷一轮）")
-        #expect(viewModel.actionError != nil)
+        #expect(viewModel.actionError?.diagnostic == "DELETE_FAILED")
+    }
+
+    @Test func followUpReadFailuresPreserveChangesAndRefreshPhotos() async {
+        let (vm, stub) = makeStubVM()
+        let received = NotificationRecorder<GatherApplicationChange>()
+        let token = observeLibraryChanges(received)
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        stub.listAlbumsError = "ALBUM_FAILED"
+        await vm.createAlbum(name: "a")
+        #expect(received.count == 1)
+        #expect(vm.actionError?.diagnostic == "ALBUM_FAILED")
+        vm.selectAlbum("a")
+        await vm.fetchTask?.value
+        await vm.updateSelectedAlbum()
+        #expect(stub.albumCalls == 2)
+        #expect(vm.actionError?.diagnostic == "ALBUM_FAILED")
+        await vm.deleteAlbum(id: "a", confirmed: true)
+        #expect(vm.selectedAlbumId == nil)
+        #expect(stub.fetchCalls.count == 1)
+        #expect(vm.actionError?.diagnostic == "ALBUM_FAILED")
+
+        stub.listCandidatesError = "CANDIDATES_FAILED"
+        await vm.updateCandidate(candidate, accept: true, confirmed: true)
+        #expect(stub.volumeCalls == 1)
+        #expect(stub.fetchCalls.count == 2)
+        #expect(vm.actionError?.diagnostic == "CANDIDATES_FAILED")
+        stub.listVolumesError = "VOLUMES_FAILED"
+        await vm.relinkVolume(root: "/old", newRoot: "/new", confirmed: true)
+        #expect(stub.fetchCalls.count == 3)
+        #expect(vm.lastRelink?.newRoot == "/new")
+        #expect(vm.actionError?.diagnostic == "VOLUMES_FAILED")
+        #expect(received.values.map(\.domain) == Array(repeating: .library, count: 5))
+    }
+
+    @Test func successfulWritePublishesBeforeReadAndDiscardsLateAlbumList() async throws {
+        let (vm, stub) = makeStubVM()
+        let received = NotificationRecorder<GatherApplicationChange>()
+        let token = observeLibraryChanges(received)
+        defer { NotificationCenter.default.removeObserver(token) }
+        let gate = AsyncGate()
+        defer { gate.release() }
+        stub.nextAlbumsGate = gate
+        let write = Task { await vm.createAlbum(name: "initial") }
+        try #require(await waitUntilAsync(interval: 0.001) { gate.waitingCount == 1 })
+        #expect(received.count == 1)
+        _ = try await stub.createAlbum(name: "later", criteria: buildLibraryCriteria(vm.filter))
+        await vm.reloadSupport()
+        gate.release()
+        await write.value
+        #expect(vm.albums.map(\.name) == ["initial", "later"])
+        #expect(stub.volumeCalls == 1)
+        #expect(received.count == 1)
     }
 
     // ── 真实服务集成 ──
@@ -673,14 +998,16 @@ struct LibraryViewModelTests {
         // rating ≥ 4 → p1（Red）、p3。
         viewModel.filter.rating = "4"
         viewModel.onFilterChanged()
-        #expect(await waitUntilAsync { viewModel.total == 2 })
+        await viewModel.fetchTask?.value
+        #expect(viewModel.total == 2)
         #expect(Set(viewModel.photos.map(\.photoId)) == Set(["p1", "p3"]))
         #expect(viewModel.photos.first { $0.photoId == "p1" }?.label == "Red")
 
         // 会话筛选：仅 s1 → p1。
         viewModel.sessionFilter = "s1"
         viewModel.onSessionFilterChanged()
-        #expect(await waitUntilAsync { viewModel.total == 1 })
+        await viewModel.fetchTask?.value
+        #expect(viewModel.total == 1)
         #expect(viewModel.photos.map(\.photoId) == ["p1"])
         #expect(viewModel.photos[0].sessionName == "甲")
     }
@@ -698,14 +1025,16 @@ struct LibraryViewModelTests {
 
         viewModel.filter.status = "missing"
         viewModel.onFilterChanged()
-        #expect(await waitUntilAsync { viewModel.total == 1 })
+        await viewModel.fetchTask?.value
+        #expect(viewModel.total == 1)
         #expect(viewModel.photos.map(\.photoId) == ["p1"])
 
         viewModel.filter.status = ""
         viewModel.filter.keyword = "旅行"
         viewModel.onFilterChanged()
-        // total 上一段已是 1，无法作为落定信号：等关键词投影本身出现。
-        #expect(await waitUntilAsync { viewModel.photos.first?.keywords == ["旅行", "风景"] })
+        await viewModel.debounceTask?.value
+        await viewModel.fetchTask?.value
+        #expect(viewModel.photos.map(\.photoId) == ["p1"])
         #expect(viewModel.total == 1)
         #expect(viewModel.photos.first?.keywords == ["旅行", "风景"])
     }
@@ -852,6 +1181,20 @@ struct LibraryViewModelTests {
 
     // MARK: - 物理文件夹树：directory 筛选（Wave5 batch4 / task-18，F1）
 
+    @Test func rootDirectoryPrefixDoesNotAddASecondSlash() async {
+        let (vm, stub) = makeStubVM()
+        vm.toggleDirectoryFilter("/")
+        await vm.fetchTask?.value
+        #expect(vm.filter.directory == "/")
+        vm.filter.directory = "/photos/"
+        vm.sessionFilter = "root"
+        vm.onSessionFilterChanged(folderRoot: "/")
+        await vm.fetchTask?.value
+        #expect(vm.filter.directory == "/photos/")
+        #expect(stub.fetchCalls.last?.criteria == buildLibraryCriteria(vm.filter))
+        #expect(DirectoryFilterRule.breadcrumb(root: "/", filterPrefix: "/photos/") == "photos")
+    }
+
     @Test func directoryFilterToggleSetsAndClearsPrefix() async {
         let (viewModel, stub) = makeStubVM()
         stub.total = 1
@@ -864,7 +1207,8 @@ struct LibraryViewModelTests {
                 "目录筛选前缀必须补尾斜杠，避免 /tmp/gather-album2 误命中")
         #expect(viewModel.selectedDirectoryPath == "/tmp/gather-album")
         #expect(viewModel.page == 0)
-        #expect(await waitUntilAsync { stub.fetchCalls.count == 2 })
+        await viewModel.fetchTask?.value
+        #expect(stub.fetchCalls.count == 2)
         let rules = stub.fetchCalls[1].criteria.conditions.compactMap {
             condition -> FilterRule? in
             if case .rule(let rule) = condition { return rule }
@@ -878,7 +1222,8 @@ struct LibraryViewModelTests {
         viewModel.toggleDirectoryFilter("/tmp/gather-album/")
         #expect(viewModel.filter.directory == "")
         #expect(viewModel.selectedDirectoryPath == nil)
-        #expect(await waitUntilAsync { stub.fetchCalls.count == 3 })
+        await viewModel.fetchTask?.value
+        #expect(stub.fetchCalls.count == 3)
         let clearedRules = stub.fetchCalls[2].criteria.conditions.compactMap {
             condition -> FilterRule? in
             if case .rule(let rule) = condition { return rule }
@@ -895,9 +1240,11 @@ struct LibraryViewModelTests {
 
         viewModel.filter.rating = "4"
         viewModel.onFilterChanged()
-        #expect(await waitUntilAsync { stub.fetchCalls.count == 2 })
+        await viewModel.fetchTask?.value
+        #expect(stub.fetchCalls.count == 2)
         viewModel.toggleDirectoryFilter("/tmp/gather-album")
-        #expect(await waitUntilAsync { stub.fetchCalls.count == 3 })
+        await viewModel.fetchTask?.value
+        #expect(stub.fetchCalls.count == 3)
 
         let criteria = stub.fetchCalls[2].criteria
         #expect(criteria.logic == .and)
@@ -932,7 +1279,8 @@ struct LibraryViewModelTests {
         viewModel.onSessionFilterChanged(folderRoot: "/tmp/gather-ws-b")
         #expect(viewModel.filter.directory == "",
                 "切到别的工作区后旧根目录前缀必须清掉，否则结果是 0 张")
-        #expect(await waitUntilAsync { stub.fetchCalls.last?.sessionId == "s2" })
+        await viewModel.fetchTask?.value
+        #expect(stub.fetchCalls.last?.sessionId == "s2")
         let rules = stub.fetchCalls.last?.criteria.conditions.compactMap {
             condition -> FilterRule? in
             if case .rule(let rule) = condition { return rule }

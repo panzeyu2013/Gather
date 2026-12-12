@@ -50,7 +50,7 @@ struct PhotoFileTypesTests {
         #expect(PhotoFileTypes.bitmapExtensions.isDisjoint(with: PhotoFileTypes.renderedExtensions))
     }
 
-    @Test func sortedRawExtensionsIsStableAndFeedsSQL() {
+    @Test func sortedRawExtensionsIsStable() {
         #expect(PhotoFileTypes.sortedRawExtensions == Self.legacyRawExtensions.sorted())
         #expect(PhotoFileTypes.sortedRawExtensions == PhotoFileTypes.rawExtensions.sorted())
         // PhotoRepo 的排序别名必须与 Protocol 的排序结果完全一致（SQL 文本稳定）。

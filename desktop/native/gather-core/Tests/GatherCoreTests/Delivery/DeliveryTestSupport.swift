@@ -1,11 +1,9 @@
 // desktop/native/gather-core/Tests/GatherCoreTests/Delivery/DeliveryTestSupport.swift
-// WP2b 新增测试的共享夹具：内存 SchemaCurrent + 可观测的文件端口。
-//
-// 只被 Tests/GatherCoreTests/Delivery 下的测试使用；不复用 DeliveryCoordinatorTests
-// 的私有 fixtures，避免测试之间互相耦合。
+// 交付存储、协调器和文件阶段测试共用的夹具。
 
 import Foundation
 import Testing
+import GatherTestSupport
 @testable import GatherDelivery
 @testable import GatherPersistence
 @testable import GatherProtocol
@@ -19,15 +17,14 @@ enum DeliveryTestSupport {
     static let backupPath = "/v/IMG_1.xmp.gather-backup-test"
 
     static func makeDB() throws -> DBConnection {
-        let db = try DBConnection(path: ":memory:")
-        try db.exec(SchemaCurrent.createSQL)
-        try insertSession(db, sessionId)
-        try insertSession(db, otherSessionId)
-        try insertPhoto(db, photoId, sessionId: sessionId)
+        let db = try makeVersionedTestDB()
+        try insertAckedSession(db, sessionId)
+        try insertAckedSession(db, otherSessionId)
+        try insertPhoto(db, id: photoId, sessionId: sessionId)
         return db
     }
 
-    static func insertSession(_ db: DBConnection, _ id: String) throws {
+    static func insertAckedSession(_ db: DBConnection, _ id: String) throws {
         _ = try db.prepare("""
             INSERT INTO sessions (id, name, status, reload_acked_at, created_at, updated_at)
             VALUES (?, '', 'draft', '2026-01-01T00:00:00.000Z',
@@ -35,17 +32,25 @@ enum DeliveryTestSupport {
             """).run([.text(id)])
     }
 
-    static func insertPhoto(
-        _ db: DBConnection,
-        _ id: String,
-        sessionId: String
-    ) throws {
-        _ = try db.prepare("""
-            INSERT INTO photos (id, session_id, filepath, filename, created_at, updated_at)
-            VALUES (?, ?, ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
-            """).run([
-                .text(id), .text(sessionId), .text("/photos/" + id + ".jpg"), .text(id + ".jpg"),
-            ])
+    static func insertPhoto(_ db: DBConnection, id: String, sessionId: String) throws {
+        try GatherTestSupport.insertPhoto(db, id: id, sessionId: sessionId, filepath: "/photos/\(id).jpg")
+    }
+
+    static func tableSQL(_ db: DBConnection, _ table: String) throws -> String? {
+        try db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+            .get([.text(table)])?[0].textValue
+    }
+
+    /// 提取 CHECK (column IN ('a','b',...)) 的允许值，用于校验 Swift 枚举。
+    static func checkValues(_ sql: String, column: String) throws -> Set<String> {
+        let marker = column + " IN ("
+        let range = try #require(sql.range(of: marker), "缺少 CHECK 约束 \(column)")
+        let rest = sql[range.upperBound...]
+        let end = try #require(rest.firstIndex(of: ")"), "CHECK 约束未闭合 \(column)")
+        return Set(rest[..<end].split(separator: ",").map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "'"))
+        })
     }
 
     /// 建一条 synced 交付（可选关联本会话与 culling item）。
@@ -113,26 +118,4 @@ enum DeliveryTestSupportError: Error {
 
 enum DeliveryTestFileError: Error, Equatable {
     case missingBackup(String)
-}
-
-/// 并发探针：统计同时进入文件阶段的最大并发数（验证 XMPFileLock 串行化）。
-final class DeliveryTestConcurrencyProbe: @unchecked Sendable {
-    private let lock = NSLock()
-    private var active = 0
-    private var maxActive = 0
-
-    func begin() {
-        lock.withLock {
-            active += 1
-            maxActive = max(maxActive, active)
-        }
-    }
-
-    func end() {
-        lock.withLock { active -= 1 }
-    }
-
-    var maximum: Int {
-        lock.withLock { maxActive }
-    }
 }

@@ -64,7 +64,7 @@ public enum FileHasher {
         hasher.update(data: data)
         return hexString(hasher.finalize())
         #else
-        return hexString(SHA256.hash(data: data))
+        return hexString(SHA256.hash(data))
         #endif
     }
 

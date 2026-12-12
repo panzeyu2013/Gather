@@ -1,6 +1,5 @@
 // desktop/native/gather-app/Sources/GatherUI/Culling/CullingViewModel+Load.swift
-// Cut 4 / 4c-2a：整页加载 / 快照刷新 / 组合筛选（原 CullingView.swift 671-1037 行）。
-// 纯搬移：方法是原实现逐字复制，只有 `private` -> internal（跨文件调用）。
+// 整页加载、快照刷新与筛选。所有原始窗口通过 displayPage 同步到界面。
 import Foundation
 import GatherProtocol
 
@@ -37,10 +36,8 @@ extension CullingViewModel {
     ///（500）。读取方据此保证栈顶在窗口内（服务端还会补栈顶，见 CullingService.getHistory）。
     nonisolated private static let historyWindow = 500
 
-    func refreshSilently(forcePage: Bool = false) {
-        refreshTask?.cancel()
-        guard page != nil else { return }
-        let version = pageVersion
+    func startSilentRefresh(forcePage: Bool) {
+        let version = loadGeneration
         conflictRefreshGeneration &+= 1
         let conflictGeneration = conflictRefreshGeneration
         let api = cullingAPI
@@ -56,7 +53,7 @@ extension CullingViewModel {
         let needsPage = forcePage || filters?.hasAnyFilter == true || pageOrderDependsOnDecision
         // 保留已加载范围：静默刷新不得把多页翻页折叠成首页（会导致当前照片跨页丢失、
         // 选择变为“不可见”，进而让 P/X 误伤当前照片）。
-        let loaded = page?.assets.count ?? 0
+        let loaded = unfilteredPage?.assets.count ?? 0
         let limit = needsPage
             ? Self.silentRefreshPageLimit(pageLimit: pageLimit, loadedCount: loaded)
             : nil
@@ -73,39 +70,22 @@ extension CullingViewModel {
                 limit: limit,
                 windowStart: windowStart
             )
-            let cancelled = Task.isCancelled
             await MainActor.run {
-                guard !cancelled else { return }
+                guard !Task.isCancelled, !self.isShutdown else { return }
                 self.applySnapshot(snapshot, version: version, conflictGeneration: conflictGeneration)
             }
         }
     }
 
     private func applySnapshot(_ snapshot: RefreshSnapshot, version: Int, conflictGeneration: Int) {
-        guard !isShutdown else { return }
+        // 续页只使旧窗口失效。工作区冲突有独立的更新顺序，切换人物与导航组只改投影。
         let hasLatestConflicts = conflictGeneration == conflictRefreshGeneration
-        if hasLatestConflicts, let conflicts = snapshot.conflicts { self.conflicts = conflicts }
         let conflictError = hasLatestConflicts ? snapshot.conflictError : nil
-        // These are session-wide. A grid append does not invalidate them.
-        if let conflictError { lastSyncError = conflictError }
-        guard version == pageVersion else { return }
         lastSyncError = snapshot.auxError ?? snapshot.pageError ?? conflictError
-        if let page = snapshot.page {
+        if let page = snapshot.page, version == loadGeneration {
             if page.startRepresentativeId == nil { gridWindowStartPhotoId = nil }
-            let ids = Set(page.assets.map(\.photo.id))
-            loadedPhotoIds = ids
-            // P0 / A1：不再按"当前页"裁剪选择集——跨页选择必须保留到提交时；
-            // 提交端按 10k 分块写完整选择集（batchUpdate），或走服务端 updateSelection。
-            // 内容版本：网格布局缓存/在途 conflicts 守卫都据此判断“页已变”。
-            pageVersion += 1
-            self.page = page
+            displayPage(page)
             logQualityFailures(page)
-            if let current = currentPhotoId, !page.assets.contains(where: { $0.photo.id == current }) {
-                currentPhotoId = page.assets.first?.photo.id
-            }
-            if currentPhotoId == nil {
-                currentPhotoId = page.assets.first?.photo.id
-            }
             errorMessage = nil
         }
         if let summary = snapshot.summary { self.summary = summary }
@@ -116,6 +96,10 @@ extension CullingViewModel {
         if let syncStatus = snapshot.syncStatus { applySyncStatus(syncStatus) }
         if snapshot.reloadAckResolved { reloadAcked = snapshot.reloadAckedAt != nil }
         if let history = snapshot.history { self.history = history }
+        if hasLatestConflicts, let conflicts = snapshot.conflicts {
+            conflictsTask?.cancel()
+            self.conflicts = conflicts
+        }
     }
 
     nonisolated private static func fetchSnapshot(
@@ -200,6 +184,7 @@ extension CullingViewModel {
     ///   照片只能把首页请求放大到覆盖它的整页（见 CullingPageContinuation）；
     ///   后续 loadMore 仍按 pageLimit 走。
     func loadPage(reset: Bool, initialLimit: Int? = nil, preserveWindowStart: Bool = false) async {
+        guard !isShutdown else { return }
         guard !sessionId.isEmpty else {
             // 无会话 = 清空页；pageVersion 同样要前进（审计：这是唯一没有显式
             // bump 的 page 赋值路径），保证 currentAsset 索引与在途守卫一起失效。
@@ -211,14 +196,19 @@ extension CullingViewModel {
         }
         loadGeneration &+= 1
         let generation = loadGeneration
-        if reset { loadMoreFailed = false }
+        if reset {
+            refreshTask?.cancel()
+            conflictsTask?.cancel()
+            loadMoreFailed = false
+        }
         isLoading = true
+        var receivedPage = false
         defer {
             if generation == loadGeneration { isLoading = false }
         }
         do {
             let scope = currentAPIScope
-            let cursor = reset ? nil : page?.nextCursor
+            let cursor = reset ? nil : unfilteredPage?.nextCursor
             let query = try CullingPageQuery(
                 sessionId: sessionId,
                 scope: scope,
@@ -230,33 +220,37 @@ extension CullingViewModel {
                 limit: reset ? (initialLimit ?? pageLimit) : pageLimit,
                 startAtPhotoId: reset && preserveWindowStart ? gridWindowStartPhotoId : nil
             )
+            try Task.checkCancellation()
             let nextPage = try await Self.fetchPage(cullingAPI, query: query)
             guard generation == loadGeneration else { return }
-            let newIds = Set(nextPage.assets.map { $0.photo.id })
-            pageVersion += 1
-            if reset || page == nil {
-                // P0 / A1：整页刷新不再丢弃"不在当前页"的选择。筛选/scope/排序变化
-                // 都有显式 removeAll；这里保留跨页选择，提交时再按可见性收窄。
-                loadedPhotoIds = newIds
+            try Task.checkCancellation()
+            receivedPage = true
+            if reset || unfilteredPage == nil {
+                displayedQuery = (filterState, scopeMode, sortMode, selectedSimilarityGroupId)
                 if nextPage.startRepresentativeId == nil { gridWindowStartPhotoId = nil }
-                page = nextPage
-                // 页集合整体换掉：宿主侧预取记录随之失效，新邻张才能重新预热。
+                displayPage(nextPage)
                 hostPreloadedPaths.removeAll(keepingCapacity: true)
-                if let current = currentPhotoId, !newIds.contains(current) {
-                    currentPhotoId = nextPage.assets.first?.photo.id
+            } else if var base = unfilteredPage {
+                // 同一张照片在两次请求间改了排序键时可能再次出现。页内 id 必须唯一，
+                // 否则网格焦点、范围选择、批量写入快照都会出现歧义。
+                let existing = projectionBase == nil ? loadedPhotoIds : Set(base.assets.lazy.map(\.photo.id))
+                var newIds = Set<String>()
+                let additional = nextPage.assets.filter {
+                    !existing.contains($0.photo.id) && newIds.insert($0.photo.id).inserted
                 }
-                if currentPhotoId == nil {
-                    currentPhotoId = nextPage.assets.first?.photo.id
+                base.assets.append(contentsOf: additional)
+                base.total = nextPage.total
+                base.nextCursor = nextPage.nextCursor == cursor ? nil : nextPage.nextCursor
+                if isClientProjectionActive {
+                    displayPage(base)
+                } else {
+                    page = base
+                    pageVersion &+= 1
+                    loadedPhotoIds.formUnion(newIds)
                 }
-            } else if let oldPage = page {
-                page = CullingPage(
-                    assets: oldPage.assets + nextPage.assets,
-                    total: nextPage.total,
-                    nextCursor: nextPage.nextCursor
-                )
-                loadedPhotoIds.formUnion(newIds)
             }
-            // 翻页只追加页数据；session-wide 辅助数据不随页变化，
+            logQualityFailures(nextPage)
+            // 翻页只追加页数据；summary/groups/sync/history 不随页变化，
             // 避免 20k 会话每 loadMore 都做 O(session) 查询。
             if reset {
                 let fetchedSummary = try await cullingAPI.summary(sessionId)
@@ -267,7 +261,9 @@ extension CullingViewModel {
                 // 相似度分组只在相似度范围需要；默认网格/翻页不拉全量 groups。
                 if scopeMode == .similarityGroup, similarityGroups.isEmpty {
                     do {
-                        similarityGroups = try await cullingAPI.groups(sessionId)
+                        let groups = try await cullingAPI.groups(sessionId)
+                        guard generation == loadGeneration else { return }
+                        similarityGroups = groups
                     } catch {
                         guard generation == loadGeneration else { return }
                         similarityGroups = []
@@ -301,17 +297,26 @@ extension CullingViewModel {
                     history = []
                     lastSyncError = CommandError(error)
                 }
-                refreshConflictsAfterReset()
+                loadConflicts()
             }
-            logQualityFailures(nextPage)
             loadMoreFailed = false
             errorMessage = nil
-            flushDeferredDomainRefresh()
         } catch {
             guard generation == loadGeneration else { return }
-            // 续页失败要留重试入口：sentinel 已出现不会再 onAppear。
-            if !reset { loadMoreFailed = true }
-            errorMessage = CommandError(error)
+            let cancelled = Task.isCancelled || error is CancellationError
+            // 续页取消不标记为失败，真实错误由网格展示重试入口。
+            if !reset {
+                if !cancelled { loadMoreFailed = true }
+            } else if !receivedPage, let displayedQuery, page != nil {
+                // 只回滚还没落页的请求。摘要等辅助查询失败不能撤销已经展示的新页。
+                clearSelection()
+                filterState = displayedQuery.filters
+                scopeMode = displayedQuery.scope
+                sortMode = displayedQuery.sort
+                selectedSimilarityGroupId = displayedQuery.group
+                notice = nil
+            }
+            if !cancelled { errorMessage = CommandError(error) }
         }
         // P0-4：加载结束（isLoading 必须**先**显式复位，flush 里的 performCommit
         // 才会真正执行）后补执行加载期间排队的那一拍。generation 被更新的加载
@@ -319,21 +324,24 @@ extension CullingViewModel {
         if generation == loadGeneration {
             isLoading = false
             await flushPendingCommit()
+            // 领域事件在加载期间只登记。isLoading 复位后才可消费。
+            flushDeferredDomainRefresh()
         }
     }
 
-    private func refreshConflictsAfterReset() {
+    /// 冲突属于整个工作区，续页既不重查，也不能丢弃首页尚未返回的结果。
+    private func loadConflicts() {
+        conflictsTask?.cancel()
         conflictRefreshGeneration &+= 1
         let generation = conflictRefreshGeneration
-        let metadata = metadataAPI
-        let sessionId = self.sessionId
-        Task { [weak self] in
+        conflictsTask = Task { [weak self, metadataAPI, sessionId] in
+            guard !Task.isCancelled else { return }
             do {
-                let fetched = try await metadata.conflicts(sessionId)
-                guard let self, !isShutdown, generation == conflictRefreshGeneration else { return }
+                let fetched = try await metadataAPI.conflicts(sessionId)
+                guard !Task.isCancelled, let self, generation == conflictRefreshGeneration else { return }
                 conflicts = fetched
             } catch {
-                guard let self, !isShutdown, generation == conflictRefreshGeneration else { return }
+                guard !Task.isCancelled, let self, generation == conflictRefreshGeneration else { return }
                 conflicts = []
                 lastSyncError = CommandError(error)
             }
@@ -373,25 +381,31 @@ extension CullingViewModel {
         mutate(&filterState)
         scopeMode = filterState.isActive ? .filtered : .all
         // P0：筛选变化后旧选择可能不可见；提交前必须清空。
-        selectedPhotoIds.removeAll()
+        clearSelection()
         await loadPage(reset: true)
     }
 
-    /// TS FilterControls 重置（setFilters({})）。
+    var canResetFilters: Bool { scopeMode != .all || filterState.isActive || isClientProjectionActive }
+
+    /// 只有本地条件时直接恢复原页和游标，不向服务端重取首页。
     public func resetFilters() async {
-        guard filterState.isActive || scopeMode != .all else { return }
+        guard canResetFilters else { return }
+        let needsReload = filterState.isActive || scopeMode != .all
         filterState = FilterState()
         scopeMode = .all
-        selectedPhotoIds.removeAll()
-        await loadPage(reset: true)
+        clearSelection()
+        if needsReload {
+            await loadPage(reset: true)
+        } else {
+            updateProjection()
+        }
     }
 
     public func setScope(_ scope: ScopeMode) async {
         guard scopeMode != scope else { return }
         let hadFilters = filterState.isActive
         scopeMode = scope
-        selectedPhotoIds.removeAll()
-        invalidateSelectionSnapshot()
+        clearSelection()
         // P2-4：筛选只在“按筛选”范围生效；离开该范围时清空，避免检查器
         // 仍显示 N 项筛选、空态却没有任何可清除的入口。
         if scope != .filtered, hadFilters {
@@ -434,9 +448,7 @@ extension CullingViewModel {
         guard similarityGroups.contains(where: { $0.groupId == groupId }) else { return }
         selectedSimilarityGroupId = groupId
         scopeMode = .similarityGroup
-        selectedPhotoIds.removeAll()
-        selectionAnchorId = nil
-        invalidateSelectionSnapshot()
+        clearSelection()
         await loadPage(reset: true)
     }
 }

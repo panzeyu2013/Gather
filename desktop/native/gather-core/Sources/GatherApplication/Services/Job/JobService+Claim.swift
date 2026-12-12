@@ -88,12 +88,13 @@ extension JobService {
                 continue
             }
             let used = activeRuns.values.reduce(0) { $0 + $1.weight }
-            guard used + registration.weight <= weightBudget else {
+            guard registration.weight <= weightBudget - used else {
                 lock.unlock()
                 continue
             }
             let controller = JobAbortSignal()
-            activeRuns[job.id] = ActiveRun(controller: controller, task: nil, weight: registration.weight)
+            // 分配预算与登记取消信号一次完成。claim 返回后其他线程已经可以取消该任务。
+            activeRuns[job.id] = ActiveRun(controller: controller, weight: registration.weight)
             lock.unlock()
 
             let claimed: Bool
@@ -118,27 +119,16 @@ extension JobService {
                     + "weight=\(registration.weight) lease=\(leaseOwner) duration_ms=0",
                 level: .info)
 
-            let task = Task { [weak self] in
+            Task { [weak self] in
                 guard let self else { return }
                 await self.runClaimedJob(job: job, registration: registration, controller: controller)
             }
-            lock.lock()
-            controllers[job.id] = controller
-            if var run = activeRuns[job.id] {
-                run.task = task
-                activeRuns[job.id] = run
-            } else {
-                // 执行任务已先一步收尾并移除记录：取消刚创建的任务，避免悬挂。
-                task.cancel()
-            }
-            lock.unlock()
         }
     }
 
     private func removeActiveRun(id: String) {
         lock.lock()
         activeRuns.removeValue(forKey: id)
-        controllers.removeValue(forKey: id)
         // run 已结束：清掉起点，避免同 id retry 时复用旧 duration。
         runStartedAtMs.removeValue(forKey: id)
         lock.unlock()
@@ -166,6 +156,7 @@ extension JobService {
 
         var outcome: Result<Any?, Error>
         do {
+            guard !controller.aborted else { throw JobCancelledError() }
             let value = try await registration.executor(job, context)
             context.flushProgress()
             // 成功路径也要尊重取消：用户已取消时按 cancelled 收尾，不写 succeeded。

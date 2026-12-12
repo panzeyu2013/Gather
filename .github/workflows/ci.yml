@@ -2,7 +2,8 @@ name: Native CI
 
 on:
   push:
-    branches: [main, refactor]
+    # 在独立验证分支上运行完整测试，避免借用手动发布入口或依赖可合并的 PR。
+    branches: [main, refactor, 'codex/ci/**']
     # WP6c：tag 推送触发 release job（signed/notarized universal bundle）。
     tags: ['v*']
   pull_request:
@@ -22,6 +23,10 @@ concurrency:
 
 permissions:
   contents: read
+
+env:
+  # 仅独立验证分支运行需要模型、外部样本和大容量临时库的集成测试。
+  GATHER_FULL_TESTS: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/codex/ci/') && '1' || '0' }}
 
 jobs:
   boundary:
@@ -139,36 +144,19 @@ jobs:
         run: ./scripts/test-shard.sh --self-test
       - name: Test RAM supervisor self-test
         run: python3 scripts/lib/test_ram.py --self-test
-
-  warnings:
-    name: Sources warnings
-    # 拆独立 job：check-warnings 与 swift test 的编译 flags 不同，同一 job 串跑会让
-    # SwiftPM 全量重编两遍（实测 core job 543 s 中 452 s 是构建）。独立 job 与两个
-    # 测试 job 并行，测试 job 只构建一次。.build 不缓存：2026-12-08 同 commit rerun 实测
-    # 3/3 命中主 key 后 wall 反而 321→354s（fresh checkout 让 llbuild FileInfo 的 inode/mtime
-    # 全失效，命中仍全量重编，只多花解包时间）。
-    runs-on: macos-26
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Toolchain version
-        run: |
-          SWIFT_INFO="$(swift --version)"
-          XCODE_INFO="$(xcodebuild -version 2>/dev/null || true)"
-          printf '%s\n' "$SWIFT_INFO" "$XCODE_INFO"
-      - name: Core warnings
-        run: ./scripts/check-warnings.sh core
-      - name: App warnings
-        run: ./scripts/check-warnings.sh app
+      - name: Test runner batches, logs and cleanup
+        run: ./scripts/validation/test-runner.py
 
   gather-core:
     name: gather-core tests
-    # run-swift-tests.sh mounts disposable scratch on RAM. Build and model caches
-    # stay in the checkout, and a failed run copies its log to runner.temp.
+    # 常规测试在内存卷上使用临时目录。2 GB 备份验证使用磁盘，构建和模型缓存始终留在工作区。
     # 只在 macOS 26+ 上验证（2026-10-29 移除 macos-14）：工具链需 Swift 6.0+
     # 且 SDK ≥26，macos-14 镜像默认是 Xcode 15.4/Swift 5.10，包都无法解析。
     runs-on: macos-26
     timeout-minutes: 35
+    env:
+      # 生产模块在告警门禁与测试阶段共用编译结果，测试本身的告警仍按默认级别报告。
+      GATHER_STRICT_SOURCES: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain version
@@ -177,6 +165,24 @@ jobs:
           SWIFT_INFO="$(swift --version)"
           XCODE_INFO="$(xcodebuild -version 2>/dev/null || true)"
           printf '%s\n' "$SWIFT_INFO" "$XCODE_INFO"
+      - name: Sources warnings
+        # P3-5：只对 Sources 开 -warnings-as-errors；测试 target 告警不阻断。
+        run: ./scripts/check-warnings.sh core
+      - name: Prepare extended Core tests
+        if: env.GATHER_FULL_TESTS == '1'
+        run: |
+          # NASA 公开样本及 SHA-256 取自 scikit-image v0.24.0 的 data/_registry.py。
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --max-time 45 -o astronaut.png \
+            https://raw.githubusercontent.com/scikit-image/scikit-image/v0.24.0/skimage/data/astronaut.png
+          echo '88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5  astronaut.png' | shasum -a 256 -c -
+          {
+            echo "GATHER_FACE_FIXTURE=$RUNNER_TEMP/astronaut.png"
+            echo "GATHER_MODEL_TESTS=1"
+            echo "GATHER_BACKUP_PERF=1"
+            echo "GATHER_CULLING_PERF=1"
+            echo "GATHER_TEST_MATRIX_STEPS=200"
+          } >> "$GITHUB_ENV"
       - name: Core tests
         # 串行 + 1200s 看门狗（2026-10-29 假死复盘）：swift-testing 的
         # --parallel 是同进程并发（worker≈核数），本仓大量阻塞型锁（GatherLogger /
@@ -200,9 +206,12 @@ jobs:
   gather-app:
     name: gather-app tests
     # 与 gather-core 同口径：只在 macOS 26+ 验证。两 job 无 artifact 依赖，去掉
-    # needs 后并行（T12：少一轮排队墙钟；release needs [gates, warnings, gather-core, gather-app]）。
+    # needs 后并行（T12：少一轮排队墙钟；release needs [gates, gather-core, gather-app]）。
     runs-on: macos-26
     timeout-minutes: 35
+    env:
+      # 生产模块在告警门禁与测试阶段共用编译结果，测试本身的告警仍按默认级别报告。
+      GATHER_STRICT_SOURCES: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain version
@@ -211,12 +220,13 @@ jobs:
           SWIFT_INFO="$(swift --version)"
           XCODE_INFO="$(xcodebuild -version 2>/dev/null || true)"
           printf '%s\n' "$SWIFT_INFO" "$XCODE_INFO"
-      # T8：原独立 "App executable build" 已删——swift build 默认构建全部 target
-      # （含 GatherApp 可执行）。Sources 告警由独立 warnings job 统一执行（避免 flags
-      # 不同导致本 job 全量重编两遍）；本 job 只构建 test target，.app 组装与 SDK/linker
-      # flags 仍由 release 覆盖。
+      - name: Sources warnings
+        # P3-5：GatherUI/GatherHost/GatherApp 的 Sources 告警即失败。
+        run: ./scripts/check-warnings.sh app
       - name: App tests
-        # 与 gather-core 同口径：串行 + 1200s 看门狗（细节统一在
+        env:
+          GATHER_UI_PERF: ${{ env.GATHER_FULL_TESTS }}
+        # 与 gather-core 同口径：串行 + 输出落盘 + 1200s 看门狗（细节统一在
         # scripts/run-swift-tests.sh）。并行 SIGSEGV 已于 2026-10-29 修掉，但并行仍
         # 会放大阻塞型锁的线程池耗尽风险，故 CI 不启用；本地用 scripts/test.sh app。
         run: ./scripts/run-swift-tests.sh app
@@ -256,7 +266,7 @@ jobs:
     # Package.swift）。发布固定在 macos-26；换 self-hosted runner 时若没有 SDK 26，
     # "Resolve release SDK and version" 会 fail closed，而不是静默产出无 Liquid Glass 的包。
     runs-on: macos-26
-    needs: [gates, warnings, gather-core, gather-app]
+    needs: [gates, gather-core, gather-app]
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     timeout-minutes: 120
     env:

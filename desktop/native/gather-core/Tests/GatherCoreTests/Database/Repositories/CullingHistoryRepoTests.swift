@@ -109,7 +109,7 @@ struct CullingHistoryRepoTests {
         let (db, repo) = try makeRepo()
         defer { db.close() }
 
-        try repo.append(sessionId: "s1", entries: [entry()])
+        _ = try repo.append(sessionId: "s1", entries: [entry()])
         _ = try db.prepare("""
             INSERT INTO culling_history (session_id, operation_json, undone, created_at)
             VALUES ('s1', '{not-json', 0, '2026-01-01T00:00:00.000Z')

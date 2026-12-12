@@ -169,3 +169,11 @@ let package = Package(
         ),
     ]
 )
+
+// CI 的 build 和 test 使用同一组 Swift 编译参数，复用已构建的模块。
+// 用 SwiftPM 原生设置限定到非测试 target，避免全局 -Xswiftc 也提升测试诊断。
+if ProcessInfo.processInfo.environment["GATHER_STRICT_SOURCES"] == "1" {
+    for target in package.targets where target.type != .test {
+        target.swiftSettings = (target.swiftSettings ?? []) + [.treatAllWarnings(as: .error)]
+    }
+}

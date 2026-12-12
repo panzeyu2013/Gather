@@ -220,6 +220,38 @@ public final class DBConnection: @unchecked Sendable {
     /// 供数据库层内部（如 sqlite3_backup 迁移备份）访问原始句柄。
     var rawHandle: OpaquePointer? { handle }
 
+    /// 仅由备份专用连接调用。大库减少溢出页，降低生成和 quick_check 的 I/O。
+    /// VACUUM INTO 只为副本选择页大小，主库不变。恢复后沿用副本的物理布局。
+    package func vacuumIntoBackup(at path: String, sourceBytes: Int64) throws {
+        if sourceBytes >= 1 << 30 {
+            BestEffort.attempt("configure backup page size") {
+                if let current = try prepare("PRAGMA page_size").get()?[0].intValue, current < 16_384 {
+                    try exec("PRAGMA page_size = 16384;")
+                }
+            }
+        }
+        _ = try prepare("VACUUM INTO ?").run([.text(path)])
+    }
+
+    /// 复制内存库供包内测试夹具使用。目标连接尚未发布，只需对共享源连接加锁。
+    package func inMemoryCopy() throws -> DBConnection {
+        let copy = try DBConnection(path: ":memory:")
+        try withConnectionLock {
+            guard reopenPath == ":memory:", let handle, let destination = copy.handle else {
+                throw DBError.message("复制源必须是打开的内存库")
+            }
+            guard let backup = sqlite3_backup_init(destination, "main", handle, "main") else {
+                throw DBError.message("初始化内存库副本失败：\(String(cString: sqlite3_errmsg(destination)))")
+            }
+            let step = sqlite3_backup_step(backup, -1)
+            let finish = sqlite3_backup_finish(backup)
+            guard step == SQLITE_DONE, finish == SQLITE_OK else {
+                throw DBError.message("复制内存库失败：step=\(step), finish=\(finish)")
+            }
+        }
+        return copy
+    }
+
     public var lastInsertRowid: Int64 {
         withConnectionLock {
             guard let handle else { return 0 }
@@ -692,26 +724,29 @@ public final class DBStatement {
     public func bind(_ index: Int, _ value: DBValue?) throws {
         try owner.withConnectionLock {
             try requireOpenConnection()
+            guard let position = Int32(exactly: index), position > 0 else {
+                throw DBError.message("绑定参数序号无效")
+            }
             let rc: Int32
-        switch value ?? .null {
-        case .null:
-            rc = sqlite3_bind_null(stmt, Int32(index))
-        case .int(let v):
-            rc = sqlite3_bind_int64(stmt, Int32(index), v)
-        case .real(let v):
-            rc = sqlite3_bind_double(stmt, Int32(index), v)
-        case .text(let v):
-            rc = sqlite3_bind_text(stmt, Int32(index), v, -1, SQLITE_TRANSIENT_PTR)
-        case .blob(let v):
-            if v.isEmpty {
-                rc = sqlite3_bind_zeroblob(stmt, Int32(index), 0)
-            } else {
-                rc = v.withUnsafeBytes { buf in
-                    sqlite3_bind_blob(stmt, Int32(index), buf.baseAddress, Int32(buf.count), SQLITE_TRANSIENT_PTR)
+            switch value ?? .null {
+            case .null:
+                rc = sqlite3_bind_null(stmt, position)
+            case .int(let v):
+                rc = sqlite3_bind_int64(stmt, position, v)
+            case .real(let v):
+                rc = sqlite3_bind_double(stmt, position, v)
+            case .text(let v):
+                rc = sqlite3_bind_text(stmt, position, v, -1, SQLITE_TRANSIENT_PTR)
+            case .blob(let v):
+                if v.isEmpty {
+                    rc = sqlite3_bind_zeroblob(stmt, position, 0)
+                } else {
+                    rc = v.withUnsafeBytes { buf in
+                        sqlite3_bind_blob(stmt, position, buf.baseAddress, Int32(buf.count), SQLITE_TRANSIENT_PTR)
+                    }
                 }
             }
-        }
-            guard rc == SQLITE_OK else { throw DBError.message("绑定参数失败: \(sqlite3_errcode(stmt))") }
+            guard rc == SQLITE_OK else { throw DBError.message("绑定参数失败: \(String(cString: sqlite3_errstr(rc)))") }
         }
     }
 
@@ -737,8 +772,8 @@ public final class DBStatement {
     func queryMapped<Result>(_ values: [DBValue?], _ map: (DBRow) throws -> Result) throws -> [Result] {
         try owner.withConnectionLock {
             try requireOpenConnection()
-            try bind(values)
             defer { reset() }
+            try bind(values)
             var rows: [Result] = []
             while true {
                 let rc = sqlite3_step(stmt)
@@ -758,8 +793,8 @@ public final class DBStatement {
     public func run(_ values: [DBValue?] = []) throws -> Int {
         try owner.withConnectionLock {
             try requireOpenConnection()
-            try bind(values)
             defer { reset() }
+            try bind(values)
             let rc = sqlite3_step(stmt)
             guard rc == SQLITE_DONE || rc == SQLITE_ROW else {
                 try throwQueryFailure("执行失败")
@@ -774,8 +809,8 @@ public final class DBStatement {
     public func get(_ values: [DBValue?] = []) throws -> DBRow? {
         try owner.withConnectionLock {
             try requireOpenConnection()
-            try bind(values)
             defer { reset() }
+            try bind(values)
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_ROW { return columns() }
             if rc == SQLITE_DONE { return nil }
@@ -790,8 +825,8 @@ public final class DBStatement {
     public func queryNamed(_ values: [DBValue?] = []) throws -> [NamedRow] {
         try owner.withConnectionLock {
             try requireOpenConnection()
-            try bind(values)
             defer { reset() }
+            try bind(values)
             let names = columnNames()
             var rows: [NamedRow] = []
             while true {
@@ -812,8 +847,8 @@ public final class DBStatement {
     public func getNamed(_ values: [DBValue?] = []) throws -> NamedRow? {
         try owner.withConnectionLock {
             try requireOpenConnection()
-            try bind(values)
             defer { reset() }
+            try bind(values)
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_ROW {
                 return try NamedRow(columns: columnNames(), values: columns())

@@ -156,80 +156,117 @@ private func traceDurationMs(in line: String) -> Int? {
 /// 串行化：所有用例替换 GatherLogger 的全局 output（进程级单例），并发会互相覆盖。
 @Suite(.serialized)
 struct TraceLoggingTests {
-    @Test func jobStartAndTerminalLogsCarryTrace() async throws {
+    // 退出用例前等待执行器收尾，避免下一用例接到旧日志，或在关库后仍访问连接。
+    private func withJobTrace(
+        heartbeatMs: Int64 = 60_000,
+        _ body: (LogCapture, DBConnection, AnalysisJobRepo, JobService) async throws -> Void
+    ) async throws {
         let capture = LogCapture()
         capture.start()
         defer { capture.stop() }
-
         let db = try makeTestDB()
         defer { db.close() }
         let repo = AnalysisJobRepo(connection: db)
-        let service = JobService(repo: repo, heartbeatIntervalMs: 500, weightBudget: 2)
-        service.registerExecutor(type: .metadataScan, weight: 1) { _, _ in "ok" }
-        service.start()
-        defer { Task { await service.stop() } }
+        let service = JobService(repo: repo, heartbeatIntervalMs: heartbeatMs, weightBudget: 2)
+        do {
+            try await body(capture, db, repo, service)
+        } catch {
+            await service.stop()
+            throw error
+        }
+        await service.stop()
+    }
 
+    @Test("领取任务后、执行器启动前的取消不应触发业务副作用")
+    func cancelAtClaimSkipsExecutor() async throws {
+        let db = try makeTestDB()
+        let repo = AnalysisJobRepo(connection: db)
+        let service = JobService(repo: repo)
         let job = try service.create(JobCreateParams(
-            type: .metadataScan,
-            scopeType: "session",
-            scopeId: "wp7b-trace-s1",
-            dedupeKey: "wp7b-trace-ok"))
-        let result: String? = try await service.waitForResult(jobId: job.id)
-        #expect(result == "ok")
+            type: .metadataScan, scopeType: "session", scopeId: "cancel-at-claim",
+            dedupeKey: "cancel-at-claim"))
+        service.registerExecutor(type: .metadataScan) { _, _ in
+            Issue.record("已取消的任务仍然启动执行器")
+            return nil
+        }
+        // claim 后同步写出 start 日志，恰好位于启动执行器之前，不依赖 sleep 竞争时序。
+        let level = GatherLogger.minimumLevel
+        let output = GatherLogger.output
+        defer {
+            GatherLogger.output = output
+            GatherLogger.minimumLevel = level
+        }
+        GatherLogger.minimumLevel = .info
+        GatherLogger.output = { line in
+            if line.contains("trace=job:\(job.id)") && line.contains("event=start") {
+                #expect((try? service.cancel(job.id)) == true)
+            }
+        }
+        service.start()
+        #expect(await waitUntilCondition { (try? repo.get(job.id)?.status) == .cancelled })
+        await service.stop()
+    }
 
-        let lines = capture.lines.filter { $0.contains("trace=job:\(job.id)") }
-        #expect(lines.contains {
-            $0.contains("event=start") && $0.contains("phase=start")
-                && $0.contains("type=metadata.scan")
-        })
-        #expect(lines.contains {
-            $0.contains("event=terminal") && $0.contains("phase=terminal")
-                && $0.contains("status=succeeded")
-        })
-        // duration_ms：start 以 run 起点记 0，终态记实际耗时（数值非负）。
-        #expect(lines.contains {
-            $0.contains("event=start") && $0.contains("duration_ms=0")
-        })
-        #expect(lines.contains {
-            $0.contains("event=terminal") && traceDurationMs(in: $0) != nil
-        })
-        // 两条日志必须是同一个 trace（可关联）。
-        #expect(lines.allSatisfy { $0.contains("trace=job:\(job.id)") })
+    @Test func jobStartAndTerminalLogsCarryTrace() async throws {
+        try await withJobTrace(heartbeatMs: 500) { capture, _, _, service in
+            service.registerExecutor(type: .metadataScan, weight: 1) { _, _ in "ok" }
+            service.start()
+
+            let job = try service.create(JobCreateParams(
+                type: .metadataScan,
+                scopeType: "session",
+                scopeId: "wp7b-trace-s1",
+                dedupeKey: "wp7b-trace-ok"))
+            let result: String? = try await service.waitForResult(jobId: job.id)
+            #expect(result == "ok")
+
+            let lines = capture.lines.filter { $0.contains("trace=job:\(job.id)") }
+            #expect(lines.contains {
+                $0.contains("event=start") && $0.contains("phase=start")
+                    && $0.contains("type=metadata.scan")
+            })
+            #expect(lines.contains {
+                $0.contains("event=terminal") && $0.contains("phase=terminal")
+                    && $0.contains("status=succeeded")
+            })
+            // duration_ms：start 以 run 起点记 0，终态记实际耗时（数值非负）。
+            #expect(lines.contains {
+                $0.contains("event=start") && $0.contains("duration_ms=0")
+            })
+            #expect(lines.contains {
+                $0.contains("event=terminal") && traceDurationMs(in: $0) != nil
+            })
+            // 两条日志必须是同一个 trace（可关联）。
+            #expect(lines.allSatisfy { $0.contains("trace=job:\(job.id)") })
+        }
     }
 
     @Test func jobFailureTerminalWarnsWithPhaseAndReason() async throws {
-        let capture = LogCapture()
-        capture.start()
-        defer { capture.stop() }
+        try await withJobTrace(heartbeatMs: 500) { capture, _, repo, service in
+            struct Boom: Error {}
+            service.registerExecutor(type: .duplicateScan, weight: 1) { _, _ in throw Boom() }
+            service.start()
 
-        struct Boom: Error {}
-        let db = try makeTestDB()
-        defer { db.close() }
-        let repo = AnalysisJobRepo(connection: db)
-        let service = JobService(repo: repo, heartbeatIntervalMs: 500, weightBudget: 2)
-        service.registerExecutor(type: .duplicateScan, weight: 1) { _, _ in throw Boom() }
-        service.start()
-        defer { Task { await service.stop() } }
+            let job = try service.create(JobCreateParams(
+                type: .duplicateScan,
+                scopeType: "session",
+                scopeId: "wp7b-trace-fail",
+                dedupeKey: "wp7b-trace-fail"))
+            let _: Void? = try? await service.waitForResult(jobId: job.id, timeoutMs: 8_000)
+            let persisted = try repo.get(job.id)
+            #expect(persisted?.status == .failed)
 
-        let job = try service.create(JobCreateParams(
-            type: .duplicateScan,
-            scopeType: "session",
-            scopeId: "wp7b-trace-fail",
-            dedupeKey: "wp7b-trace-fail"))
-        let _: Void? = try? await service.waitForResult(jobId: job.id, timeoutMs: 8_000)
-        let persisted = try repo.get(job.id)
-        #expect(persisted?.status == .failed)
-
-        let warning = capture.lines.first {
-            $0.contains("trace=job:\(job.id)")
-                && $0.contains("event=terminal")
-                && $0.contains("status=failed")
+            let warning = capture.lines.first {
+                $0.contains("trace=job:\(job.id)")
+                    && $0.contains("event=terminal")
+                    && $0.contains("status=failed")
+            }
+            let line = try #require(warning)
+            #expect(line.contains("[warn]"))
+            #expect(line.contains("phase=terminal"))
+            #expect(line.contains("reason="))
+            #expect(traceDurationMs(in: line) != nil)
         }
-        let line = try #require(warning)
-        #expect(line.contains("[warn]"))
-        #expect(line.contains("phase=terminal"))
-        #expect(line.contains("reason="))
-        #expect(traceDurationMs(in: line) != nil)
     }
 
     @Test func cleanupLogsFileAndDBBoundariesWithDeliveryTrace() async throws {
@@ -362,181 +399,154 @@ struct TraceLoggingTests {
 
     /// queued 取消不经过执行器，仍必须留下终态 trace，且 reason 指向取消来源。
     @Test func jobQueuedCancelTerminalLogsTraceWithReason() async throws {
-        let capture = LogCapture()
-        capture.start()
-        defer { capture.stop() }
+        try await withJobTrace { capture, _, repo, service in
+            // 不注册执行器：任务停在 queued，cancel 走「不需要执行器参与」的分支。
+            service.start()
 
-        let db = try makeTestDB()
-        defer { db.close() }
-        let repo = AnalysisJobRepo(connection: db)
-        let service = JobService(repo: repo, heartbeatIntervalMs: 60_000, weightBudget: 2)
-        // 不注册执行器：任务停在 queued，cancel 走「不需要执行器参与」的分支。
-        service.start()
-        defer { Task { await service.stop() } }
+            let job = try service.create(JobCreateParams(
+                type: .qualityScore,
+                scopeType: "session",
+                scopeId: "wp7b-trace-queued-cancel",
+                dedupeKey: "wp7b-trace-queued-cancel"))
+            #expect(try repo.get(job.id)?.status == .queued)
 
-        let job = try service.create(JobCreateParams(
-            type: .qualityScore,
-            scopeType: "session",
-            scopeId: "wp7b-trace-queued-cancel",
-            dedupeKey: "wp7b-trace-queued-cancel"))
-        #expect(try repo.get(job.id)?.status == .queued)
+            #expect(try service.cancel(job.id))
 
-        #expect(try service.cancel(job.id))
-
-        let jobTrace = "trace=job:" + job.id
-        let terminal = try #require(capture.lines.first {
-            $0.contains(jobTrace)
-                && $0.contains("event=terminal")
-                && $0.contains("status=cancelled")
-        })
-        #expect(terminal.contains("[info]"))
-        #expect(terminal.contains("phase=terminal"))
-        #expect(terminal.contains("reason=queued-cancel"))
-        // 未 claim（无 run 起点）：duration_ms 必须是 0，而不是缺字段。
-        #expect(terminal.contains("duration_ms=0"))
-        #expect(try repo.get(job.id)?.status == .cancelled)
+            let jobTrace = "trace=job:" + job.id
+            let terminal = try #require(capture.lines.first {
+                $0.contains(jobTrace)
+                    && $0.contains("event=terminal")
+                    && $0.contains("status=cancelled")
+            })
+            #expect(terminal.contains("[info]"))
+            #expect(terminal.contains("phase=terminal"))
+            #expect(terminal.contains("reason=queued-cancel"))
+            // 未 claim（无 run 起点）：duration_ms 必须是 0，而不是缺字段。
+            #expect(terminal.contains("duration_ms=0"))
+            #expect(try repo.get(job.id)?.status == .cancelled)
+        }
     }
 
     /// running 取消（执行器协作退出）：settle 的 cancelled 分支必须留终态 trace，
     /// 并与 queued-cancel/cancel-grace/application-stopped 的 reason 口径一致。
     @Test func jobRunningCancelTerminalLogsTrace() async throws {
-        let capture = LogCapture()
-        capture.start()
-        defer { capture.stop() }
+        try await withJobTrace { capture, _, repo, service in
+            let gate = AsyncGate()
+            defer { gate.release() }
+            service.registerExecutor(type: .duplicateScan, weight: 1) { _, _ in
+                await gate.wait()
+                return "late"
+            }
+            service.start()
 
-        let db = try makeTestDB()
-        defer { db.close() }
-        let repo = AnalysisJobRepo(connection: db)
-        let service = JobService(repo: repo, heartbeatIntervalMs: 60_000, weightBudget: 2)
-        let gate = TraceGate()
-        service.registerExecutor(type: .duplicateScan, weight: 1) { _, _ in
-            await gate.wait()
-            return "late"
+            let job = try service.create(JobCreateParams(
+                type: .duplicateScan,
+                scopeType: "session",
+                scopeId: "wp7b-trace-running-cancel",
+                dedupeKey: "wp7b-trace-running-cancel"))
+            #expect(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
+            #expect(try repo.get(job.id)?.status == .running)
+
+            #expect(try service.cancel(job.id))
+            gate.release()
+            do {
+                let _: String? = try await service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+                Issue.record("取消后 waitForResult 应抛 JobCancelledError")
+            } catch is JobCancelledError {
+                // 预期
+            }
+
+            let jobTrace = "trace=job:" + job.id
+            let terminal = try #require(capture.lines.first {
+                $0.contains(jobTrace) && $0.contains("event=terminal")
+            })
+            #expect(terminal.contains("[info]"))
+            #expect(terminal.contains("phase=terminal"))
+            #expect(terminal.contains("status=cancelled"))
+            #expect(terminal.contains("type=duplicate.scan"))
+            #expect(terminal.contains("reason=cancel-grace"))
+            #expect(traceDurationMs(in: terminal) != nil)
+            #expect(try repo.get(job.id)?.status == .cancelled)
         }
-        service.start()
-        defer { Task { await service.stop() } }
-
-        let job = try service.create(JobCreateParams(
-            type: .duplicateScan,
-            scopeType: "session",
-            scopeId: "wp7b-trace-running-cancel",
-            dedupeKey: "wp7b-trace-running-cancel"))
-        await waitUntil { (try? repo.get(job.id)?.status == .running) ?? false }
-        #expect(try repo.get(job.id)?.status == .running)
-
-        #expect(try service.cancel(job.id))
-        gate.open()
-        do {
-            let _: String? = try await service.waitForResult(jobId: job.id, timeoutMs: 2_000)
-            Issue.record("取消后 waitForResult 应抛 JobCancelledError")
-        } catch is JobCancelledError {
-            // 预期
-        }
-
-        let jobTrace = "trace=job:" + job.id
-        let terminal = try #require(capture.lines.first {
-            $0.contains(jobTrace) && $0.contains("event=terminal")
-        })
-        #expect(terminal.contains("[info]"))
-        #expect(terminal.contains("phase=terminal"))
-        #expect(terminal.contains("status=cancelled"))
-        #expect(terminal.contains("type=duplicate.scan"))
-        #expect(terminal.contains("reason=cancel-grace"))
-        #expect(traceDurationMs(in: terminal) != nil)
-        #expect(try repo.get(job.id)?.status == .cancelled)
     }
 
     /// 停机中断：settle 在 stopped + 取消时走 interrupt，trace 必须带 reason。
     @Test func jobApplicationStopLogsInterruptedTrace() async throws {
-        let capture = LogCapture()
-        capture.start()
-        defer { capture.stop() }
-
-        let db = try makeTestDB()
-        defer { db.close() }
-        let repo = AnalysisJobRepo(connection: db)
-        let service = JobService(repo: repo, heartbeatIntervalMs: 60_000, weightBudget: 2)
-        service.registerExecutor(type: .similarityAnalyze, weight: 1) { _, context in
-            while !context.signal.aborted {
-                try? await Task.sleep(for: .milliseconds(5))
+        try await withJobTrace { capture, _, repo, service in
+            service.registerExecutor(type: .similarityAnalyze, weight: 1) { _, context in
+                while !context.signal.aborted {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+                throw JobCancelledError()
             }
-            throw JobCancelledError()
+            service.start()
+
+            let job = try service.create(JobCreateParams(
+                type: .similarityAnalyze,
+                scopeType: "session",
+                scopeId: "wp7b-trace-stop",
+                dedupeKey: "wp7b-trace-stop"))
+            #expect(try await waitUntilCondition { try repo.get(job.id)?.status == .running })
+
+            await service.stop()
+
+            let jobTrace = "trace=job:" + job.id
+            let lines = capture.lines.filter { $0.contains(jobTrace) }
+            #expect(lines.contains { $0.contains("event=start") && $0.contains("phase=start") })
+            let terminal = try #require(lines.first { $0.contains("event=terminal") })
+            #expect(terminal.contains("[info]"))
+            #expect(terminal.contains("phase=terminal"))
+            #expect(terminal.contains("status=interrupted"))
+            #expect(terminal.contains("reason=application-stopped"))
+            #expect(traceDurationMs(in: terminal) != nil)
+            #expect(try repo.get(job.id)?.status == .interrupted)
+            expectNoPathLeak(lines, [])
         }
-        service.start()
-        defer { Task { await service.stop() } }
-
-        let job = try service.create(JobCreateParams(
-            type: .similarityAnalyze,
-            scopeType: "session",
-            scopeId: "wp7b-trace-stop",
-            dedupeKey: "wp7b-trace-stop"))
-        await waitUntil { (try? repo.get(job.id)?.status == .running) ?? false }
-        #expect(try repo.get(job.id)?.status == .running)
-
-        await service.stop()
-
-        let jobTrace = "trace=job:" + job.id
-        let lines = capture.lines.filter { $0.contains(jobTrace) }
-        #expect(lines.contains { $0.contains("event=start") && $0.contains("phase=start") })
-        let terminal = try #require(lines.first { $0.contains("event=terminal") })
-        #expect(terminal.contains("[info]"))
-        #expect(terminal.contains("phase=terminal"))
-        #expect(terminal.contains("status=interrupted"))
-        #expect(terminal.contains("reason=application-stopped"))
-        #expect(traceDurationMs(in: terminal) != nil)
-        #expect(try repo.get(job.id)?.status == .interrupted)
-        expectNoPathLeak(lines, [])
     }
 
     /// 租约被对端接管：条件 UPDATE 未命中 → lease-lost 终态 warn。
     @Test func jobLeaseLostTerminalWarnsWithTrace() async throws {
-        let capture = LogCapture()
-        capture.start()
-        defer { capture.stop() }
+        try await withJobTrace { capture, db, repo, service in
+            let gate = AsyncGate()
+            defer { gate.release() }
+            service.registerExecutor(type: .outputRun, weight: 1) { _, _ in
+                await gate.wait()
+                return "late"
+            }
+            service.start()
 
-        let db = try makeTestDB()
-        defer { db.close() }
-        let repo = AnalysisJobRepo(connection: db)
-        let service = JobService(repo: repo, heartbeatIntervalMs: 60_000, weightBudget: 2)
-        let gate = TraceGate()
-        service.registerExecutor(type: .outputRun, weight: 1) { _, _ in
-            await gate.wait()
-            return "late"
+            let job = try service.create(JobCreateParams(
+                type: .outputRun,
+                scopeType: "session",
+                scopeId: "wp7b-trace-lease",
+                dedupeKey: "wp7b-trace-lease"))
+            #expect(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
+            #expect(try repo.get(job.id)?.status == .running)
+
+            // 模拟对端接管（等价于 recoverStale 后由新进程持有租约）：本执行器的
+            // 条件 UPDATE 全部未命中，finishMiss 必须留下 warn trace。
+            _ = try db.prepare("UPDATE analysis_jobs SET lease_owner = ? WHERE id = ?")
+                .run([.text("peer-process"), .text(job.id)])
+            gate.release()
+
+            do {
+                let _: String? = try await service.waitForResult(jobId: job.id, timeoutMs: 2_000)
+                Issue.record("租约丢失后 waitForResult 应抛 leaseLost")
+            } catch JobServiceError.leaseLost(let id) {
+                #expect(id == job.id)
+            }
+
+            let jobTrace = "trace=job:" + job.id
+            let terminal = try #require(capture.lines.first {
+                $0.contains(jobTrace) && $0.contains("event=terminal")
+            })
+            #expect(terminal.contains("[warn]"))
+            #expect(terminal.contains("phase=terminal"))
+            #expect(terminal.contains("status=lease-lost"))
+            #expect(terminal.contains("reason=conditional-update-missed"))
+            #expect(traceDurationMs(in: terminal) != nil)
+            #expect(try repo.get(job.id)?.status == .running, "对端行必须原样保留")
         }
-        service.start()
-        defer { Task { await service.stop() } }
-
-        let job = try service.create(JobCreateParams(
-            type: .outputRun,
-            scopeType: "session",
-            scopeId: "wp7b-trace-lease",
-            dedupeKey: "wp7b-trace-lease"))
-        await waitUntil { (try? repo.get(job.id)?.status == .running) ?? false }
-        #expect(try repo.get(job.id)?.status == .running)
-
-        // 模拟对端接管（等价于 recoverStale 后由新进程持有租约）：本执行器的
-        // 条件 UPDATE 全部未命中，finishMiss 必须留下 warn trace。
-        _ = try db.prepare("UPDATE analysis_jobs SET lease_owner = ? WHERE id = ?")
-            .run([.text("peer-process"), .text(job.id)])
-        gate.open()
-
-        do {
-            let _: String? = try await service.waitForResult(jobId: job.id, timeoutMs: 2_000)
-            Issue.record("租约丢失后 waitForResult 应抛 leaseLost")
-        } catch JobServiceError.leaseLost(let id) {
-            #expect(id == job.id)
-        }
-
-        let jobTrace = "trace=job:" + job.id
-        let terminal = try #require(capture.lines.first {
-            $0.contains(jobTrace) && $0.contains("event=terminal")
-        })
-        #expect(terminal.contains("[warn]"))
-        #expect(terminal.contains("phase=terminal"))
-        #expect(terminal.contains("status=lease-lost"))
-        #expect(terminal.contains("reason=conditional-update-missed"))
-        #expect(traceDurationMs(in: terminal) != nil)
-        #expect(try repo.get(job.id)?.status == .running, "对端行必须原样保留")
     }
 
     /// finalize 文件阶段 fail-closed：backup_path 不可信 → skipped + phase/reason；
@@ -745,15 +755,6 @@ struct TraceLoggingTests {
 
     // MARK: - helpers
 
-    /// 条件等待：满足即返回；超时由调用方断言（轮询 10ms）。
-    private func waitUntil(timeoutMs: Int64 = 4_000, _ condition: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
-        while Date() < deadline {
-            if condition() { return }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-    }
-
     /// P2-8 脱敏断言：trace 行只允许 basename#hash，不得出现绝对路径/主目录。
     private func expectNoPathLeak(_ lines: [String], _ forbidden: [String]) {
         for line in lines {
@@ -763,34 +764,5 @@ struct TraceLoggingTests {
             #expect(!line.contains("/v/wp7b-trace"), Comment(rawValue: "trace 泄漏 fixture 目录: " + line))
             #expect(!line.contains(NSHomeDirectory()), Comment(rawValue: "trace 泄漏用户主目录: " + line))
         }
-    }
-}
-
-/// continuation 门：让执行器在测试选定时点返回（JobServiceTests.Gate 的简化版）。
-private final class TraceGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuations: [CheckedContinuation<Void, Never>] = []
-    private var openFlag = false
-
-    func wait() async {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if openFlag {
-                lock.unlock()
-                continuation.resume()
-            } else {
-                continuations.append(continuation)
-                lock.unlock()
-            }
-        }
-    }
-
-    func open() {
-        lock.lock()
-        openFlag = true
-        let waiting = continuations
-        continuations = []
-        lock.unlock()
-        waiting.forEach { $0.resume() }
     }
 }

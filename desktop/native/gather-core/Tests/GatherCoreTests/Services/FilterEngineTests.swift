@@ -80,9 +80,7 @@ private func rule(_ field: String, _ operator: FilterOperator, _ value: JSONValu
 @Suite("FilterEngine")
 struct FilterEngineTests {
     // TS: "rejects legacy or forged regular-expression filters"。
-    @Test func rejectsRegexOperator() throws {
-        let harness = try makeHarness()
-        let engine = FilterEngine(connection: harness.db)
+    @Test func rejectsRegexOperator() {
         // FilterOperator 无 regex case —— 用字段名伪造（契约层已拒）。
         #expect(FilterOperator.allCases.map(\.rawValue).contains("regex") == false)
     }

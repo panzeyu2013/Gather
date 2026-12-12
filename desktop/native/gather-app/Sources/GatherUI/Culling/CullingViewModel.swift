@@ -36,13 +36,8 @@ public final class CullingViewModel: SessionPageModel {
     /// Cut 3 / 3b-3（E-17）：只持 Protocol 能力面（CaptureOneBridging）。
     let captureOne: any CaptureOneBridging
     public let sessionId: String
-    /// 页内容。`didSet` 完成两件事（perf-ui task-22）：
-    /// 1. `pageAssignmentCount` 自增——**任何赋值路径**（含扩展/测试 internal 赋值、
-    ///    不 bump pageVersion 的直接赋值）都能让 `currentAsset` 索引走一次惰性校验；
-    /// 2. `selectionSummaryCache = nil`——state 变化会影响摘要（必须失效）。
-    ///
-    /// 位置索引**不再盲目清空**：决策回显用同 id 序列的新 page 替换（只改 state），
-    /// 位置索引仍有效，由 `pageAssetIndex` 做 O(n) id 序列比较后复用（见下）。
+    /// 任何页赋值都让派生摘要失效。位置索引按赋值代数校验，只有明确仅写
+    /// 决策字段的 applyDecisionStates 可直接沿用。
     public internal(set) var page: CullingPage? {
         didSet {
             pageAssignmentCount &+= 1
@@ -53,6 +48,10 @@ public final class CullingViewModel: SessionPageModel {
             if page == nil { pageAssetIndexCache = nil }
         }
     }
+    /// 人物/组视图启用时保留的原始窗口，生命周期与当前工作台一致。
+    @ObservationIgnored var projectionBase: CullingPage?
+    /// 服务端查询失败时恢复与当前页一致的范围，避免按新范围全选旧页面。
+    @ObservationIgnored var displayedQuery: (filters: FilterState, scope: ScopeMode, sort: CullingSort, group: String)?
     public internal(set) var summary: CullingSummary?
     public internal(set) var syncStatus: MetadataSyncSummary?
     public internal(set) var history: [CullingHistoryOperation] = []
@@ -81,6 +80,10 @@ public final class CullingViewModel: SessionPageModel {
     var isCommitting = false
     /// commit() 的 latest-wins 代数：只有最后一拍结束才复位 isCommitting。
     @ObservationIgnored var commitGeneration = 0
+    /// 只有上一拍成功后的自动前进可以把队列交给下一张。手动选择或切页改变目标后，
+    /// 在途操作不得夺回焦点，旧队列也不得把按键重放到新目标。
+    @ObservationIgnored private(set) var commitTargetVersion = 0
+    @ObservationIgnored var isAutoAdvancing = false
     /// 邻张预取任务（P0-4）：去抖后为当前照片 ±2 预热；切图/退出/隐藏时取消。
     @ObservationIgnored var preloadTask: Task<Void, Never>?
     /// 已向宿主发过预取命令的路径：同一页内不重复发（换页/关闭时清空）。
@@ -93,7 +96,7 @@ public final class CullingViewModel: SessionPageModel {
     /// 预览对应的“选择 + 草稿”签名；apply 前必须仍一致（旧预览不能写到新照片）。
     var keywordPreviewSignature = ""
     public internal(set) var keywordResult: MetadataKeywordApplyResult?
-    /// 续页失败后置位：网格底部据此显示重试入口（否则 sentinel 不再 onAppear）。
+    /// 续页失败后保留手动重试入口，避免失败时自动反复请求。
     public internal(set) var loadMoreFailed = false
     var gridWindowStartPhotoId: String?
     var gridScrollRequest = 0
@@ -124,6 +127,10 @@ public final class CullingViewModel: SessionPageModel {
         if filterState.triageVerdicts?.isEmpty == false { count += 1 }
         return count
     }
+    /// 工具栏和空态的清除入口也包括本地人物和导航组条件。
+    var visibleFilterCount: Int {
+        activeFilterCount + (personFilter == nil ? 0 : 1) + (isNavigationGroupViewActive ? 1 : 0)
+    }
     public var autoAdvance = true
     /// 审计 P1-并发：可见性门控——画质分析 500ms 轮询在页面离开
     /// （条件渲染销毁）后停止，避免隐藏期后台空转。
@@ -142,20 +149,16 @@ public final class CullingViewModel: SessionPageModel {
     /// 生产轮询间隔；测试可注入更短间隔，避免用 1.2s 负向窗口证明轮询已停。
     public static let defaultQualityPollIntervalMilliseconds = 500
     private let qualityPollIntervalMilliseconds: Int
-    public internal(set) var currentPhotoId: String?
-    /// `currentAsset` 的 O(1) 索引缓存（perf-ui task-10 / P0；task-22 增加复用）。
-    ///
-    /// 旧实现每次读取都线性扫 `page.assets.first(where:)`：CullingInspector 一帧
-    /// 直接/间接读 ~18 次、CullingWorkbenchViewer 25 处、InfoBar/SecondDisplay 等
-    /// 也读，页 500 张时每帧上万次 id 比较。
-    ///
-    /// task-22：缓存键从 `pageVersion` 换成 `pageAssignmentCount`（page.didSet 自增），
-    /// 且 page 被**同 id 序列**替换（决策回显只改 state）时不再重建字典——只做一次
-    /// O(n) id 序列比较（500 张约 1-2µs）后沿用位置索引；重排/换页才重建
-    /// （500 张页实测约 84µs）。返回的资产始终从当前 page 现取，state 不会过期。
+    public internal(set) var currentPhotoId: String? {
+        didSet {
+            if !isAutoAdvancing, currentPhotoId != oldValue { commitTargetVersion &+= 1 }
+        }
+    }
+    /// 位置索引只存下标，资产从当前页现取。普通换页先比较 id 序列，
+    /// 重排或增删才重建字典。命中缓存时每次读取 O(1)。
     @ObservationIgnored private var pageAssetIndexCache: PageAssetIndex?
     /// page 的赋值代数（didSet 自增；任何赋值路径都覆盖，包括不 bump pageVersion 的直接赋值）。
-    /// 评审 round-2：+Preload.swift 的过期守卫要读它，故改 internal（与 navigationGroupsVersion 同口径）。
+    /// 评审 round-2：+Preload.swift 的过期守卫要读它，故改 internal。
     @ObservationIgnored private(set) var pageAssignmentCount = 0
 
     /// 页内 photoId→下标索引（位置索引，而不是复制整页资产）。
@@ -164,7 +167,7 @@ public final class CullingViewModel: SessionPageModel {
     /// - 旧实现 18 次 `first(where:)`：~20µs/帧；
     /// - `[photoId: CullingAsset]` 索引重建 + 18 次读取：~121µs（整页资产复制/释放主导）；
     /// - 位置索引重建 + 18 次读取：~77-84µs；
-    /// - 同 id 序列替换（决策回显）只做 O(n) id 比较（~µs 级）；
+    /// - 同 id 序列整页刷新只做 O(n) id 比较（~µs 级）；
     /// - 命中（同赋值代数）：~0.7µs/帧。
     private struct PageAssetIndex {
         var pageAssignmentCount: Int
@@ -214,6 +217,18 @@ public final class CullingViewModel: SessionPageModel {
             return false
         }
         return true
+    }
+
+    /// 回显只改 state，照片顺序不变。复用位置索引并同步赋值代数，避免每次
+    /// 单张决策全页查找、再由 currentAsset 全页校验一次。
+    func applyDecisionStates(_ states: [AssetCullingState]) {
+        refreshTask?.cancel()
+        guard page != nil, !states.isEmpty else { return }
+        let positions = pageAssetIndex.assetIndexByPhotoID
+        page?.applyStates(states, positions: positions)
+        pageAssetIndexCache?.pageAssignmentCount = pageAssignmentCount
+        projectionBase?.applyStates(states)
+        pageVersion &+= 1
     }
 
     /// 当前照片资产（O(1) 读取；语义与旧实现完全一致）：
@@ -304,7 +319,10 @@ public final class CullingViewModel: SessionPageModel {
     public internal(set) var selectedPhotoIds: Set<String> = [] {
         // 选择集每次写入（含 insert/remove/formIntersection 等 mutate）都自增，
         // 供 selectionSummary / 后续派生缓存做 O(1) 失效键（见 +Actions）。
-        didSet { selectionVersion &+= 1 }
+        didSet {
+            selectionVersion &+= 1
+            if !isAutoAdvancing { commitTargetVersion &+= 1 }
+        }
     }
     /// ⇧ 范围选择的稳定锚点：普通/⌘ 点击更新，⇧ 点击只移动 current，不改锚点。
     /// 旧实现用 currentPhotoId 当锚点，第二次 ⇧ 会丢掉第一次的范围。
@@ -318,13 +336,9 @@ public final class CullingViewModel: SessionPageModel {
     /// P0 / A2：triage 星级策略（产品未拍板前显式暴露；默认保持 3/1 不改现状）。
     public var triageRatingMode: TriageRatingMode = .keep3Reject1
     public internal(set) var navigationGroups: [NavigationGroup] = [] {
-        didSet { navigationGroupsVersion &+= 1 }
+        didSet { navigationIndexCache = nil }
     }
-    /// navigationGroups 的赋值代数（给 navigationGroupSizeByPhotoID 做 O(1) 失效）。
-    /// 评审 round-2：+Navigation.swift 跨文件读取，故 internal 只读（@ObservationIgnored 保持）。
-    @ObservationIgnored private(set) var navigationGroupsVersion = 0
-    /// photoId→组员数 缓存（见 +Navigation；旧实现每次读取重建整个字典）。
-    @ObservationIgnored var navigationGroupSizeCache: (version: Int, sizes: [String: Int])?
+    @ObservationIgnored var navigationIndexCache: CullingNavigationIndex?
     public internal(set) var isNavigationBusy = false
     public internal(set) var selectedNavigationGroupId = ""
     public internal(set) var selectedNavigationGroupIds: Set<String> = []
@@ -417,7 +431,8 @@ public final class CullingViewModel: SessionPageModel {
     private var syncStatusRequestID = 0
     /// 上次已通知自动 reload 的 written 计数（避免每次刷新重复触发同一批）。
     private var lastAutoReloadWritten: Int?
-    var refreshTask: Task<Void, Never>?
+    @ObservationIgnored var refreshTask: Task<Void, Never>?
+    @ObservationIgnored var conflictsTask: Task<Void, Never>?
 
     // MARK: - B3 / 浏览状态恢复（筛选 / 范围 / 排序 / 当前照片 / 参考槽）
 
@@ -516,23 +531,17 @@ public final class CullingViewModel: SessionPageModel {
     public internal(set) var captureOneSessionScanIsCaptureOnly = false
 
     public var metadataDetail: PhotoMetadataDetail?
-    /// latest-wins 代数：快速翻页时只落最后一次请求的结果。
-    private var metadataDetailRequestID = 0
+    @ObservationIgnored private(set) var metadataDetailTask: Task<Void, Never>?
 
-    /// 面板数据加载：只读缓存（photo.metadata 不触发磁盘解析）。
+    /// 只读取缓存。连按方向键时合并尚未开始的读取，清空选择也要使在途结果失效。
     public func loadMetadataDetail() {
-        guard let photoId = currentAsset?.photo.id else {
-            metadataDetail = nil
-            return
-        }
-        metadataDetailRequestID += 1
-        let requestID = metadataDetailRequestID
-        // 先清空：切图后不得继续渲染上一张的路径/IPTC（请求返回前也不显示旧值）。
+        metadataDetailTask?.cancel()
         metadataDetail = nil
-        Task { [weak self] in
-            guard let self else { return }
-            let detail = try? await self.metadataAPI.metadata(photoId)
-            guard self.metadataDetailRequestID == requestID,
+        guard !isShutdown, let photoId = currentAsset?.photo.id else { return }
+        metadataDetailTask = Task { [weak self, metadataAPI] in
+            guard !Task.isCancelled else { return }
+            let detail = try? await metadataAPI.metadata(photoId)
+            guard !Task.isCancelled, let self, self.currentAsset?.photo.id == photoId,
                   detail?.photoId == photoId else { return }
             self.metadataDetail = detail
         }
@@ -587,11 +596,22 @@ public final class CullingViewModel: SessionPageModel {
         guard change.matches(sessionId: sessionId),
               change.origin != Self.changeOrigin,
               [.culling, .metadata, .library].contains(change.domain) else { return }
-        guard isActive, !isLoading else {
+        guard isActive else {
             pendingDomainRefresh = true
             return
         }
         refreshSilently(forcePage: true)
+    }
+
+    func refreshSilently(forcePage: Bool = false) {
+        refreshTask?.cancel()
+        guard !isShutdown else { return }
+        // 整页加载与静默刷新不能发布同一代窗口，否则先返回的新数据会被旧响应覆盖。
+        guard !isLoading else {
+            pendingDomainRefresh = true
+            return
+        }
+        if page != nil { startSilentRefresh(forcePage: forcePage) }
     }
 
     /// 页面重新可见 / 当前刷新结束后的补刷出口（幂等）。
@@ -619,6 +639,7 @@ public final class CullingViewModel: SessionPageModel {
         guard visible else {
             qualityPollTask?.cancel()
             qualityPollTask = nil
+            metadataDetailTask?.cancel()
             // 隐藏页不再预取：未完成的邻张预取立即取消（避免隐藏期占解码名额）。
             preloadTask?.cancel()
             preloadTask = nil
@@ -640,9 +661,17 @@ public final class CullingViewModel: SessionPageModel {
     public func shutdown() {
         guard !isShutdown else { return }
         isShutdown = true
+        loadGeneration &+= 1
+        isLoading = false
+        projectionBase = nil
         isActive = false
         refreshTask?.cancel()
         refreshTask = nil
+        conflictsTask?.cancel()
+        conflictsTask = nil
+        metadataDetailTask?.cancel()
+        metadataDetailTask = nil
+        syncStatusRequestID &+= 1
         qualityPollTask?.cancel()
         qualityPollTask = nil
         // 关闭是终态：未完成的邻张预取与排队按键一并清掉，避免会话结束后再写盘。
@@ -838,6 +867,28 @@ public final class CullingViewModel: SessionPageModel {
                 self.notice = CullingNotice("已请求取消质量分析")
             } catch {
                 self.errorMessage = CommandError(error)
+            }
+        }
+    }
+}
+
+private extension CullingPage {
+    mutating func applyStates(_ states: [AssetCullingState], positions: [String: Int]? = nil) {
+        if let positions, positions.count == assets.count {
+            for state in states {
+                guard let index = positions[state.photoId], state.revision >= assets[index].state.revision else { continue }
+                assets[index].state = state
+            }
+            return
+        }
+        // 投影原页与可见页顺序不同。多批共享变体或并发回复时只接受最新修订。
+        var byId: [String: AssetCullingState] = [:]
+        for state in states where state.revision >= (byId[state.photoId]?.revision ?? 0) {
+            byId[state.photoId] = state
+        }
+        for index in assets.indices {
+            if let state = byId[assets[index].photo.id], state.revision >= assets[index].state.revision {
+                assets[index].state = state
             }
         }
     }

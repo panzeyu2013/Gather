@@ -60,22 +60,27 @@ docs/                                # 当前文档（历史快照已清理，�
 ./scripts/test.sh app
 ./scripts/test.sh all
 
+# 只跑指定套件，core 单批串行
+./scripts/test.sh core --filter 'ReadPoolTests|LoggerTests'
+./scripts/test.sh app --filter 'CullingNavigationViewTests|CullingPageRefreshTests|LibraryViewModelTests'
+
+# 测量 2 万资产的排序分页，以及已有 5 千条人工决策时的建议摘要和筛选计数
+GATHER_CULLING_PERF=1 ./scripts/test.sh core --filter CullingPagingPerfTests
+
 # 排障/串行：--no-parallel；超时与日志：TEST_TIMEOUT / TEST_LOG
 ./scripts/test.sh core --no-parallel
 TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
-# 清理 >1 天的测试残留：gather-*/SFace_*、工具链 scratch、测试 UserDefaults plist（只统计，--apply 才删）
-./scripts/test.sh --clean-temp [--apply]
+# 默认只统计中断测试留下的目录，追加 --apply 才删除
+./scripts/test.sh --clean-temp
 ```
 
-- `scripts/test.sh` 只做编排：core 中 `LoggerTests` / `TraceLoggingTests` /
-  `LogFileSinkTests` / `ReadPoolTests` 改动进程级日志或慢事务阈值，脚本自动扫描后放进
-  第二遍串行跑（`--skip-build`）。其余默认并行，`--no-parallel` 则单次串行运行整包。`scripts/test.sh` 与 CI 共用
-  `scripts/run-swift-tests.sh` 的参数/日志/看门狗口径（拒绝本地绿、CI 红）。
-- `test.sh all` **默认两个包并行**（core ∥ app，各自 `.build`；总墙钟 ≈ max(core, app) + 督导开销，
-  实测 14.2–14.4 s → 11.4–11.7 s）。回退串行：`GATHER_TEST_SERIAL_PACKAGES=1`（或 `--no-parallel`）。
-  两包同时在跑时 `GATHER_TEST_TEMP_MULTIPROCESS=1` 会让 `TempHygiene` 的退出清理只删本进程登记项，
-  避免先退出的包误删另一包正在用的临时目录；未登记残留由 `test.sh` 的 EXIT trap 兜底。
-- 单例或共享状态排障用 `./scripts/test.sh <core|app> --no-parallel`（或 `TEST_SERIAL=1`），不必记两套命令。
+- `scripts/test.sh all` 默认同时运行 core 和 app，各包使用独立的构建目录和进程临时目录。
+  `GATHER_TEST_SERIAL_PACKAGES=1` 可让两包依次执行。core 会自动扫描改动进程级日志或
+  慢事务阈值的套件，单独放到第二批串行跑（`--skip-build`）。
+- core 指定 `--filter` 时只跑一轮串行，多个过滤条件取并集。这样即使同时选中普通套件和
+  全局状态套件，也能避免并发干扰。app 指定过滤条件后仍默认并行。
+  `--no-parallel` 或 `TEST_SERIAL=1` 让每个包单批串行执行。`--num-workers` 只传给并行批。
+  在 Linux 或 macOS 上运行 `./scripts/validation/test-runner.py` 可自测分批和参数，无需 Swift。
 - **一次性测试文件默认使用内存卷**。本地和 CI 的 Swift 测试入口复用 `scripts/lib/test_ram.py`。
   它在 macOS 上创建 256 MiB 的 APFS RAM 卷并隐藏挂载，向子进程传递
   `TMPDIR`、`TMP`、`TEMP` 和 `GATHER_TEMP_ROOT`。嵌套入口复用当前卷。
@@ -88,6 +93,7 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
     可分别用 `CLANG_MODULE_CACHE_PATH` 和 `GATHER_MODEL_CACHE_DIR` 覆盖。
     Core ML、UserDefaults 和 AppKit 管理的系统缓存仍可能写系统盘。
   - `GATHER_TEST_RAM=0 ./scripts/test.sh core` 可使用系统临时目录。
+    `GATHER_BACKUP_PERF=1` 时默认使用磁盘，以容纳约 2 GB 的源库、WAL 和备份副本。
     `GATHER_TEST_RAM_MIB=1024` 可调整容量，值须为小于物理内存的正整数。
     `--clean-temp`、`--help`、`--dry-run` 和 `--self-test` 不建卷。
   - `run-swift-tests.sh` 默认在卷上写本轮日志，失败时复制到 CI 的 `$RUNNER_TEMP`
@@ -97,14 +103,28 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
   - `python3 scripts/lib/test_ram.py --self-test` 验证设备解析、挂载校验、嵌套继承和退出路径。
     督导器被强制终止后，可先用 `hdiutil info` 核对残留卷和设备，再对对应设备运行
     `hdiutil detach <device> -force`。
-- **CI 与本地共用同一个测试执行器**：CI 两步只调 `scripts/run-swift-tests.sh core|app`（固定串行 +
-  `--explicit-target-dependency-import-check error` + 20 分钟看门狗 + 失败摘要）；
-  `scripts/test.sh` 复用同一套 env 口径。CI 串行的原因：macOS runner 只有 3–4 vCPU，进程内
-  并行 + 阻塞型锁会耗尽协作线程池（2026-10-29 复盘见 ci.yml Core tests 步骤注释）。`warnings`
-  （Sources `-warnings-as-errors`，2026-12-08 从测试 job 拆出）、gather-core / gather-app 三个 job
-  并行执行（无依赖），release 依赖 gates + warnings + 两个测试 job。拆出的原因：warnings 与
-  `swift test` 编译 flags 不同，同 job 串跑会让 SwiftPM 全量重编两遍（实测 core job 543 s 中 452 s 是构建）。
-- 默认套件只验证正确性；CoreML/Vision 模型推理/真实照片与质量基线是手动 opt-in：
+- SQL 行为测试通过 `makeTestDB()` 获取独立的内存库。每个进程只为模板执行一次空库 DDL，
+  每次调用通过 SQLite 备份接口复制模板，`user_version` 保持为 0。
+  需要已写入当前版本号的内存库时，使用 `makeVersionedTestDB()`。
+  验证建库、版本和持久化行为时仍应走真实的数据库打开流程。
+- 文件夹具使用 `makeTempDir()`，各用例有自己的子目录，进程退出时清理本进程的根目录。
+  `--clean-temp --apply` 只回收归当前用户所有、带有效归属标记、超过 24 小时且进程已退出的目录。
+  未标记的旧目录以及指定的日志、事件流路径都会保留。
+- 本地与 CI 共用 `scripts/run-swift-tests.sh` 的批次执行逻辑。`TEST_TIMEOUT` 为每批的正整数秒数。
+  指定 `TEST_LOG` 时每份日志首批覆盖旧内容，后续批次追加。
+  CI 每批限时 20 分钟。超时后 Python 3 看门狗终止本批进程组，失败时打印摘要。
+  推送到独立的 `codex/ci/**` 分支可运行全套检查，不触发发布。该入口要求零跳过，
+  启用模型推理、2 GB 备份、挑片分页和界面性能用例，将随机对照扩展到 200 步。
+  CI 在临时目录下载 [scikit-image 的公开人像样本](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.astronaut)
+  并按固定 SHA-256 校验。常规 PR 不下载样本。手动运行工作流仍用于发版。
+  对至少 1 GiB 的主库文件，备份专用连接将 `VACUUM INTO` 输出的页大小设为至少 16 KiB，
+  减少大字段的溢出页。主库页大小保持不变，恢复后沿用副本的页大小。
+  两个包的 CI 作业并行，包内串行，以避免阻塞型锁耗尽
+  小型 macOS runner 的协作线程池。
+- CI 的编译检查与测试都设置 `GATHER_STRICT_SOURCES=1`，让 SwiftPM 复用生产模块的编译结果。
+  非测试目标的警告会导致构建失败，测试目标按默认级别报告警告。本地可用
+  `./scripts/check-warnings.sh all` 单独验证。
+- 默认套件只验证正确性；CoreML/Vision/真实照片与质量基线是手动 opt-in：
   `GATHER_MODEL_TESTS=1`、`GATHER_FACE_FIXTURE`、`GATHER_TEST_MATRIX_STEPS=200`；
   例外：`FaceKwService.analyze` 集成测试默认会跑，首次经 `.build/gather-model-cache` 编译一次 SFace
   （不再每轮重编译；见 docs/design/coreml-cache-analysis-2026-12-08.md）；
@@ -161,7 +181,7 @@ TEST_TIMEOUT=1800 TEST_LOG=/tmp/gather-tests.log ./scripts/test.sh app
 - `release/Gather.app/Contents/Resources/build-info.json` 记录 version / build /
   commit / dirty / archs / plugin / minos / sdk 等固定键序字段，不含时间戳。
 - 发布产物是 universal + 签名 + 公证。CI release job 只在 `v*` tag 或
-  `workflow_dispatch` 时运行（`needs: [gates, warnings, gather-core, gather-app]`，要求 macOS 26 SDK）。
+  `workflow_dispatch` 时运行（`needs: [gates, gather-core, gather-app]`，要求 macOS 26 SDK）。
   授权 SDK 不在仓库内；release job 先跑 `Preflight licensed Capture One SDK`（缺 SDK/Makefile
   直接 fail-fast 并指向 self-hosted runner），真实签名、公证与 Gatekeeper 验收只能在具备
   条件的机器或 release runner 上完成。release job 的实际运行环境需 self-hosted macOS 26 +
@@ -271,6 +291,12 @@ GatherApplication（服务编排；交付在 GatherDelivery）
   `WorkspaceVisibilityTests` 的注册表用例兜住。视图构造与标题仍是穷尽 switch。
 - 工作区状态由 `SessionStore`/`SessionWorkspace` 持有（每会话一套 + LRU），入口意图经
   `WorkspaceIntent` 取用即清。
+- 挑片工作台由各自的 `CullingViewModel` 持有原始分页数据。人物和导航组只筛选已加载的照片，
+  `displayPage` 同步更新可见照片、选择集和当前照片。启用本地筛选时，⌘A 只选中可见结果。
+  导航组按文件列出成员，挑片按逻辑资产写入。保留最佳帧后，先排除服务端确认保留的全部变体，
+  再提交淘汰操作。两步各自可撤销，第二步失败时第一步仍生效。
+- 图库通过 `LibraryViewModel.requestPage` 统一处理翻页、筛选与事件刷新。用户发起操作时确定
+  请求顺序，旧响应不能覆盖新结果。工作区范围、智能相册和普通筛选都参与空结果判断。
 - Jobs、Settings、Face Keywording、Duplicates、Culling、Export、Control Center 均为
   SwiftUI 原生页面。
 
@@ -361,8 +387,8 @@ GatherApplication（服务编排；交付在 GatherDelivery）
 
 ## 门禁
 
-CI 的 `boundary` / `gates` / `warnings` / 两个测试 job 执行以下命令（本地手动跑同一组；
-`check-warnings` 在独立的 warnings job 内，与两个测试 job 并行）：
+CI 的 `boundary` / `gates` / 两个测试 job 执行以下命令（本地手动跑同一组；
+`check-warnings` 在对应包的测试前执行）：
 
 ```bash
 ./scripts/check-no-legacy.sh             # 无 Legacy/兼容层、WebKit/JS、Electron；app 无 JSONSerialization
@@ -388,8 +414,8 @@ CI 的 `boundary` / `gates` / `warnings` / 两个测试 job 执行以下命令�
 ./scripts/check-layer-symbols.sh --strict # G4 Application 符号级越界：DBConnection/Database(/SQLite3/CSQLite 白名单（MaintenanceService 的 VACUUM 按 ADR-035 登记例外，其余新增即红）
 ./scripts/check-public-surface-app.sh --strict # G5 app public 面：四 target 的 public 类型数（含缩进/嵌套与属性前缀声明）/声明行 + API protocol requirement 行只降不升
 ./scripts/check-port-row-surface.sh --strict # G6 端口/行类型表面：Persistence 端口与 requirement 方法数（增长需 --allow-growth）、无**有效** fake 端口数（fake 需被测试引用）/ public 行类型数 / Application 对 Persistence 行类型引用数只降不升、DBRow 外溢必须 0；台账 docs/baselines/port-row-surface-baseline.json
-./scripts/check-warnings.sh core        # core Sources -warnings-as-errors（CI 的 warnings job）
-./scripts/check-warnings.sh app         # app Sources -warnings-as-errors（CI 的 warnings job）
+./scripts/check-warnings.sh core        # core Sources -warnings-as-errors
+./scripts/check-warnings.sh app         # app Sources -warnings-as-errors
 ```
 
 push 前本地预检（与上面同一套门禁，本机 18 核实测约 45–65s；macOS 自带 bash 3.2 也可跑）：

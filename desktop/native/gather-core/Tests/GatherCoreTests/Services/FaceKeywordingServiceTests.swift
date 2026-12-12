@@ -1214,11 +1214,12 @@ struct FaceKwWritebackTests {
         let harness = try makeFaceKwHarness(writeback: writeback, delivery: delivery)
 
         let preview = try await harness.service.preview(sessionId: harness.sessionId, options: nil)
+        let token: String = try #require(preview.previewToken)
         let result = try await harness.service.writeback(
             sessionId: harness.sessionId,
             confirmed: true,
             items: [makeWritebackItem(photoId: "photo-1", id: 9)],
-            expectedPreviewToken: try #require(preview.previewToken)
+            expectedPreviewToken: token
         )
 
         #expect(result.errors.isEmpty)

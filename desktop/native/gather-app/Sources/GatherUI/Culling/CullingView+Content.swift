@@ -40,14 +40,19 @@ extension CullingView {
                             layoutMode: layoutBinding,
                             pendingAction: $pendingAction
                         )
-                        emptyGuide(
-                            title: l10n("当前范围没有照片"),
-                            systemImage: "photo.on.rectangle.angled",
-                            message: l10n("切换到「全部照片」或清除筛选条件。"),
-                            actionTitle: viewModel.filterState.isActive ? l10n("清除筛选") : nil,
-                            action: viewModel.filterState.isActive
-                                ? { Task { await viewModel.resetFilters() } } : nil
-                        )
+                        if viewModel.isLoading {
+                            ProgressView(l10n("加载中…"))
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            emptyGuide(
+                                title: l10n("当前范围没有照片"),
+                                systemImage: "photo.on.rectangle.angled",
+                                message: l10n("切换到「全部照片」或清除筛选条件。"),
+                                actionTitle: viewModel.canResetFilters ? l10n("清除筛选") : nil,
+                                action: viewModel.canResetFilters
+                                    ? { Task { await viewModel.resetFilters() } } : nil
+                            )
+                        }
                     }
                 } else {
                     CullingWorkbench(

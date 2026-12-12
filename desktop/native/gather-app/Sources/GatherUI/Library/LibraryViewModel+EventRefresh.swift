@@ -21,11 +21,9 @@ extension LibraryViewModel {
 
     /// 就地刷新当前页（react-query invalidate 语义：不跳页、不闪 loading）。
     func refreshOnEvent() async {
-        await reloadSupport()
-        fetchTask?.cancel()
-        fetchTask = Task { [weak self] in
-            guard let self else { return }
-            await self.fetchPage(self.page, isFirst: false)
-        }
+        guard !Task.isCancelled else { return }
+        let request = beginSupportRead()
+        await refreshPage(pendingPage ?? page)
+        await reloadSupport(request: request)
     }
 }

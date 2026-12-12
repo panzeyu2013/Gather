@@ -13,212 +13,12 @@
 // 建库口径与 DeliveryCoordinatorTests 一致（内存 SchemaCurrent + 真实文件的文件端口）。
 
 import Foundation
-import os
 import Testing
 @testable import GatherProtocol
 @testable import GatherPersistence
 @testable import GatherDelivery
 @testable import GatherApplication
 import GatherTestSupport
-
-// MARK: - fixtures
-
-/// reload-ack 门禁的三种接线（对应 §3.1.2 的三个场景）。
-private enum LifecycleGate {
-    /// 生产默认：未装 C1 → 组合根注入 c1Required={ false }，门禁关闭。
-    case noC1
-    /// 装了 C1：requireReloadAck=true + c1Required=true。
-    case c1
-    /// 未接线（旧行为）：只开 requireReloadAck，门禁常开。
-    case legacyOn
-}
-
-private final class LifecycleSettingsBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var values: [String: String]
-
-    init(_ values: [String: String]) {
-        self.values = values
-    }
-
-    func get(_ key: String, _ fallback: String) -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        return values[key] ?? fallback
-    }
-
-    /// #9：端口语义是「未设置 = nil」，不能折叠成空串（默认值由键决定）。
-    func stored(_ key: String) -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return values[key]
-    }
-
-    func set(_ key: String, _ value: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        values[key] = value
-    }
-}
-
-/// 第一次删除抛错的文件端口（模拟"DB 提交后删备份失败"的崩溃点）。
-///
-/// 用 OSAllocatedUnfairLock 而不是 NSLock：removeFile 是 async 函数，
-/// NSLock.lock() 在异步上下文里是编译期错误（Swift 6）。
-private enum LifecycleInjectedError: Error, Equatable {
-    case removeFailed
-}
-
-private struct LifecycleFixture {
-    let db: DBConnection
-    let dir: String
-    let repo: DeliveryRepo
-    let coordinator: DeliveryCoordinator
-    let service: MetadataDeliveryService
-    let settings: LifecycleSettingsBox
-
-    func cleanup() {
-        db.close()
-        try? FileManager.default.removeItem(atPath: dir)
-    }
-}
-
-private func makeLifecycleFixture(
-    gate: LifecycleGate = .noC1,
-    settings: [String: String] = [:],
-    files: (any DeliveryFilePort)? = nil
-) throws -> LifecycleFixture {
-    let db = try DBConnection(path: ":memory:")
-    try db.exec(SchemaCurrent.ddl)
-    let dir = try makeTempDir()
-    let box = LifecycleSettingsBox(settings)
-    let repo = DeliveryRepo(connection: db)
-    let requireReloadAck: Bool
-    let c1Required: (@Sendable () -> Bool)?
-    switch gate {
-    case .noC1:
-        requireReloadAck = true
-        c1Required = { false }
-    case .c1:
-        requireReloadAck = true
-        c1Required = { true }
-    case .legacyOn:
-        requireReloadAck = true
-        c1Required = nil
-    }
-    let port: any DeliveryFilePort
-    if let files {
-        port = files
-    } else {
-        port = FileSystemDeliveryFilePort()
-    }
-    let coordinator = DeliveryCoordinator(
-        connection: db,
-        deliveryRepo: repo,
-        intentRepo: DeliveryIntentRepo(connection: db),
-        files: port,
-        fileLock: XMPFileLock(),
-        fingerprint: { _ in "lifecycle-fp" },
-        resolvePhotoPath: { _, delivery in delivery.photoPath },
-        requireReloadAck: requireReloadAck,
-        c1Required: c1Required
-    )
-    let service = MetadataDeliveryService(
-        lifecycle: MetadataLifecycleRepo(connection: db),
-        coordinator: coordinator,
-        settings: ClosureSettingsReader { key in box.stored(key.rawValue) }
-    )
-    // 会话：默认**没有** reload_acked_at（C1 待重载的初始态）。
-    _ = try db.prepare("""
-        INSERT INTO sessions (id, name, status, source_path, created_at, updated_at)
-        VALUES (?, '', 'draft', ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
-        """).run([.text("s1"), .text(dir)])
-    // delivery_items.photo_id 有外键：100 张端到端用例需要 p0…p99。
-    for index in 0..<100 {
-        let photoId = "p\(index)"
-        _ = try db.prepare("""
-            INSERT INTO photos (id, session_id, filepath, filename, created_at, updated_at)
-            VALUES (?, 's1', ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
-            """).run([
-                .text(photoId), .text(dir + "/" + photoId + ".jpg"),
-                .text(photoId + ".jpg"),
-            ])
-    }
-    return LifecycleFixture(
-        db: db, dir: dir, repo: repo, coordinator: coordinator,
-        service: service, settings: box)
-}
-
-private func markSessionReloadAcked(_ fixture: LifecycleFixture, sessionId: String = "s1") throws {
-    _ = try fixture.db.prepare("UPDATE sessions SET reload_acked_at = ? WHERE id = ?")
-        .run([.text("2026-02-01T00:00:00.000Z"), .text(sessionId)])
-}
-
-private struct SeededLifecycleDelivery {
-    let row: DeliveryRow
-    let xmpPath: String
-    let photoPath: String
-    let backupPath: String
-}
-
-/// 造一条"已写盘"的交付：真实 xmp/照片/备份文件 + delivery_items(written)。
-private func seedLifecycleDelivery(
-    _ fixture: LifecycleFixture,
-    photoId: String,
-    sessionId: String = "s1",
-    modules: [DeliveryModule],
-    confirmModules: [DeliveryModule] = []
-) throws -> SeededLifecycleDelivery {
-    let photoPath = fixture.dir + "/" + photoId + ".jpg"
-    let xmpPath = TSPath.xmpSidecarPath(photoPath)
-    try Data("photo-".utf8).write(to: URL(fileURLWithPath: photoPath))
-    try Data("gather-written-\(photoId)".utf8).write(to: URL(fileURLWithPath: xmpPath))
-    let backupPath = xmpPath + ".gather-backup-" + UUID().uuidString.lowercased()
-    try Data("original-\(photoId)".utf8).write(to: URL(fileURLWithPath: backupPath))
-
-    _ = try fixture.repo.createOrGet(
-        xmpPath: xmpPath,
-        photoPath: photoPath,
-        revision: 1,
-        baseFingerprint: "lifecycle-fp",
-        baseValues: .object([:])
-    )
-    for module in modules {
-        _ = try fixture.repo.upsertItem(
-            xmpPath: xmpPath,
-            photoId: photoId,
-            module: module,
-            attributes: ["rating": .number(3)],
-            status: .pending
-        )
-    }
-    _ = try fixture.repo.linkSession(xmpPath: xmpPath, sessionId: sessionId)
-    let owner = "lifecycle-" + UUID().uuidString
-    _ = try fixture.repo.claimWriting(xmpPath: xmpPath, revision: 1, leaseOwner: owner)
-    guard let written = try fixture.repo.markWritten(
-        xmpPath: xmpPath,
-        revision: 1,
-        leaseOwner: owner,
-        baseFingerprint: "lifecycle-fp",
-        baseValues: .object([:]),
-        backupPath: backupPath
-    ) else {
-        throw LifecycleInjectedError.removeFailed
-    }
-    for item in try fixture.repo.items(deliveryId: written.id) {
-        _ = try fixture.repo.markItem(itemId: item.id, status: .written)
-    }
-    // 需要 synced 时走真实 confirm（不直接改状态字面量）。
-    for module in confirmModules {
-        _ = try fixture.repo.confirm(
-            scope: .module, sessionId: sessionId, module: module, requireReloadAck: false)
-    }
-    guard let row = try fixture.repo.get(xmpPath) else {
-        throw LifecycleInjectedError.removeFailed
-    }
-    return SeededLifecycleDelivery(
-        row: row, xmpPath: xmpPath, photoPath: photoPath, backupPath: backupPath)
-}
 
 private func lifecycleContents(_ path: String) -> String? {
     guard let data = FileManager.default.contents(atPath: path) else { return nil }
@@ -228,14 +28,10 @@ private func lifecycleContents(_ path: String) -> String? {
 // MARK: - 1. 100 张写→自动确认→finalize
 
 @Test func metadataLifecycleHundredFilesEndToEnd() async throws {
-    let fixture = try makeLifecycleFixture()
+    let fixture = try MetadataDeliveryFixture()
     defer { fixture.cleanup() }
 
-    var seeded: [SeededLifecycleDelivery] = []
-    for index in 0..<100 {
-        seeded.append(try seedLifecycleDelivery(
-            fixture, photoId: "p\(index)", modules: [.metadata]))
-    }
+    let seeded = try (0..<100).map { try fixture.seedDelivery(photoId: "p\($0)") }
 
     var state = try fixture.service.state(sessionId: "s1")
     #expect(state.written == 100, "写盘后应停在待确认")
@@ -265,10 +61,12 @@ private func lifecycleContents(_ path: String) -> String? {
     #expect(finalized.errors.isEmpty)
     #expect(try rowCount(fixture.db, "SELECT COUNT(*) FROM deliveries") == 0)
     #expect(try rowCount(fixture.db, "SELECT COUNT(*) FROM delivery_items") == 0)
-    for delivery in seeded {
+    #expect(try rowCount(fixture.db, "SELECT COUNT(*) FROM delivery_sessions") == 0)
+    #expect(try rowCount(fixture.db, "SELECT COUNT(*) FROM delivery_intents") == 0)
+    for (index, delivery) in seeded.enumerated() {
         #expect(!FileManager.default.fileExists(atPath: delivery.backupPath), "备份应被删除")
         // finalize 绝不 restore：XMP 仍是写盘后的内容（不是备份里的 original-*）。
-        #expect(lifecycleContents(delivery.xmpPath)?.hasPrefix("gather-written-") == true)
+        #expect(lifecycleContents(delivery.xmpPath) == "gather-written-p\(index)")
     }
     let remaining = try fixture.service.state(sessionId: "s1")
     #expect(remaining.rows.isEmpty)
@@ -278,9 +76,9 @@ private func lifecycleContents(_ path: String) -> String? {
 // MARK: - 2. 自动确认三态
 
 @Test func autoConfirmWithoutCaptureOneConfirmsImmediately() throws {
-    let fixture = try makeLifecycleFixture(gate: .noC1)
+    let fixture = try MetadataDeliveryFixture(gate: .noC1)
     defer { fixture.cleanup() }
-    _ = try seedLifecycleDelivery(fixture, photoId: "p1", modules: [.metadata])
+    try fixture.seedDelivery(photoId: "p1")
 
     #expect(fixture.coordinator.reloadAckGateEnabled == false, "未装 C1 时门禁应关闭")
     let outcome = fixture.service.autoConfirmAfterWrite(sessionId: "s1")
@@ -292,16 +90,16 @@ private func lifecycleContents(_ path: String) -> String? {
 }
 
 @Test func autoConfirmDefersUntilReloadWhenCaptureOneIsActive() throws {
-    let fixture = try makeLifecycleFixture(gate: .c1)
+    let fixture = try MetadataDeliveryFixture(gate: .c1)
     defer { fixture.cleanup() }
-    _ = try seedLifecycleDelivery(fixture, photoId: "p1", modules: [.metadata])
+    try fixture.seedDelivery(photoId: "p1")
 
     #expect(fixture.coordinator.reloadAckGateEnabled == true)
     #expect(fixture.service.autoConfirmAfterWrite(sessionId: "s1") == .deferredToReloadAck)
     #expect(try fixture.service.state(sessionId: "s1").written == 1)
 
     // C1 reload 成功（宿主写 reload_acked_at）后再确认。
-    try markSessionReloadAcked(fixture)
+    try fixture.markReloadAcked()
     let outcome = fixture.service.autoConfirmAfterWrite(sessionId: "s1")
     guard case .confirmed = outcome else {
         Issue.record("reload 后应自动确认，实际 \(outcome)")
@@ -311,10 +109,10 @@ private func lifecycleContents(_ path: String) -> String? {
 }
 
 @Test func autoConfirmCanBeDisabledBySetting() throws {
-    let fixture = try makeLifecycleFixture(
+    let fixture = try MetadataDeliveryFixture(
         gate: .noC1, settings: [MetadataDeliveryService.autoConfirmKey: "0"])
     defer { fixture.cleanup() }
-    _ = try seedLifecycleDelivery(fixture, photoId: "p1", modules: [.metadata])
+    try fixture.seedDelivery(photoId: "p1")
 
     #expect(fixture.service.autoConfirmAfterWrite(sessionId: "s1") == .disabled)
     #expect(try fixture.service.state(sessionId: "s1").written == 1)
@@ -325,9 +123,9 @@ private func lifecycleContents(_ path: String) -> String? {
 
 @Test func legacyWiringStillRequiresReloadAck() throws {
     // 旧行为（组合根未接线）：门禁常开，无 ack 时 confirm 被挡。
-    let fixture = try makeLifecycleFixture(gate: .legacyOn)
+    let fixture = try MetadataDeliveryFixture(gate: .legacyOn)
     defer { fixture.cleanup() }
-    _ = try seedLifecycleDelivery(fixture, photoId: "p1", modules: [.metadata])
+    try fixture.seedDelivery(photoId: "p1")
 
     #expect(fixture.coordinator.reloadAckGateEnabled == true)
     do {
@@ -343,14 +141,9 @@ private func lifecycleContents(_ path: String) -> String? {
 // MARK: - 3. 共享文件的模块作用域收尾
 
 @Test func sharedFileFinalizeOnlyDropsOwnModuleItems() async throws {
-    let fixture = try makeLifecycleFixture()
+    let fixture = try MetadataDeliveryFixture()
     defer { fixture.cleanup() }
-    let seeded = try seedLifecycleDelivery(
-        fixture,
-        photoId: "p1",
-        modules: [.culling, .metadata],
-        confirmModules: [.culling, .metadata]
-    )
+    let seeded = try fixture.seedDelivery(photoId: "p1", modules: [.culling, .metadata], confirm: true)
     #expect(seeded.row.typedStatus == .synced)
 
     // metadata 先结束：只删自己的 item，行与备份保留。
@@ -375,9 +168,9 @@ private func lifecycleContents(_ path: String) -> String? {
 // MARK: - 4. 先确认再结束
 
 @Test func finalizeBeforeConfirmKeepsRowAndReportsConfirmIncomplete() async throws {
-    let fixture = try makeLifecycleFixture()
+    let fixture = try MetadataDeliveryFixture()
     defer { fixture.cleanup() }
-    let seeded = try seedLifecycleDelivery(fixture, photoId: "p1", modules: [.metadata])
+    let seeded = try fixture.seedDelivery(photoId: "p1")
 
     let outcome = try await fixture.service.finalizeSync(sessionId: "s1")
     #expect(outcome.deleted == 0)
@@ -392,10 +185,9 @@ private func lifecycleContents(_ path: String) -> String? {
 
 @Test func finalizeBackupFailureKeepsAppliedIntentAndReplayFinishes() async throws {
     let port = FailingRemoveFilePort(inner: FileSystemDeliveryFilePort(), failures: 1)
-    let fixture = try makeLifecycleFixture(files: port)
+    let fixture = try MetadataDeliveryFixture(files: port)
     defer { fixture.cleanup() }
-    let seeded = try seedLifecycleDelivery(
-        fixture, photoId: "p1", modules: [.metadata], confirmModules: [.metadata])
+    let seeded = try fixture.seedDelivery(photoId: "p1", confirm: true)
 
     let first = try await fixture.service.finalizeSync(sessionId: "s1")
     #expect(first.deleted == 1, "行删除已提交")

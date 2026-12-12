@@ -158,7 +158,11 @@ extension CullingViewModel {
             selectedNavigationGroupId = navigationGroups.first?.id ?? ""
         }
         let validIds = Set(navigationGroups.map(\.id))
-        selectedNavigationGroupIds = selectedNavigationGroupIds.intersection(validIds)
+        selectedNavigationGroupIds.formIntersection(validIds)
+        if let groupId = filterState.navigationGroupViewId {
+            if !validIds.contains(groupId) { filterState.navigationGroupViewId = nil }
+            updateProjection()
+        }
     }
 
     /// 对齐旧版工具栏"与前组合并"：将当前选中的导航组与上一个同类型组合并。
@@ -203,47 +207,49 @@ struct CullingNavigationGroupDecisionPlan: Equatable, Sendable {
     }
 }
 
+/// 每次更新导航组只建一次索引。检查器和网格按同样的顺序选中首个非单张组。
+struct CullingNavigationIndex {
+    private let groups: [NavigationGroup]
+    private var byPhoto: [String: Int] = [:]
+    private var byGroup: [String: Int] = [:]
+
+    init(_ groups: [NavigationGroup]) {
+        self.groups = groups
+        byGroup.reserveCapacity(groups.count)
+        for (index, group) in groups.enumerated() {
+            if byGroup[group.id] == nil { byGroup[group.id] = index }
+            guard group.photoIds.count >= 2 else { continue }
+            for id in group.photoIds where byPhoto[id] == nil { byPhoto[id] = index }
+        }
+    }
+
+    func group(id: String) -> NavigationGroup? { byGroup[id].map { groups[$0] } }
+    func group(containing photoId: String) -> NavigationGroup? { byPhoto[photoId].map { groups[$0] } }
+    func size(for photoId: String) -> Int? { byPhoto[photoId].map { groups[$0].photoIds.count } }
+}
+
 extension CullingViewModel {
-    /// 组视图当前组（nil = 未开启）。
+    var navigationIndex: CullingNavigationIndex {
+        // 命中缓存时也注册 Observation 依赖，拆分或合并后刷新网格与检查器。
+        let groups = navigationGroups
+        if let navigationIndexCache { return navigationIndexCache }
+        let index = CullingNavigationIndex(groups)
+        navigationIndexCache = index
+        return index
+    }
+
     var navigationGroupViewGroup: NavigationGroup? {
         guard let id = filterState.navigationGroupViewId else { return nil }
-        return navigationGroups.first { $0.id == id }
+        return navigationIndex.group(id: id)
     }
 
-    var isNavigationGroupViewActive: Bool {
-        filterState.navigationGroupViewId != nil
-    }
+    var isNavigationGroupViewActive: Bool { filterState.navigationGroupViewId != nil }
 
-    /// 组视图置顶的最佳帧（lead）；网格用它画「最佳」徽标。
-    var navigationGroupViewLeadPhotoId: String? {
-        navigationGroupViewGroup?.leadPhotoId
-    }
+    var navigationGroupViewLeadPhotoId: String? { navigationGroupViewGroup?.leadPhotoId }
 
-    /// 当前照片所属导航组（组员 >= 2 才返回）。
     func navigationGroup(forPhotoId photoId: String) -> NavigationGroup? {
         guard !photoId.isEmpty else { return nil }
-        return navigationGroups.first {
-            $0.photoIds.count >= 2 && $0.photoIds.contains(photoId)
-        }
-    }
-
-    /// photoId -> 所属组组员数（网格「组 N 张」折叠计数；只收 >=2 的组）。
-    ///
-    /// task-22：旧实现每次读取 O(组×成员) 重建字典，而 CullingGrid body 每帧读一次；
-    /// 现在按 navigationGroups 赋值代数缓存（O(1) 键），语义不变（同一份数据）。
-    var navigationGroupSizeByPhotoID: [String: Int] {
-        // 评审 R5-01 / R2-A1：缓存命中路径也必须无条件读一次被观察的 navigationGroups，
-        // 否则命中后 SwiftUI 不再登记该依赖，analyze/split/merge 后网格「组 N 张」不刷新。
-        _ = navigationGroups.count
-        if let cached = navigationGroupSizeCache, cached.version == navigationGroupsVersion {
-            return cached.sizes
-        }
-        var result: [String: Int] = [:]
-        for group in navigationGroups where group.photoIds.count >= 2 {
-            for id in group.photoIds { result[id] = group.photoIds.count }
-        }
-        navigationGroupSizeCache = (navigationGroupsVersion, result)
-        return result
+        return navigationIndex.group(containing: photoId)
     }
 
     /// 进入当前选中导航组的「组视图」：把页收窄到该组并 lead 置顶、当前照片定位到 lead。
@@ -254,17 +260,14 @@ extension CullingViewModel {
             return
         }
         filterState.navigationGroupViewId = groupId
-        selectedPhotoIds.removeAll()
-        selectionAnchorId = nil
-        invalidateSelectionSnapshot()
-        CullingClientProjectionCache.clear(sessionId: sessionId)
-        await applyClientProjection(loadAheadForPerson: false)
+        clearSelection()
+        updateProjection(focusLead: true)
     }
 
     func exitNavigationGroupView() async {
         guard filterState.navigationGroupViewId != nil else { return }
         filterState.navigationGroupViewId = nil
-        await applyClientProjection()
+        updateProjection()
     }
 
     func toggleNavigationGroupView() async {
@@ -284,11 +287,8 @@ extension CullingViewModel {
         }
         selectedNavigationGroupId = groupId
         filterState.navigationGroupViewId = groupId
-        selectedPhotoIds.removeAll()
-        selectionAnchorId = nil
-        invalidateSelectionSnapshot()
-        CullingClientProjectionCache.clear(sessionId: sessionId)
-        await applyClientProjection(loadAheadForPerson: false)
+        clearSelection()
+        updateProjection(focusLead: true)
     }
 
     /// 保留最佳、淘汰其余：只准备影响面；Confirmed 由确认弹窗分支构造（D-011）。
@@ -299,21 +299,28 @@ extension CullingViewModel {
             ?? filterState.navigationGroupViewId
             ?? selectedNavigationGroupId
         guard !resolvedId.isEmpty,
-              let group = navigationGroups.first(where: { $0.id == resolvedId }),
+              let group = navigationIndex.group(id: resolvedId),
               group.photoIds.count >= 2 else {
             errorMessage = CommandError.localized("当前照片不在可决策的场景/连拍组内")
             return nil
         }
-        let ordered = CullingClientProjection.project(
-            assets: page?.assets ?? [], person: nil, group: group)
-        let leadId = group.leadPhotoId.flatMap { lead in
-            group.photoIds.contains(lead) ? lead : nil
-        } ?? ordered.first?.photo.id ?? group.photoIds[0]
-        let keepFilename = ordered.first { $0.photo.id == leadId }?.photo.filename
-            ?? fileName(forPhotoId: leadId)
+        // 检查器随每次翻片读取。按成员查页内索引，不需要排序整页或为整页创建 id 集合。
+        // 组指定的最佳帧即使在屏幕外也优先。未指定时按质量择优，同分按组内原序。
+        let lead = group.leadPhotoId.flatMap { group.photoIds.contains($0) ? $0 : nil }
+        var visibleCount = 0
+        var bestVisible: (id: String, score: Double)?
+        for id in group.photoIds {
+            guard let position = pageIndex(ofPhotoId: id) else { continue }
+            visibleCount += 1
+            guard lead == nil, let asset = page?.assets[position] else { continue }
+            let score = CullingClientProjection.qualityScore(asset) ?? -.infinity
+            if bestVisible == nil || score > (bestVisible?.score ?? -.infinity) {
+                bestVisible = (id, score)
+            }
+        }
+        let leadId = lead ?? bestVisible?.id ?? group.photoIds[0]
+        let keepFilename = fileName(forPhotoId: leadId)
         let rejectIds = group.photoIds.filter { $0 != leadId }
-        let visibleIds = Set(page?.assets.map(\.photo.id) ?? [])
-        let visibleCount = group.photoIds.filter { visibleIds.contains($0) }.count
         return CullingNavigationGroupDecisionPlan(
             groupId: group.id,
             groupType: group.type,
@@ -330,21 +337,29 @@ extension CullingViewModel {
         _ plan: Confirmed<CullingNavigationGroupDecisionPlan>
     ) async {
         let value = plan.value
-        guard !value.keepPhotoId.isEmpty, !value.rejectPhotoIds.isEmpty else { return }
-        await batchUpdate(
+        guard !isNavigationBusy, !value.keepPhotoId.isEmpty, !value.rejectPhotoIds.isEmpty else { return }
+        isNavigationBusy = true
+        defer { isNavigationBusy = false }
+        guard let kept = await applyBatchUpdate(
             patch: CullingUpdatePatch(pickState: .picked),
-            targets: [value.keepPhotoId])
-        await batchUpdate(
-            patch: CullingUpdatePatch(pickState: .rejected),
-            targets: Set(value.rejectPhotoIds))
-        // 决策后服务端页/摘要已变：重取一页并在新页上重建组视图。
+            targets: [value.keepPhotoId], notify: false) else { return }
+        // 导航组列的是物理文件，挑片按逻辑资产联动。最佳帧的其他变体也必须保留。
+        guard kept.contains(value.keepPhotoId) else {
+            notice = nil
+            errorMessage = CommandError.localized("未能确认最佳帧已保留，已停止淘汰")
+            return
+        }
+        defer { postCullingChange() }
+        let targets = Set(value.rejectPhotoIds).subtracting(kept)
+        var rejected = 0
+        if !targets.isEmpty {
+            guard let written = await applyBatchUpdate(
+                patch: CullingUpdatePatch(pickState: .rejected),
+                targets: targets, notify: false) else { return }
+            rejected = targets.intersection(written).count
+        }
         await loadPage(reset: true)
-        CullingClientProjectionCache.storeBase(sessionId: sessionId, page: page)
-        await applyClientProjection(forceBaseFromCurrentPage: true, loadAheadForPerson: false)
-        notice = CullingNotice(
-            "已保留最佳帧、淘汰其余 %lld 张",
-            params: ["\(value.rejectPhotoIds.count)"])
-        postCullingChange()
+        notice = CullingNotice("已保留最佳帧、淘汰其余 %lld 张", params: ["\(rejected)"])
     }
 
     private func fileName(forPhotoId photoId: String) -> String {

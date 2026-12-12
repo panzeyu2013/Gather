@@ -1,100 +1,122 @@
 // desktop/native/gather-core/Tests/GatherTestSupport/TempHygiene.swift
-// 测试临时目录卫生：进程退出时清掉本次运行创建的临时目录。
-//
-// 背景（2026-10-30 实测，$TMPDIR = /var/folders/.../T）：
-//   · makeTempDir() 注释写“测试结束由调用方删除”，实际残留 80,486 个
-//     gather-repo-tests-*（4KB/个）；连同其它 gather-* 共 102,611 个 / 556.7MB；
-//   · ImageMetadataProvidersTests / SidecarXMPProviderIPTCTests 直接
-//     NSTemporaryDirectory() + UUID 建目录且没有 defer（单文件上万次）；
-//   · 用 Ctrl-C 或进程被杀时，即使写了 defer 也不执行（gather-junk-*.mlmodelc
-//     残留即此），所以不能只依赖各用例的 defer。
-//
-// 兜底方式：注册 atexit 钩子——
-//   ① 删除显式 track() 的路径；
-//   ② 删除 mtime >= 本进程启动时间的 `gather-*` 条目。不用“首次调用时的快照”：
-//      安装时机可能晚于并行用例的首次建目录，快照会把它们误判成“既有残留”
-//      （实测：首版快照方案漏掉 2 个 gather-replay-*.lock）；启动时刻必须取
-//      `proc_pidinfo(PROC_PIDTBSDINFO)`，不能用 `Date() - systemUptime`（那是开机时刻）。
-//      `gather-models-*`（原模型下载包/解压目录前缀，P1-6 删除下载器后已无
-//      创建点）仍显式跳过：旧机器上可能留有历史残留。
-//
-// 已知边界：atexit 不覆盖 SIGKILL；-9 中断仍可能漏。跨进程并发（scripts/test.sh all
-// 默认 core ∥ app）时由 test.sh 置 GATHER_TEST_TEMP_MULTIPROCESS=1，sweep 只删本进程
-// 登记项；未登记残留交给 test.sh 的 EXIT trap。串行/CI 行为不变（全量扫描）。
-
-import Darwin
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
-public enum TempHygiene {
-    /// 已登记、退出时删除的路径。
-    nonisolated(unsafe) private static var tracked: [String] = []
-    nonisolated(unsafe) private static var installed = false
-    private static let lock = NSLock()
-    /// 本进程启动时刻，与 install()/首次访问的时机解耦。
-    /// 注意不能用 `Date() - systemUptime`：那是**开机**时刻（本机 9-29 开机，
-    /// 首版实现因此在验证时把 5 天里攒下的 102k 个历史残留一并删了）。
-    private static let processStart: Date = {
-        var info = proc_bsdinfo()
-        let size = MemoryLayout<proc_bsdinfo>.size
-        let copied = proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &info, Int32(size))
-        guard copied == size else { return Date() }
-        let seconds = TimeInterval(info.pbi_start_tvsec)
-            + TimeInterval(info.pbi_start_tvusec) / 1_000_000
-        return Date(timeIntervalSince1970: seconds)
-    }()
+/// 每个用例独享空目录。可用 defer 提前删除，进程正常退出时兜底清理本进程的根目录。
+public func makeTempDir(prefix: String = "gather-repo-tests") throws -> String {
+    try processTempRoot.get().makeDirectory(prefix: prefix).path
+}
 
-    /// atexit 只接受无捕获的 C 回调。
-    private static let exitHandler: @convention(c) () -> Void = {
-        TempHygiene.sweep()
+/// 创建或截断临时夹具文件。只要求关闭后立即可读，无需逐文件同步到持久存储。
+public func writeTempFile(in dir: String, name: String, content: Data = Data("fake-image-bytes".utf8)) throws -> String {
+    guard !dir.isEmpty, !dir.contains("\0"), !name.isEmpty, !name.contains("/"), !name.contains("\0") else {
+        throw CocoaError(.fileWriteInvalidFileName)
     }
-
-    /// 安装钩子；重复调用无副作用。
-    public static func install() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !installed else { return }
-        installed = true
-        atexit(exitHandler)
-    }
-
-    /// 登记一个目录/文件，正常退出时删除。
-    public static func track(_ url: URL) {
-        track(path: url.path)
-    }
-
-    public static func track(path: String) {
-        install()
-        lock.lock()
-        tracked.append(path)
-        lock.unlock()
-    }
-
-    /// atexit 入口：先删显式登记项，再删本次运行新增的 `gather-*` 条目。
-    public static func sweep() {
-        lock.lock()
-        let trackedPaths = tracked
-        lock.unlock()
-
-        let fileManager = FileManager.default
-        for path in trackedPaths {
-            try? fileManager.removeItem(atPath: path)
+    let path = dir + "/" + name
+    // 新文件只需一次 open。重写时先验证已打开的文件，再截断同一描述符，
+    // 避免改写另一个夹具的硬链接，或在无读端的 FIFO 上一直等待。
+    let flags = O_WRONLY | O_CLOEXEC | O_NOFOLLOW
+    var descriptor = open(path, flags | O_CREAT | O_EXCL, 0o600)
+    let rewriting = descriptor < 0 && errno == EEXIST
+    if rewriting { descriptor = open(path, flags | O_NONBLOCK) }
+    guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    if rewriting {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+            throw POSIXError(.EINVAL)
         }
-        // 跨进程并行（scripts/test.sh all 默认 core∥app）：macOS 的 Foundation 不认
-        // TMPDIR，两包共享 /var/folders/T，各自 atexit 的"未登记 gather-*"扫描会误删
-        // 另一包正在用的目录。此时只清本进程显式登记项，未登记残留由 test.sh 的
-        // EXIT trap 统一清理；串行/CI 行为不变。
-        if ProcessInfo.processInfo.environment["GATHER_TEST_TEMP_MULTIPROCESS"] == "1" {
-            return
+        try file.truncate(atOffset: 0)
+    }
+    try file.write(contentsOf: content)
+    try file.close()
+    return path
+}
+
+// Swift 只初始化一次。退出时无需锁、逐条登记或扫描其他进程共享的 TMPDIR。
+private let processTempRoot: Result<TempHygiene, Error> = Result {
+    let owner = try TempHygiene(parent: testTempRoot())
+    atexit { try? processTempRoot.get().sweep(environment: ProcessInfo.processInfo.environment) }
+    return owner
+}
+
+package struct TempHygiene: Sendable {
+    private let root: URL
+    private let device: dev_t
+    private let inode: ino_t
+    private let pid = getpid()
+    private var marker: URL { root.appendingPathComponent(".gather-temp-owner") }
+    private var markerContents: Data { Data("\(pid)\n".utf8) }
+
+    package init(parent: URL) throws {
+        root = parent.appendingPathComponent("gather-repo-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+        )
+        var info = stat()
+        guard lstat(root.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+            throw CocoaError(.fileWriteUnknown)
         }
-        let tempDir = testTempRoot()
-        let names = (try? fileManager.contentsOfDirectory(atPath: tempDir.path)) ?? []
-        for name in names {
-            guard name.hasPrefix("gather-"), !name.hasPrefix("gather-models") else { continue }
-            let url = tempDir.appendingPathComponent(name)
-            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
-                .contentModificationDate
-            guard let modified, modified >= processStart else { continue }
-            try? fileManager.removeItem(at: url)
+        device = info.st_dev
+        inode = info.st_ino
+        // 异常退出跳过 atexit。scripts/test.sh --clean-temp 可据此识别已退出的测试进程。
+        try markerContents.write(to: marker, options: .withoutOverwriting)
+    }
+
+    package func makeDirectory(prefix: String) throws -> URL {
+        guard !prefix.contains("/"), !prefix.contains("\0") else { throw CocoaError(.fileWriteInvalidFileName) }
+        guard ownsRoot else { throw CocoaError(.fileWriteNoPermission) }
+        let dir = root.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        return dir
+    }
+
+    package func sweep(environment: [String: String]) {
+        for key in ["TEST_LOG", "TEST_EVENT_STREAM"] {
+            if let path = environment[key], !path.isEmpty, traversesRoot(path) { return }
         }
+        var info = stat()
+        guard ownsRoot,
+              lstat(marker.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size == markerContents.count, (try? Data(contentsOf: marker)) == markerContents
+        else { return }
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private var ownsRoot: Bool {
+        var info = stat()
+        return getpid() == pid && lstat(root.path, &info) == 0 && isRoot(info)
+    }
+
+    private func isRoot(_ info: stat) -> Bool {
+        info.st_mode & S_IFMT == S_IFDIR && info.st_dev == device && info.st_ino == inode
+    }
+
+    // 逐层检查显式输出路径，既保护链接本身，也保护中间链接和最终目标的祖先。
+    // 单独比较 resolvingSymlinksInPath() 会漏掉从目录内再次指向外面的链接。
+    private func traversesRoot(_ path: String) -> Bool {
+        var parent = path.hasPrefix("/") ? "/" : FileManager.default.currentDirectoryPath
+        var remaining = Array(path.split(separator: "/").reversed())
+        var links = 0
+        while let component = remaining.popLast() {
+            let item = (parent as NSString).appendingPathComponent(String(component))
+            var info = stat()
+            guard lstat(item, &info) == 0 else { return errno != ENOENT }
+            if isRoot(info) { return true }
+            if info.st_mode & S_IFMT == S_IFLNK {
+                links += 1
+                guard links <= 40, let target = try? FileManager.default.destinationOfSymbolicLink(atPath: item)
+                else { return true }
+                if target.hasPrefix("/") { parent = "/" }
+                remaining.append(contentsOf: target.split(separator: "/").reversed())
+            } else {
+                parent = item
+            }
+        }
+        return false
     }
 }

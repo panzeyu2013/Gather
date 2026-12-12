@@ -58,20 +58,6 @@ public actor MaintenanceService {
         self.isOtherInstanceRunning = isOtherInstanceRunning
     }
 
-    private func beginBackup() -> Bool {
-        if isBackingUp { return false }
-        isBackingUp = true
-        return true
-    }
-
-    private func endBackup() {
-        isBackingUp = false
-    }
-
-    private func backupBusy() -> Bool {
-        isBackingUp
-    }
-
     // MARK: - 备份
 
     public func backup(trigger: BackupTrigger = .manual) async throws -> BackupRecord {
@@ -107,10 +93,9 @@ public actor MaintenanceService {
         guard let database else {
             throw MaintenanceError.backupFailed("数据库不可用")
         }
-        guard beginBackup() else {
-            throw MaintenanceError.backupBusy
-        }
-        defer { endBackup() }
+        guard !isBackingUp else { throw MaintenanceError.backupBusy }
+        isBackingUp = true
+        defer { isBackingUp = false }
 
         let dbPath = database.path
         guard !RestoreCoordinator.hasPending(dbPath: dbPath) else {
@@ -162,15 +147,16 @@ public actor MaintenanceService {
         BestEffort.attempt("backup wal checkpoint") {
             _ = try connection.exec("PRAGMA wal_checkpoint(TRUNCATE);")
         }
-        let escaped = urls.partial.path.replacingOccurrences(of: "'", with: "''")
         var attempt = 0
         while true {
-            // 每次重试前清掉残留：VACUUM INTO 目标已存在必然失败，会掩盖真实原因。
-            BestEffort.attempt("remove stale partial backup") {
-                try FileManager.default.removeItem(atPath: urls.partial.path)
+            // 首次尝试前已清理历史 partial，只有重试才可能留下本次的半成品。
+            if attempt > 0, FileManager.default.fileExists(atPath: urls.partial.path) {
+                BestEffort.attempt("remove stale partial backup") {
+                    try FileManager.default.removeItem(at: urls.partial)
+                }
             }
             do {
-                try connection.exec("VACUUM INTO '\(escaped)';")
+                try connection.vacuumIntoBackup(at: urls.partial.path, sourceBytes: dbSize)
                 break
             } catch {
                 attempt += 1
@@ -194,6 +180,7 @@ public actor MaintenanceService {
             }
         }
 
+        var published = false
         do {
             // VACUUM INTO 产物在 rename 前就可能被读取；先收紧到 0600 再校验。
             do {
@@ -214,10 +201,9 @@ public actor MaintenanceService {
                 verified: true,
                 sha256: verification.sha256
             )
-            BestEffort.attempt("remove previous backup") {
-                try FileManager.default.removeItem(at: urls.final)
-            }
+            // newURLs 已挑选不重名的文件。若有其它写入者后来占用，保留其文件。
             try FileManager.default.moveItem(atPath: urls.partial.path, toPath: urls.final.path)
+            published = true
             // 库内含照片路径与人脸向量：权限设置失败必须让备份失败，而不是留 0644。
             do {
                 try FileManager.default.setAttributes(
@@ -259,16 +245,17 @@ public actor MaintenanceService {
             }
             return record
         } catch {
-            BestEffort.attempt("cleanup partial backup") {
-                try FileManager.default.removeItem(at: urls.partial)
-            }
-            BestEffort.attempt("cleanup backup sidecar") {
-                try FileManager.default.removeItem(at: urls.sidecar)
-            }
-            // 本次已 rename 成功但后续（chmod/sidecar/prune）失败：删掉 final，
-            // 避免列表里出现“未校验/无 sidecar”的孤儿备份。
-            BestEffort.attempt("cleanup failed backup") {
-                try FileManager.default.removeItem(at: urls.final)
+            if published {
+                BestEffort.attempt("cleanup backup sidecar") {
+                    try FileManager.default.removeItem(at: urls.sidecar)
+                }
+                BestEffort.attempt("cleanup failed backup") {
+                    try FileManager.default.removeItem(at: urls.final)
+                }
+            } else {
+                BestEffort.attempt("cleanup partial backup") {
+                    try FileManager.default.removeItem(at: urls.partial)
+                }
             }
             if let maintenance = error as? MaintenanceError { throw maintenance }
             throw MaintenanceError.backupVerifyFailed("\(error)")
@@ -324,7 +311,7 @@ public actor MaintenanceService {
         guard !RestoreCoordinator.hasPending(dbPath: database.path) else {
             throw MaintenanceError.restoreBusy
         }
-        if backupBusy() { throw MaintenanceError.restoreBusy }
+        if isBackingUp { throw MaintenanceError.restoreBusy }
         // 与备份共用同一把目录锁：避免 backup 刚通过 journal 检查、restore 又写 journal 的竞态。
         var backupGuard: BackupLock?
         do {
@@ -556,7 +543,7 @@ public actor MaintenanceService {
     public func waitForBackup(timeout: TimeInterval) async {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if !backupBusy() { return }
+            if !isBackingUp { return }
             await BestEffort.pause(milliseconds: 100)
         }
     }

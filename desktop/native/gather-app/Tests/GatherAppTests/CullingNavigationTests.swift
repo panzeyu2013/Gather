@@ -11,22 +11,13 @@ import Foundation
 import Testing
 import GatherProtocol
 @testable import GatherUI
-@testable import GatherHost
 
 @Suite("挑片页导航组：加载/选择/跳转/合并解析", .serialized)
 @MainActor
 struct CullingNavigationTests {
     private func makeStack() -> (CullingViewModel, B8NavigationAPIStub) {
         let navigation = B8NavigationAPIStub()
-        let viewModel = CullingViewModel(
-            sessionId: "s-nav",
-            culling: B8CullingAPIStub(),
-            navigation: navigation,
-            metadata: B6bMetadataAPIStub(),
-            jobs: B5bJobAPIStub(),
-            quality: B5bQualityAPIStub(),
-            captureOne: CaptureOneBridge()
-        )
+        let viewModel = makeCullingTestModel(sessionId: "s-nav", navigation: navigation)
         return (viewModel, navigation)
     }
 

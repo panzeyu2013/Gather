@@ -72,18 +72,26 @@ decisions back through metadata.
 ./scripts/test.sh app
 
 # Or both: ./scripts/test.sh all
+# Run just one suite
+./scripts/test.sh core --filter ReadPoolTests
 ```
 
 The local and CI test runners default to a disposable APFS RAM volume for
 `$TMPDIR` and `GATHER_TEMP_ROOT`. Scratch databases and fixtures use the volume.
 Build products, Clang modules and compiled models stay in `.build` for reuse.
-Set `GATHER_TEST_RAM=0` to opt out for one run.
+Set `GATHER_TEST_RAM=0` to opt out for one run. The 2 GB backup benchmark
+defaults to disk because its database and snapshot exceed the RAM volume.
 
-The local Core runner puts tests that touch process-global logger or SQLite
-state in a separate serial batch. Use `./scripts/test.sh <core|app> --no-parallel`
-for a single serial pass. CI uses `scripts/run-swift-tests.sh` with a 20-minute
-watchdog and retains the full log on failure. Serial execution prevents blocking
-locks from starving the CI runner's cooperative thread pool.
+`scripts/test.sh all` runs the packages concurrently. Core uses two batches to isolate
+suites that change process-wide logger or SQLite settings. With `--filter`,
+core runs just the matching tests in one serial batch. Use `--no-parallel`
+to run either package in one serial batch.
+
+CI sets `GATHER_STRICT_SOURCES=1` for both the warnings check and the test
+build so SwiftPM can reuse compiled production modules. It runs each package
+serially through `scripts/run-swift-tests.sh` with a log file and a 20-minute
+watchdog. The workflow's `Core tests` step explains how
+blocking locks can exhaust the cooperative thread pool on a 3–4 vCPU runner.
 
 The default suites are correctness-only. Quality/recall/F1 baselines and
 CoreML/Vision model inference are opt-in and run manually (the scheduled nightly

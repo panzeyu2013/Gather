@@ -132,11 +132,7 @@ public final class PhotoRepo: Sendable {
     /// 此处仅排序别名：SQL 文本稳定，便于语句缓存；不再本地维护字面量清单）。
     public static let rawExtensions: [String] = PhotoFileTypes.sortedRawExtensions
 
-    /// TS: RAW_EXTENSION_LIKE_SQL —— 由 RAW_EXTENSIONS 推导的 SQL 片段
-    /// （`(p2.filename LIKE '%.nef' OR ...)`，需 p2 表别名：LIKE 对 ASCII 默认不区分大小写，不包 LOWER）。
-    /// RAW 变体判定（按文件名扩展名）的**唯一**定义，别名可换。
-    /// 整个 OR 链外包一层括号：嵌入 AND/OR 复合表达式时优先级才正确
-    /// （CASE WHEN / ORDER BY 单表达式位置本可省略，收敛为一种安全形态）。
+    // 按含点的后缀长度分组，使用 SQLite 的 ASCII NOCASE 比较，避免为每行构造小写副本。
     private static let rawSuffixes = Dictionary(grouping: rawExtensions, by: \.count)
         .sorted { $0.key < $1.key }
         .map { (length: $0.key, literals: $0.value.map { "'\($0)'" }.joined(separator: ", ")) }
@@ -152,7 +148,7 @@ public final class PhotoRepo: Sendable {
     /// （rowid = 导入顺序 ⇒ 展示顺序稳定）。asset 为空时短路文件名检查。
     ///
     /// 必须全仓共用：图库全局查询（FilterEngine.filterGlobally 的
-    /// representatives）与挑片分组（CullingDecisionService.preferredRowPredicate）若各写
+    /// representatives）与挑片分组（CullingAssetPageQuery）若各写
     /// 一份，同一资产在两页会显示成不同的照片（RAW/JPEG 变体各自的缩略图与
     /// 元数据），且筛选计数与页内容会互相矛盾。
     public static func preferredRowOrderSQL(alias: String) -> String {
@@ -166,6 +162,31 @@ public final class PhotoRepo: Sendable {
 
     static func rawPreferenceSQL(alias: String) -> String {
         "CASE WHEN \(alias).asset_id IS NULL OR \(alias).asset_id = '' THEN 0 WHEN \(rawVariantSQL(alias: alias)) THEN 1 ELSE 0 END"
+    }
+
+    /// 分组查询的 FROM 片段，提供 chosen.gid 和代表行 p。每组只扫描一次，避免逐张回查变体。
+    /// 参数依次为会话、可选的限定会话和照片 ID。限定时仍在整组可见照片中选代表。
+    static func representativeSourceSQL(photoIdCount: Int? = nil) -> String {
+        var sql = """
+            SELECT COALESCE(NULLIF(p2.asset_id, ''), p2.id) AS gid,
+                   \(preferredGroupRowIDSQL(alias: "p2")) AS representative
+            FROM photos p2
+            WHERE p2.session_id = ? AND p2.id IS NOT NULL AND \(PhotoVisibility.visiblePredicate(alias: "p2"))
+            """
+        if let photoIdCount {
+            let placeholders = Array(repeating: "?", count: photoIdCount).joined(separator: ",")
+            sql += """
+
+                  AND COALESCE(NULLIF(p2.asset_id, ''), p2.id) IN (
+                    SELECT COALESCE(NULLIF(p3.asset_id, ''), p3.id)
+                    FROM photos p3 WHERE p3.session_id = ? AND p3.id IN (\(placeholders))
+                  )
+                """
+        }
+        return """
+            FROM (\(sql) GROUP BY gid) chosen
+            CROSS JOIN photos p ON p.rowid = chosen.representative
+            """
     }
 
     private let connection: DBConnection

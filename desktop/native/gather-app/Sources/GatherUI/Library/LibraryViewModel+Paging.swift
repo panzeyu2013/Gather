@@ -17,13 +17,11 @@ extension LibraryViewModel {
     }
 
     public func goToPage(_ target: Int) {
-        // TS 分页边界：下一页按钮在 (page+1)*PAGE >= total 时禁用。
-        let maxPage = max(0, Int(ceil(Double(total) / Double(Self.pageSize))) - 1)
-        guard target >= 0, target <= maxPage, target != page else { return }
-        fetchTask?.cancel()
-        fetchTask = Task { [weak self] in
-            await self?.fetchPage(target, isFirst: false)
-        }
+        let maxPage = max(0, total - 1) / Self.pageSize
+        guard target >= 0, target <= maxPage, target != page, target != pendingPage else { return }
+        // 新筛选首页返回前，旧结果的 total 不能用于翻页。
+        guard page != 0 || pendingPage != 0 else { return }
+        requestPage(target)
     }
 
     public var hasNextPage: Bool {

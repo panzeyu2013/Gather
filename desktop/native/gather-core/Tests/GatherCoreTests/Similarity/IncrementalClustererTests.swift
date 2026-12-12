@@ -9,61 +9,8 @@
 
 import Foundation
 import Testing
-@testable import GatherApplication
 @testable import GatherProtocol
 @testable import GatherAnalysis
-
-// MARK: - 确定性随机（SplitMix64，测试可复现）
-
-private struct SeededRandom {
-    private var state: UInt64
-
-    init(seed: UInt64) { state = seed }
-
-    mutating func next() -> UInt64 {
-        state &+= 0x9E37_79B9_7F4A_7C15
-        var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-        return z ^ (z >> 31)
-    }
-
-    mutating func int(_ upperBound: Int) -> Int {
-        upperBound <= 0 ? 0 : Int(next() % UInt64(upperBound))
-    }
-
-    mutating func randomHash() -> UInt64 { next() }
-
-    mutating func mutate(_ value: UInt64, maxBits: Int) -> UInt64 {
-        var result = value
-        let flips = 1 + int(max(1, maxBits))
-        for _ in 0..<flips { result ^= UInt64(1) << UInt64(int(64)) }
-        return result
-    }
-}
-
-private func hex(_ value: UInt64) -> String {
-    let raw = String(value, radix: 16)
-    return String(repeating: "0", count: max(0, 16 - raw.count)) + raw
-}
-
-private func entries(_ pairs: [(String, UInt64)]) -> [HashEntry] {
-    pairs.map { HashEntry(photoId: $0.0, hash: hex($0.1)) }
-}
-
-/// 对账断言：增量结果与全量引擎结果在划分/组顺序/代表图/未成组集合上一致。
-private func expectEquivalent(
-    _ actual: ClusterResult,
-    _ expected: ClusterResult,
-    _ context: String = ""
-) {
-    #expect(actual.groups.count == expected.groups.count, "组数不一致 \(context)")
-    for (actualGroup, expectedGroup) in zip(actual.groups, expected.groups) {
-        #expect(actualGroup.first == expectedGroup.first, "代表图/组顺序不一致 \(context)")
-        #expect(Set(actualGroup) == Set(expectedGroup), "划分不一致 \(context)")
-    }
-    #expect(actual.ungrouped == expected.ungrouped, "未成组集合不一致 \(context)")
-}
 
 private func fullResult(
     _ list: [HashEntry],
@@ -95,7 +42,7 @@ struct IncrementalClustererUpdateTests {
         // 两个 3 张的簇：base 与 base ^ 0xFF（最小跨簇距离 6 > 阈值 4）。
         let base: UInt64 = 0xAAAA_AAAA_AAAA_AAAA
         let far = base ^ 0b11111111
-        var list = entries([
+        var list = graphEntries([
             ("a1", base),
             ("a2", base ^ 0b1),
             ("a3", base ^ 0b11),
@@ -109,7 +56,7 @@ struct IncrementalClustererUpdateTests {
         #expect(result.ungrouped.isEmpty)
 
         // 桥接照片：与 base 距离 4、与 far 距离 4 → 两簇合并为一组 7 张。
-        list.append(HashEntry(photoId: "bridge", hash: hex(base ^ 0b1111)))
+        list.append(HashEntry(photoId: "bridge", hash: graphHex(base ^ 0b1111)))
         let outcome = try IncrementalClusterer.update(
             state: initial, entries: list, minGroupSize: 2, threshold: 4
         )
@@ -118,14 +65,14 @@ struct IncrementalClustererUpdateTests {
         result = IncrementalClusterer.result(state: outcome.state, entries: list, minGroupSize: 2)
         #expect(result.groups.count == 1)
         #expect(Set(result.groups[0]) == Set(["a1", "a2", "a3", "b1", "b2", "b3", "bridge"]))
-        expectEquivalent(result, try fullResult(list, threshold: 4, minGroupSize: 2), "桥接合并")
+        expectEquivalentClusters(result, try fullResult(list, threshold: 4, minGroupSize: 2), "桥接合并")
     }
 
     @Test("移除桥接照片后分量拆分")
     func removalSplitsComponent() throws {
         let base: UInt64 = 0x1234_5678_9ABC_DEF0
         let far = base ^ 0b11111111
-        var list = entries([
+        var list = graphEntries([
             ("a1", base), ("a2", base ^ 0b1), ("a3", base ^ 0b11),
             ("b1", far), ("b2", far ^ 0b1), ("b3", far ^ 0b11),
             ("bridge", base ^ 0b1111),
@@ -141,77 +88,78 @@ struct IncrementalClustererUpdateTests {
         #expect(outcome.summary.addedCount == 0)
         let result = IncrementalClusterer.result(state: outcome.state, entries: list, minGroupSize: 2)
         #expect(result.groups.count == 2)
-        expectEquivalent(result, try fullResult(list, threshold: 4, minGroupSize: 2), "移除桥接")
+        expectEquivalentClusters(result, try fullResult(list, threshold: 4, minGroupSize: 2), "移除桥接")
     }
 
     @Test("哈希变化按移除 + 新增处理并保持全量一致")
     func hashChangeBehavesAsRemoveAndAdd() throws {
         let base: UInt64 = 0x0F0F_0F0F_0F0F_0F0F
-        var list = entries([
+        var list = graphEntries([
             ("a1", base), ("a2", base ^ 0b1), ("a3", base ^ 0b11),
             ("b1", base ^ 0b111111), ("b2", base ^ 0b111111 ^ 0b1),
         ])
         let initial = try fullState(entries: list, minGroupSize: 2, threshold: 4)
 
         // a3 换成完全不同的哈希 → 原簇只剩 2 张，新哈希与 b 组相连。
-        list[2] = HashEntry(photoId: "a3", hash: hex(base ^ 0b111111 ^ 0b11))
+        list[2] = HashEntry(photoId: "a3", hash: graphHex(base ^ 0b111111 ^ 0b11))
         let outcome = try IncrementalClusterer.update(
             state: initial, entries: list, minGroupSize: 2, threshold: 4
         )
         #expect(outcome.summary.changedCount == 1)
         #expect(outcome.summary.addedCount == 0)
         let result = IncrementalClusterer.result(state: outcome.state, entries: list, minGroupSize: 2)
-        expectEquivalent(result, try fullResult(list, threshold: 4, minGroupSize: 2), "哈希变化")
+        expectEquivalentClusters(result, try fullResult(list, threshold: 4, minGroupSize: 2), "哈希变化")
     }
 
     @Test("次阈值对在第三张到来后成组（分量可增长为簇）")
     func subThresholdPairBecomesGroup() throws {
         let base: UInt64 = 0x00FF_00FF_00FF_00FF
-        var list = entries([("p1", base), ("p2", base ^ 0b1)])
+        var list = graphEntries([("p1", base), ("p2", base ^ 0b1)])
         let initial = try fullState(entries: list, minGroupSize: 3, threshold: 4)
         #expect(IncrementalClusterer.result(state: initial, entries: list, minGroupSize: 3).groups.isEmpty)
         #expect(initial.components.count == 1)
 
-        list.append(HashEntry(photoId: "p3", hash: hex(base ^ 0b11)))
+        list.append(HashEntry(photoId: "p3", hash: graphHex(base ^ 0b11)))
         let outcome = try IncrementalClusterer.update(
             state: initial, entries: list, minGroupSize: 3, threshold: 4
         )
         let result = IncrementalClusterer.result(state: outcome.state, entries: list, minGroupSize: 3)
         #expect(result.groups.count == 1)
         #expect(Set(result.groups[0]) == Set(["p1", "p2", "p3"]))
-        expectEquivalent(result, try fullResult(list, threshold: 4, minGroupSize: 3), "次阈值增长")
+        expectEquivalentClusters(result, try fullResult(list, threshold: 4, minGroupSize: 3), "次阈值增长")
     }
 
     @Test("度门控语义与全量一致（minGroupSize >= 4 的链与星形）")
     func degreeGateMatchesEngine() throws {
         // 4 张链：max degree = 2，degree + 1 < 4 → 全量不成组，增量也不得成组。
         let chainBase: UInt64 = 0xFFFF_0000_FFFF_0000
-        var list = entries([
+        var list = graphEntries([
             ("c0", chainBase), ("c1", chainBase ^ 0b1),
             ("c2", chainBase ^ 0b11), ("c3", chainBase ^ 0b111),
         ])
         for minGroupSize in [2, 3, 4, 5] {
-            let state = try fullState(entries: list, minGroupSize: minGroupSize, threshold: 4)
+            let state = try fullState(entries: list, minGroupSize: minGroupSize, threshold: 1)
             let result = IncrementalClusterer.result(state: state, entries: list, minGroupSize: minGroupSize)
-            expectEquivalent(result, try fullResult(list, threshold: 4, minGroupSize: minGroupSize), "链 min=\(minGroupSize)")
+            #expect(result.groups.isEmpty == (minGroupSize >= 4))
+            expectEquivalentClusters(result, try fullResult(list, threshold: 1, minGroupSize: minGroupSize), "链 min=\(minGroupSize)")
         }
 
         // 星形：中心与 4 个叶相连（degree 4）→ minGroupSize = 5 时成组。
         let center: UInt64 = 0x0F0F_0F0F_0F0F_0F0F
-        list = entries([
+        list = graphEntries([
             ("s0", center),
             ("s1", center ^ 0b1), ("s2", center ^ 0b10),
             ("s3", center ^ 0b100), ("s4", center ^ 0b1000),
         ])
-        let starState = try fullState(entries: list, minGroupSize: 5, threshold: 4)
+        let starState = try fullState(entries: list, minGroupSize: 5, threshold: 1)
         let starResult = IncrementalClusterer.result(state: starState, entries: list, minGroupSize: 5)
         #expect(starResult.groups.count == 1)
-        expectEquivalent(starResult, try fullResult(list, threshold: 4, minGroupSize: 5), "星形")
+        expectEquivalentClusters(starResult, try fullResult(list, threshold: 1, minGroupSize: 5), "星形")
     }
 
     @Test("无变化更新为幂等，且不重算任何分量")
     func noChangeUpdateIsIdentity() throws {
-        let list = entries([("p1", 0x1), ("p2", 0x3), ("p3", 0x30), ("p4", 0x33)])
+        let list = graphEntries([("p1", 0x1), ("p2", 0x3), ("p3", 0x30), ("p4", 0x33)])
         let state = try fullState(entries: list, minGroupSize: 2, threshold: 2)
         let outcome = try IncrementalClusterer.update(state: state, entries: list, minGroupSize: 2, threshold: 2)
         #expect(outcome.summary.addedCount == 0)
@@ -247,7 +195,7 @@ struct IncrementalClustererUpdateTests {
         ]
         let state = try fullState(entries: list, minGroupSize: 2, threshold: 4)
         let result = IncrementalClusterer.result(state: state, entries: list, minGroupSize: 2)
-        expectEquivalent(result, try fullResult(list, threshold: 4, minGroupSize: 2), "长哈希")
+        expectEquivalentClusters(result, try fullResult(list, threshold: 4, minGroupSize: 2), "长哈希")
     }
 }
 
@@ -274,11 +222,11 @@ struct IncrementalClustererReconciliationTests {
         MatrixConfig(seed: 5, threshold: 0, minGroupSize: 2),
     ])
     func randomOperationMatrix(config: MatrixConfig) throws {
-        var random = SeededRandom(seed: config.seed)
+        var random = ClusterGraphRandom(seed: config.seed)
         let threshold = config.threshold
         let minGroupSize = config.minGroupSize
 
-        // 初始 24 张：一半为随机基底的邻域（成组），一半独立随机。
+        // 初始 36 张：12 对近邻 + 12 张独立随机。
         var list: [HashEntry] = []
         var nextId = 0
         func newId() -> String {
@@ -286,20 +234,20 @@ struct IncrementalClustererReconciliationTests {
             return "p\(nextId)"
         }
         for _ in 0..<12 {
-            let base = random.randomHash()
-            list.append(HashEntry(photoId: newId(), hash: hex(base)))
-            list.append(HashEntry(photoId: newId(), hash: hex(random.mutate(base, maxBits: max(1, threshold)))))
+            let base = random.next()
+            list.append(HashEntry(photoId: newId(), hash: graphHex(base)))
+            list.append(HashEntry(photoId: newId(), hash: graphHex(random.mutate(base, maxBits: max(1, threshold)))))
         }
         for _ in 0..<12 {
-            list.append(HashEntry(photoId: newId(), hash: hex(random.randomHash())))
+            list.append(HashEntry(photoId: newId(), hash: graphHex(random.next())))
         }
 
-        var state = try fullState(
-            entries: list, minGroupSize: minGroupSize, threshold: threshold
-        )
-        expectEquivalent(
+        let initial = try ClusterGraphPipeline.run(
+            entries: list, threshold: threshold, minGroupSize: minGroupSize)
+        var state = try #require(initial.state)
+        expectEquivalentClusters(
             IncrementalClusterer.result(state: state, entries: list, minGroupSize: minGroupSize),
-            try fullResult(list, threshold: threshold, minGroupSize: minGroupSize),
+            initial.result,
             "初始状态"
         )
 
@@ -310,13 +258,13 @@ struct IncrementalClustererReconciliationTests {
                 operationCounts[0] += 1
                 // 新增：60% 邻域（挂到已有照片附近），40% 独立随机。
                 if list.isEmpty || random.int(10) < 4 {
-                    list.append(HashEntry(photoId: newId(), hash: hex(random.randomHash())))
+                    list.append(HashEntry(photoId: newId(), hash: graphHex(random.next())))
                 } else {
                     let anchor = list[random.int(list.count)].hash
                     let anchorValue = UInt64(anchor, radix: 16) ?? 0
                     list.append(HashEntry(
                         photoId: newId(),
-                        hash: hex(random.mutate(anchorValue, maxBits: max(1, threshold)))
+                        hash: graphHex(random.mutate(anchorValue, maxBits: max(1, threshold)))
                     ))
                 }
             case 3, 4:
@@ -334,7 +282,7 @@ struct IncrementalClustererReconciliationTests {
                     let value = UInt64(list[index].hash, radix: 16) ?? 0
                     list[index] = HashEntry(
                         photoId: list[index].photoId,
-                        hash: hex(random.mutate(value, maxBits: max(1, threshold + 2)))
+                        hash: graphHex(random.mutate(value, maxBits: max(1, threshold + 2)))
                     )
                 }
             case 7, 8:
@@ -357,15 +305,12 @@ struct IncrementalClustererReconciliationTests {
             let incremental = IncrementalClusterer.result(
                 state: state, entries: list, minGroupSize: minGroupSize
             )
-            expectEquivalent(
-                incremental,
-                try fullResult(list, threshold: threshold, minGroupSize: minGroupSize),
-                "seed=\(config.seed) step=\(step) n=\(list.count)"
-            )
-            // 状态自身也要与全量构建一致（供下次增量复用）。
-            let rebuilt = try fullState(
-                entries: list, minGroupSize: minGroupSize, threshold: threshold
-            )
+            // 单次全量重算同时校验分组结果与可复用状态。
+            let full = try ClusterGraphPipeline.run(
+                entries: list, threshold: threshold, minGroupSize: minGroupSize)
+            expectEquivalentClusters(incremental, full.result, "seed=\(config.seed) step=\(step) n=\(list.count)")
+            let rebuilt = try #require(full.state)
+            #expect(state.hashes == rebuilt.hashes, "哈希不一致 seed=\(config.seed) step=\(step)")
             #expect(state.components == rebuilt.components, "分量不一致 seed=\(config.seed) step=\(step)")
             #expect(state.groups == rebuilt.groups, "簇不一致 seed=\(config.seed) step=\(step)")
         }
@@ -390,7 +335,7 @@ struct IncrementalClustererReuseTests {
             for member in 0..<8 {
                 list.append(HashEntry(
                     photoId: "c\(clusterIndex)-\(member)",
-                    hash: hex(clusterBase ^ UInt64(member % 4))))
+                    hash: graphHex(clusterBase ^ UInt64(member % 4))))
             }
         }
         let state = try fullState(entries: list, minGroupSize: 2, threshold: 8)
@@ -401,7 +346,7 @@ struct IncrementalClustererReuseTests {
         for index in 0..<2 {
             list.append(HashEntry(
                 photoId: "new-\(index)",
-                hash: hex(touchedBase ^ UInt64(index % 4))))
+                hash: graphHex(touchedBase ^ UInt64(index % 4))))
         }
 
         let outcome = try IncrementalClusterer.update(

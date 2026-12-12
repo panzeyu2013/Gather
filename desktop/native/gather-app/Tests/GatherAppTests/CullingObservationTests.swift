@@ -17,22 +17,13 @@ import Observation
 import GatherTestSupport
 import GatherProtocol
 @testable import GatherUI
-@testable import GatherHost
 
-@Suite("CtillingViewModel Observation 哨兵", .serialized)
+@Suite("CullingViewModel Observation 哨兵", .serialized)
 @MainActor
 struct CullingObservationTests {
     @Test("读 root 的转发属性会被追踪：改状态触发 onChange")
     func forwardingPropertiesAreTracked() throws {
-        let viewModel = CullingViewModel(
-            sessionId: "s-obs",
-            culling: B8CullingAPIStub(),
-            navigation: B8NavigationAPIStub(),
-            metadata: B6bMetadataAPIStub(),
-            jobs: B5bJobAPIStub(),
-            quality: B5bQualityAPIStub(),
-            captureOne: CaptureOneBridge()
-        )
+        let viewModel = makeCullingTestModel(sessionId: "s-obs")
         struct Probe { var fired = false }
         let probe = LockedBox(Probe())
         withObservationTracking {

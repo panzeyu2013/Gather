@@ -4,12 +4,9 @@
 import Foundation
 import GatherProtocol
 
-/// 加载期间被排队的单拍决策（P0-4）：只保留最后一次按键。
-///
-/// Wave4a / B1：除了补丁本身，还冻结按键落下的**目标快照**。加载期间页面/筛选/
-/// 范围可能整体换掉（currentPhotoId 回退到新页首张、选择集被清空），重放时如果
-/// 直接按"当前"执行会把标记写到用户没看过的照片上；flush 时快照不一致就丢弃。
+/// 加载中只保留最后一拍，冻结请求代数、目标照片与选择范围。
 struct PendingCullingCommit: Equatable {
+    var loadGeneration: Int
     var patch: CullingUpdatePatch
     var shouldAdvance: Bool
     /// 单张决策的目标（selectedPhotoIds 为空时 = 入队时的 currentAsset.photo.id）；
@@ -25,25 +22,6 @@ struct PendingCullingCommit: Equatable {
 }
 
 extension CullingViewModel {
-    private func applyDecisionStates(_ states: [AssetCullingState]) {
-        guard let page else { return }
-        // 共享 sidecar 的跨 chunk 更新可能重复返回同一照片；用覆盖合并而不是
-        // Dictionary(uniqueKeysWithValues:)（后者遇到重复键会直接 trap）。
-        var byId: [String: AssetCullingState] = [:]
-        for state in states { byId[state.photoId] = state }
-        var assets = page.assets
-        for index in assets.indices where byId[assets[index].photo.id] != nil {
-            assets[index].state = byId[assets[index].photo.id]!
-        }
-        pageVersion += 1
-        self.page = CullingPage(
-            assets: assets,
-            total: page.total,
-            nextCursor: page.nextCursor
-        )
-    }
-
-
     private func markHistoryOperation(_ id: Int, undone: Bool) {
         guard let index = history.firstIndex(where: { $0.id == id }) else { return }
         let operation = history[index]
@@ -89,12 +67,12 @@ extension CullingViewModel {
 
     /// 撤销栈顶 = MAX(id) 未撤销（唯一规则，见 CullingHistoryRepo 文件头注）。
     public var undoOperation: CullingHistoryOperation? {
-        history.filter { !$0.undone }.max { $0.id < $1.id }
+        history.lazy.filter { !$0.undone }.max { $0.id < $1.id }
     }
 
     /// 重做栈顶 = MIN(id) 已撤销（不是列表里第一个 undone —— 列表是 id DESC）。
     public var redoOperation: CullingHistoryOperation? {
-        history.filter { $0.undone }.min { $0.id < $1.id }
+        history.lazy.filter { $0.undone }.min { $0.id < $1.id }
     }
 
     private func snapshot(of state: AssetCullingState) -> CullingStateSnapshot {
@@ -238,6 +216,8 @@ extension CullingViewModel {
         nextPhotoId: String? = nil,
         keepSelectionOnAdvance: Bool = false
     ) async {
+        guard !isShutdown, !Task.isCancelled else { return }
+        let targetVersion = commitTargetVersion
         do {
             let input = try CullingUpdateInput(
                 sessionId: sessionId,
@@ -265,7 +245,10 @@ extension CullingViewModel {
                     fields: patch.fields
                 )
             }
-            if let nextPhotoId {
+            if let nextPhotoId, !isShutdown, !Task.isCancelled, targetVersion == commitTargetVersion,
+               pageIndex(ofPhotoId: nextPhotoId) != nil {
+                isAutoAdvancing = true
+                defer { isAutoAdvancing = false }
                 currentPhotoId = nextPhotoId
                 // P1：自动前进必须同步选择集。否则连续按 P/X 时 targets 仍是上一张，
                 // 会在视图已前进的情况下反复重写同一张照片。
@@ -273,12 +256,14 @@ extension CullingViewModel {
                 // 照片」（currentOnly），不需要靠收敛选择集来防止写重复。
                 if !keepSelectionOnAdvance {
                     selectedPhotoIds = [nextPhotoId]
+                    selectionAnchorId = nextPhotoId
                     invalidateSelectionSnapshot()
                 }
             }
             postCullingChange()
             refreshSilently()
         } catch {
+            refreshTask?.cancel()
             pageVersion += 1
             errorMessage = CommandError(error)
         }
@@ -288,28 +273,39 @@ extension CullingViewModel {
         patch: CullingUpdatePatch,
         targets: Set<String>? = nil
     ) async {
+        guard await applyBatchUpdate(patch: patch, targets: targets ?? selectedPhotoIds) != nil else { return }
+        refreshSilently()
+    }
+
+    /// 多步决策由调用方统一刷新。任一步失败都必须中止后续写入，保留可见错误。
+    /// 返回服务端实际确认的所有变体 id。nil 表示未完成，空集合表示无变化。
+    func applyBatchUpdate(
+        patch: CullingUpdatePatch, targets: Set<String>, notify: Bool = true
+    ) async -> Set<String>? {
+        guard !isShutdown, !Task.isCancelled else { return nil }
         // P1-7：批量目标 = 完整选择集，不再与当前已加载页求交。
         // 协议单次上限 10k：超过就按 10k 分块串行提交，跨页大选择不再被“请分批”挡住。
-        let requested = Array(targets ?? selectedPhotoIds).sorted()
+        let requested = targets.sorted()
         guard !requested.isEmpty else {
             errorMessage = CommandError.localized("请选择至少一张照片")
-            return
+            return nil
         }
         // 可见项才有 before 快照；屏幕外的项由服务端返回 states，本地只刷新页。
-        let requestedSet = Set(requested)
-        let beforeByPhoto = Dictionary(
-            uniqueKeysWithValues: (page?.assets ?? []).compactMap { asset in
-                requestedSet.contains(asset.photo.id)
-                    ? (asset.photo.id, snapshot(of: asset.state))
-                    : nil
-            }
-        )
         let chunkSize = 10_000
+        var beforeByPhoto: [String: CullingStateSnapshot] = [:]
+        if requested.count <= chunkSize {
+            for id in requested {
+                if let asset = pageAsset(forPhotoId: id) { beforeByPhoto[id] = snapshot(of: asset.state) }
+            }
+        }
+        var written = Set<String>()
+        defer { if notify, !written.isEmpty { postCullingChange() } }
         var applied = 0
         var firstOperation: (id: Int, states: [AssetCullingState])?
         do {
             var index = 0
             while index < requested.count {
+                guard !isShutdown, !Task.isCancelled else { return nil }
                 let end = min(index + chunkSize, requested.count)
                 let chunk = Array(requested[index..<end])
                 let input = try CullingBatchUpdateInput(
@@ -322,9 +318,11 @@ extension CullingViewModel {
                 applyDecisionStates(states)
                 // 按请求的代表照片计数：pick 会展开资产变体、rating/label 会联动
                 // 共享 sidecar，states 行数可能大于 chunk 行数。
-                let written = Set(states.map(\.photoId))
-                applied += chunk.filter { written.contains($0) }.count
-                if firstOperation == nil, let id = results.first?.historyOperationId {
+                for state in states where patch.pickState == nil || state.pickState == patch.pickState {
+                    written.insert(state.photoId)
+                }
+                applied += chunk.count(where: written.contains)
+                if requested.count <= chunkSize, let id = results.first?.historyOperationId {
                     firstOperation = (id, states)
                 }
                 index = end
@@ -353,10 +351,11 @@ extension CullingViewModel {
                 : CullingNotice(
                     "已更新 %lld 张照片；%lld 张无变化",
                     params: ["\(applied)", "\(requested.count - applied)"])
-            postCullingChange()
-            refreshSilently()
+            return written
         } catch {
+            refreshTask?.cancel()
             pageVersion += 1
+            notice = nil
             if applied == 0 {
                 // 首块即失败：保留真实错误码/诊断，不能改写成“部分完成 0 张”。
                 errorMessage = CommandError(error)
@@ -365,6 +364,7 @@ extension CullingViewModel {
                     "批量更新部分完成：已应用 %lld 张，其余块未执行；请重新全选后再试。",
                     params: ["\(applied)"])
             }
+            return nil
         }
     }
 
@@ -386,34 +386,33 @@ extension CullingViewModel {
         // 先快照前驱、再把自己登记进链——顺序不能反。若「先 await 上一拍、后赋值」，
         // 连按三拍时第二、三拍会同时挂在第一拍上，第一拍结束后两者各自建 Task
         // 并发提交（R1 复评：仍带同一 expectedRevision 撞冲突）。
+        guard !isShutdown, !Task.isCancelled else { return }
         let previous = commitChain
+        let targetVersion = commitTargetVersion
         commitGeneration &+= 1
         let generation = commitGeneration
         // 未落地即视为忙碌：工作台据此画细进度条/角标（最后一拍结束才熄灭）。
         isCommitting = true
         let task = Task { @MainActor [weak self] in
             await previous?.value
-            guard let self else { return }
+            guard let self, !self.isShutdown, !Task.isCancelled else { return }
+            guard self.commitTargetVersion == targetVersion else {
+                self.notice = CullingNotice("目标已变化，已取消排队的操作")
+                return
+            }
             await self.performCommit(
                 patch: patch, shouldAdvance: shouldAdvance, currentOnly: currentOnly)
         }
         commitChain = task
-        await task.value
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
         if generation == commitGeneration { isCommitting = false }
     }
 
-    /// 加载期间按下的决策：登记到单槽队列（后到覆盖先到），加载结束补执行
-    /// 最后一拍。语义见 `flushPendingCommit()` 与 `CullingViewModel.pendingCommit`。
-    func queuePendingCommit(_ pending: PendingCullingCommit) {
-        pendingCommit = pending
-    }
-
-    /// 加载结束后补执行排队的那一拍（幂等：无排队 = 无操作）。
-    ///
-    /// 只重放**最后一次**按键，不叠加中途意图——重放早先拍会写到已前进的照片上。
-    /// Wave4a / B1：重放前先比对入队时的目标快照；页面/筛选/范围变化导致目标
-    /// 已不是同一批照片时**丢弃**（宁可丢这一拍，也不把标记写到用户没看过的照片上），
-    /// 并给可见 notice——不回到"静默丢键"。
+    /// 重放前必须核对加载代数。首次加载还没有照片 id，不能用另一查询的首张补位。
     func flushPendingCommit() async {
         guard let pending = pendingCommit else { return }
         pendingCommit = nil
@@ -421,7 +420,7 @@ extension CullingViewModel {
             && pending.targetServerSnapshot == selectionSnapshot
         let photoUnchanged = pending.targetPhotoId == nil
             || pending.targetPhotoId == currentAsset?.photo.id
-        guard selectionUnchanged, photoUnchanged else {
+        guard pending.loadGeneration == loadGeneration, selectionUnchanged, photoUnchanged else {
             notice = CullingNotice("加载完成后目标已变化，已丢弃加载期间排队的操作")
             return
         }
@@ -438,35 +437,24 @@ extension CullingViewModel {
         currentOnly: Bool
     ) async {
         guard !isLoading else {
-            // P0-4：旧实现在这里静默 return——连按 P/X 只有第一拍生效，用户当 bug。
-            // 改为单槽排队：加载结束立刻执行最后一次，既不丢键也不会把中途的
-            // 模糊意图叠加写盘。Wave4a / B1：同时冻结目标快照，flush 时目标变了就丢弃。
             let targets = selectedPhotoIds
-            queuePendingCommit(PendingCullingCommit(
+            let needsCurrent = currentOnly || targets.isEmpty
+            guard !needsCurrent || page == nil || currentAsset != nil else { return }
+            pendingCommit = PendingCullingCommit(
+                loadGeneration: loadGeneration,
                 patch: patch,
                 shouldAdvance: shouldAdvance,
-                // currentOnly 的目标永远是「当前这张」；批量/旧规则仍按选择集是否为空。
-                targetPhotoId: currentOnly || targets.isEmpty ? currentAsset?.photo.id : nil,
+                targetPhotoId: needsCurrent ? currentAsset?.photo.id : nil,
                 targetSelection: targets,
                 targetServerSnapshot: selectionSnapshot,
-                currentOnly: currentOnly))
+                currentOnly: currentOnly)
             return
         }
-        // B1 / 20-culling-viewer §2 P1：对比/Survey 的决策目标只有当前照片。
-        // 旧实现在这里直接看 selectedPhotoIds，于是「盯着 A 按 X」会批量标掉 B…I。
-        if currentOnly {
+        // 对比/Survey 的选择集用于构图，仅写当前照片，前进时保留选择集。
+        if currentOnly || selectedPhotoIds.isEmpty {
             guard let asset = currentAsset else { return }
             let nextId = shouldAdvance && autoAdvance ? nextPhotoId(after: asset.photo.id) : nil
-            // 对比/Survey 的自动前进只移动当前照片、保留选择集：那里的选择集是
-            // 构造画面的手段，前进时把它收敛成一张会让画面在第一次判读后就散架。
-            await update(
-                asset, patch: patch, nextPhotoId: nextId, keepSelectionOnAdvance: true)
-            return
-        }
-        guard !selectedPhotoIds.isEmpty else {
-            guard let asset = currentAsset else { return }
-            let nextId = shouldAdvance && autoAdvance ? nextPhotoId(after: asset.photo.id) : nil
-            await update(asset, patch: patch, nextPhotoId: nextId)
+            await update(asset, patch: patch, nextPhotoId: nextId, keepSelectionOnAdvance: currentOnly)
             return
         }
         let targets = Array(selectedPhotoIds)
@@ -474,8 +462,7 @@ extension CullingViewModel {
         let snapshot = selectionSnapshot.flatMap { snap in
             snap.count == selectedPhotoIds.count && !snap.idsHash.isEmpty ? snap : nil
         }
-        let loaded = Set(page?.assets.map { $0.photo.id } ?? [])
-        let visible = targets.filter { loaded.contains($0) }
+        let visible = targets.filter { pageIndex(ofPhotoId: $0) != nil }
         if visible.count < targets.count {
             // 有屏幕外照片：先让用户看到影响面。范围快照由服务端重算 + hash 绑定；
             // 显式选择按 id 分块提交——两条路都必须先确认再执行。
@@ -628,7 +615,9 @@ extension CullingViewModel {
         }
         let summary: SelectionSummary?
         if selectionCount > 0, let assets = page?.assets {
-            let selected = assets.filter { selectedPhotoIds.contains($0.photo.id) }
+            let selected = selectionCount < assets.count
+                ? selectedPhotoIds.compactMap { pageAsset(forPhotoId: $0) }
+                : assets.filter { selectedPhotoIds.contains($0.photo.id) }
             summary = selected.isEmpty ? nil : SelectionSummary(
                 selectedCount: selectionCount,
                 loadedCount: selected.count,
@@ -666,42 +655,29 @@ extension CullingViewModel {
 
     /// TS advance：←/→ 翻页；到达已加载窗口末尾且还有下一页时后台加载。
     public func advanceCurrent() {
-        guard let assets = page?.assets, !assets.isEmpty else { return }
-        if let current = currentPhotoId, let index = pageIndex(ofPhotoId: current) {
-            if index < assets.count - 1 {
-                let next = assets[index + 1].photo.id
-                currentPhotoId = next
-                selectedPhotoIds = [next]
-                selectionAnchorId = next
-                invalidateSelectionSnapshot()
-            } else if hasMore {
-                // 末张：加载下一页后真正前进到新页首张（否则停在末张，看起来像卡住）。
-                Task {
-                    await loadMore()
-                    guard let assets = page?.assets,
-                          let current = currentPhotoId,
-                          let index = pageIndex(ofPhotoId: current),
-                          index + 1 < assets.count
-                    else { return }
-                    currentPhotoId = assets[index + 1].photo.id
-                    selectedPhotoIds = [assets[index + 1].photo.id]
-                    selectionAnchorId = assets[index + 1].photo.id
-                    invalidateSelectionSnapshot()
-                }
+        guard let current = currentPhotoId, pageIndex(ofPhotoId: current) != nil else {
+            currentPhotoId = page?.assets.first?.photo.id
+            return
+        }
+        if let next = nextPhotoId(after: current) {
+            selectCurrent(next)
+        } else if hasMore {
+            // 末张续页期间如果用户已定位其他照片，旧按键不能再夺回焦点。
+            let version = commitTargetVersion
+            Task {
+                guard version == commitTargetVersion else { return }
+                await loadMore()
+                guard !isShutdown, version == commitTargetVersion, currentPhotoId == current,
+                      let next = nextPhotoId(after: current) else { return }
+                selectCurrent(next)
             }
-        } else {
-            currentPhotoId = assets.first?.photo.id
         }
     }
 
     public func retreatCurrent() {
         guard let assets = page?.assets, !assets.isEmpty else { return }
         if let current = currentPhotoId, let index = pageIndex(ofPhotoId: current) {
-            let previous = assets[max(0, index - 1)].photo.id
-            currentPhotoId = previous
-            selectedPhotoIds = [previous]
-            selectionAnchorId = previous
-            invalidateSelectionSnapshot()
+            selectCurrent(assets[max(0, index - 1)].photo.id)
         } else {
             currentPhotoId = assets.first?.photo.id
         }
@@ -756,6 +732,7 @@ extension CullingViewModel {
             postCullingChange()
             refreshSilently()
         } catch {
+            refreshTask?.cancel()
             pageVersion += 1
             errorMessage = CommandError(error)
         }

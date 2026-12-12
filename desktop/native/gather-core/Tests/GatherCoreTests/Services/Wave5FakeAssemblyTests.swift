@@ -137,11 +137,11 @@ struct Wave5FakeAssemblyTests {
     }
 
     @Test("端口实效化：10 端口的高依赖服务可纯 fake 装配（类型系统保证不触真实 DB）")
-    func highDependencyServiceAssemblesFromPortsOnly() {
+    func highDependencyServiceAssemblesFromPortsOnly() throws {
         // CullingDecisionService 的 init 只接受端口（无 DBConnection/Database 参数）：
         // 能构造出来本身就是「服务不依赖真实库」的类型级证明；这里再用 conformance
         // 断言它仍满足读端口契约（CullingDecisionLiteReading），防止拆分后漏 conformance。
-        let service = CullingDecisionService(
+        let service: any CullingDecisionLiteReading = CullingDecisionService(
             photoRepo: PortFakePhotoRepo(),
             cullingDecisionRepo: PortFakeCullingDecisionRepo(),
             similarityResultRepo: PortFakeSimilarityRepo(),
@@ -151,6 +151,6 @@ struct Wave5FakeAssemblyTests {
             deliveryItems: PortFakeDeliveryRepo(),
             transactions: PortFakeTransactionRunner(),
             metadataMutations: RecordingMetadataMutation())
-        #expect(service is any CullingDecisionLiteReading)
+        #expect(try service.getDecisions(sessionId: "s1").isEmpty)
     }
 }

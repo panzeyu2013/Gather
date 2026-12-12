@@ -37,7 +37,7 @@ struct InjectedPortError: Error, Equatable, CustomStringConvertible {
 /// removeFile = 删内存键；失败开关在记录调用之后抛出（断言"已尝试但失败"）。
 final class RecordingDeliveryFilePort: DeliveryFilePort, @unchecked Sendable {
     /// restore 进入后、写盘前的探针（file phase 竞态：在 await 窗口注入新输入）。
-    var onRestore: (@Sendable () throws -> Void)?
+    var onRestore: (@Sendable () async throws -> Void)?
     /// removeFile 进入后、删除前的探针。
     var onRemove: (@Sendable () throws -> Void)?
 
@@ -67,7 +67,7 @@ final class RecordingDeliveryFilePort: DeliveryFilePort, @unchecked Sendable {
     func restore(photoPath: String, backupPath: String) async throws {
         // 与真实 XMPProvider 同一路径语义：photo.ext → photo.xmp（TSPath.xmpSidecarPath）。
         let target = TSPath.xmpSidecarPath(photoPath)
-        try onRestore?()
+        try await onRestore?()
         try lock.withLock {
             restoredTargets.append(target)
             if let restoreFailure { throw restoreFailure }

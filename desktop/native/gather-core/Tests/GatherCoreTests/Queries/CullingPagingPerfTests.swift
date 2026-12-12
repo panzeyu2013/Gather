@@ -53,9 +53,8 @@ struct CullingPagingPerfTests {
         try db.exec("COMMIT")
 
         let query = CullingAssetPageQuery(connection: db)
-        let filter = CullingPageFilter()
 
-        func measure(_ sort: CullingSort) throws -> [Double] {
+        func measure(_ sort: CullingSort, filter: CullingPageFilter = .init()) throws -> [Double] {
             var cursor: CullingPageCursor?
             var durations: [Double] = []
             for _ in 0..<10 {
@@ -66,7 +65,9 @@ struct CullingPagingPerfTests {
                     sort: sort, cursor: cursor, limit: 200
                 )
                 durations.append(Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
-                guard let next = page.cursor, !page.rows.isEmpty else { break }
+                #expect(page.rows.count == 200, "\(sort) 返回不足一页")
+                let next = try #require(page.cursor)
+                #expect(next != cursor, "\(sort) 游标未前进")
                 cursor = next
             }
             return durations
@@ -81,15 +82,74 @@ struct CullingPagingPerfTests {
         let capture = try measure(.captureDesc)
         let rating = try measure(.ratingDesc)
         let triageSort = try measure(.triageConfidenceAsc)
+        // 复用照片数据。逐张扫描交付记录的相关子查询会在此放大为数亿次检查。
+        try db.exec("""
+            INSERT INTO deliveries (xmp_path, photo_path, status, created_at, updated_at)
+            SELECT filepath || '.xmp', filepath, CASE WHEN rowid % 8 = 0 THEN 'conflict' ELSE 'synced' END,
+                   created_at, updated_at FROM photos;
+            INSERT INTO delivery_sessions (delivery_id, session_id) SELECT id, 's' FROM deliveries;
+            """)
+        let conflicts = CullingPageFilter(metadataConflictOnly: true)
+        #expect(try query.countFiltered(sessionId: "s", filter: conflicts) == 2500)
+        let conflictPages = try measure(.importOrder, filter: conflicts)
         let summary = "constraint=20k-sorted-pages " +
             "captureP95=\(String(format: "%.1f", p95(capture)))ms " +
             "ratingP95=\(String(format: "%.1f", p95(rating)))ms " +
-            "triageP95=\(String(format: "%.1f", p95(triageSort)))ms"
+            "triageP95=\(String(format: "%.1f", p95(triageSort)))ms " +
+            "conflictP95=\(String(format: "%.1f", p95(conflictPages)))ms"
         print("PERF \(summary)")
 
-        for (label, values) in [("capture", capture), ("rating", rating), ("triage", triageSort)] {
-            #expect(!values.isEmpty, "\(label) 未取到页")
+        for (label, values) in [
+            ("capture", capture), ("rating", rating), ("triage", triageSort), ("conflict", conflictPages)
+        ] {
+            #expect(values.count == 10, "\(label) 未取满 10 页")
             #expect(p95(values) < 300, "\(label) p95 超过 300ms：\(p95(values))ms")
         }
+
+        // 没有人工决策的库测不出逐条建议重扫决策的开销。复用已建的 20k 数据，
+        // 每四张选一张，校验摘要和筛选只保留其余 15k 条建议。
+        try db.exec("""
+            INSERT INTO culling_decisions (session_id, photo_id, group_id, decision, updated_at)
+            SELECT session_id, id, 'ungrouped', 'keep', updated_at FROM photos WHERE rowid % 4 = 0
+            """)
+        let start = DispatchTime.now().uptimeNanoseconds
+        let stats = try TriageRepo(connection: db).summary(
+            sessionId: "s", policyVersion: "triage-v1", fingerprint: "fp")
+        let middle = DispatchTime.now().uptimeNanoseconds
+        let count = try query.countFiltered(sessionId: "s", filter: CullingPageFilter(triageVerdicts: ["review"]))
+        let end = DispatchTime.now().uptimeNanoseconds
+        #expect(stats.counts.review == 15_000)
+        #expect(count == stats.counts.review)
+        print("PERF constraint=20k-5k-decided summaryMs=\(Double(middle - start) / 1e6) filterMs=\(Double(end - middle) / 1e6)")
+
+        // 同一资产先导入大量 JPEG 再导入 RAW，逐行回查变体会退化为平方级。
+        try db.exec("""
+            UPDATE photos SET asset_id = 'a00000',
+              filename = CASE WHEN rowid <= 2048 THEN filename ELSE id || '.NEF' END
+            WHERE rowid <= 4096
+            """)
+        let groupStart = DispatchTime.now().uptimeNanoseconds
+        let groups = try query.countFiltered(sessionId: "s", filter: .init())
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - groupStart) / 1e6
+        #expect(groups == 20_000 - 4096 + 1)
+        #expect(elapsed < 300, "大组计数超过 300ms：\(elapsed)ms")
+        let first = try query.representativeIds(
+            sessionId: "s", scope: .filtered, filter: .init(), similarity: nil, limit: 1)
+        #expect(first.ids == ["a02048"] && first.truncated)
+        try db.exec("""
+            INSERT INTO asset_files(id, normalized_path, filename, created_at, updated_at)
+            SELECT id, filepath, filename, created_at, updated_at FROM photos WHERE rowid <= 4096;
+            UPDATE photos SET asset_file_id = id WHERE rowid <= 4096;
+            INSERT INTO asset_analysis(asset_file_id, analysis_type, created_at, updated_at)
+            VALUES ('a02048', 'technical_quality', 't', 't');
+            """)
+        let repo = TriageRepo(connection: db)
+        let triageStart = DispatchTime.now().uptimeNanoseconds
+        _ = try repo.fingerprint(sessionId: "s", policyVersion: "v", thresholdsDigest: "h")
+        let targets = try repo.loadApplyTargets(sessionId: "s", representativePhotoIds: first.ids)
+        let triageElapsed = Double(DispatchTime.now().uptimeNanoseconds - triageStart) / 1e6
+        #expect(targets.first?.variants.count == 4096)
+        #expect(triageElapsed < 300, "大组分诊超过 300ms：\(triageElapsed)ms")
+        print("PERF constraint=20k-4096-variants countMs=\(elapsed) triageMs=\(triageElapsed)")
     }
 }

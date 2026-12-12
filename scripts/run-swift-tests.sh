@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CI 测试段唯一入口（T3：原 ci.yml 两个逐字重复的 14 行 heredoc 归一到这里）：
 # 固定串行（--no-parallel；TEST_PARALLEL=1 才换 --parallel）+ explicit-target-
-# dependency-import-check error + 输出落盘 + perl alarm 看门狗 + 失败摘要；
+# dependency-import-check error + 输出落盘 + 进程组看门狗 + 失败摘要；
 # 本地 scripts/test.sh 复用同一套 env 口径。
 #
 # >>> usage
@@ -16,6 +16,84 @@
 #   GATHER_TEST_RAM=0  关闭默认内存卷（默认整轮跑在一次性 APFS 内存盘里）
 # <<< usage
 set -euo pipefail
+
+# test.sh 只加载此入口的批次执行函数。无日志/超时选项时继续直接输出，
+# 指定选项时同一轮所有批次共用日志，首批截断旧内容，后续追加。
+TEST_RUN_LOG=""
+run_swift_batch() {
+    local package="$1" arg timeout start wall test_s build
+    shift
+    local -a cmd=(swift test --package-path "$package" --explicit-target-dependency-import-check error)
+    # Swift Testing 6.2 会忽略带等号的过滤参数。两种写法统一传两个参数。
+    for arg in "$@"; do
+        case "$arg" in
+            --filter=*|--skip=*) cmd+=("${arg%%=*}" "${arg#*=}") ;;
+            *) cmd+=("$arg") ;;
+        esac
+    done
+    timeout="${TEST_TIMEOUT:-}"
+    if [ -n "$timeout" ] || [ -n "${TEST_LOG:-}" ]; then
+        timeout="${timeout:-1200}"
+        if [[ ! "$timeout" =~ ^[1-9][0-9]*$ ]] || ! [ "$timeout" -le 2147483647 ]; then
+            echo "TEST_TIMEOUT 必须是正整数秒（当前 '$timeout'）" >&2
+            exit 2
+        fi
+        # 只向启动器发送 alarm 会留下仍在写日志的子进程。
+        cmd=(python3 "$ROOT/scripts/validation/test-watchdog.py" "$timeout" "${cmd[@]}")
+    fi
+    if [ "${RUN_SWIFT_TESTS_DRY_RUN:-0}" = "1" ]; then
+        printf '%q ' "${cmd[@]}"
+        printf '\n'
+        return
+    fi
+    if [ -z "$timeout" ]; then
+        "${cmd[@]}"
+        return
+    fi
+
+    if [ -z "$TEST_RUN_LOG" ]; then
+        TEST_RUN_LOG="${TEST_LOG:-}"
+        if [ -z "$TEST_RUN_LOG" ]; then
+            TEST_RUN_LOG="$(mktemp "${TMPDIR:-/tmp}/.gather-tests.XXXXXX")"
+        fi
+        : >"$TEST_RUN_LOG"
+    else
+        printf '\n===== %s =====\n' "${package##*/}" >>"$TEST_RUN_LOG"
+    fi
+    echo "== ${package##*/} tests（日志：${TEST_RUN_LOG}；看门狗：${timeout}s）"
+    start=$SECONDS
+    if ! "${cmd[@]}" >>"$TEST_RUN_LOG" 2>&1; then
+        echo "::error::${package##*/} tests failed or timed out（日志：${TEST_RUN_LOG}）"
+        echo "=== failures ==="
+        grep -nE '✘|recorded an issue|^error:' "$TEST_RUN_LOG" | head -40 || true
+        echo "=== tail ==="
+        tail -120 "$TEST_RUN_LOG"
+        exit 1
+    fi
+    # CI 每包只执行一个批次，wall 减去最后一条测试汇总的耗时可估算构建段。
+    if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+        wall=$((SECONDS - start))
+        test_s="$(grep -oE 'after [0-9.]+ seconds' "$TEST_RUN_LOG" | tail -1 | awk '{print $2}' || true)"
+        build=$wall
+        if [ -n "$test_s" ]; then build=$((wall - ${test_s%%.*})); fi
+        [ "$build" -lt 0 ] && build=0
+        echo "== ${package##*/} 摘要：wall=${wall}s test=${test_s:-?}s build=${build}s warnings=$(grep -c 'warning:' "$TEST_RUN_LOG" || true)"
+        grep 'warning:' "$TEST_RUN_LOG" | head -20 || true
+    fi
+    tail -20 "$TEST_RUN_LOG"
+    if [ "${GATHER_FULL_TESTS:-0}" = 1 ]; then
+        grep -E '^(PERF |REAL_PHOTO )' "$TEST_RUN_LOG" || true
+        if grep -E '^➜ (Test|Suite) .* skipped[.:]' "$TEST_RUN_LOG" ||
+           ! grep -Eq 'Test run with [1-9][0-9]* tests? .*passed' "$TEST_RUN_LOG"; then
+            echo "::error::全量验证出现跳过项或缺少测试成功汇总"
+            exit 1
+        fi
+    fi
+}
+
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    return
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # 默认把本轮运行的一次性写入面搬进一次性内存卷（与 scripts/test.sh 同口径；参考 dsh-chamber）。
@@ -49,81 +127,32 @@ if [ "$#" -gt 0 ]; then
 fi
 
 TEST_TIMEOUT="${TEST_TIMEOUT:-1200}"
-case "$TEST_TIMEOUT" in
-    ''|*[!0-9]*)
-        echo "run-swift-tests.sh: TEST_TIMEOUT 必须是正整数秒（当前 '$TEST_TIMEOUT'）" >&2
-        exit 2
-        ;;
-esac
-
-# 完整命令数组；bash 3.2 空数组在 set -u 下不能裸展开 "${arr[@]}"，
-# 用 ${arr[@]+"…"} 守卫（本脚本数组恒非空，仅注释说明口径）。
-CMD=(perl -e 'alarm shift; exec @ARGV' "$TEST_TIMEOUT" swift test \
-    --package-path "$PKG" --explicit-target-dependency-import-check error)
-if [ "${TEST_PARALLEL:-0}" = "1" ]; then
-    CMD+=(--parallel)
-else
-    CMD+=(--no-parallel)
+if [ "${RUN_SWIFT_TESTS_DRY_RUN:-0}" != "1" ]; then
+    source "$ROOT/scripts/lib/swift-test-env.sh"
+    if [ -z "${TEST_LOG:-}" ] && [ -n "${GATHER_TEST_RAM_ROOT:-}" ]; then
+        # 一并保留全量校验失败（跳过 / 缺少汇总）时的现场。
+        preserve_failure_log() {
+            local status=$? dest
+            if [ "$status" -ne 0 ] && [ -f "$TEST_RUN_LOG" ]; then
+                dest="${RUNNER_TEMP:-$ROOT/.gather/test-logs}/gather-${TARGET}-tests.log"
+                if [ -z "${RUNNER_TEMP:-}" ]; then dest="${dest%.log}-$$.log"; fi
+                if mkdir -p "$(dirname "$dest")" && cp "$TEST_RUN_LOG" "$dest"; then
+                    echo "失败日志：$dest"
+                else
+                    echo "无法保留失败日志：$dest" >&2
+                fi
+            fi
+        }
+        trap preserve_failure_log EXIT
+    elif [ -z "${TEST_LOG:-}" ] && [ -n "${RUNNER_TEMP:-}" ]; then
+        TEST_LOG="$RUNNER_TEMP/gather-${TARGET}-tests.log"
+    fi
 fi
-# 可选事件流透传：TEST_EVENT_STREAM 非空才追加，默认命令逐字节不变。
 if [ -n "${TEST_EVENT_STREAM:-}" ]; then
-    CMD+=(--event-stream-output-path "$TEST_EVENT_STREAM")
+    set -- --event-stream-output-path "$TEST_EVENT_STREAM" "$@"
 fi
-if [ "$#" -gt 0 ]; then
-    CMD+=("$@")
-fi
-
-if [ "${RUN_SWIFT_TESTS_DRY_RUN:-0}" = "1" ]; then
-    printf '%q ' "${CMD[@]}"
-    printf '\n'
-    exit 0
-fi
-
-source "$ROOT/scripts/lib/swift-test-env.sh"
-
-# Keep the full transcript on RAM while tests are active. Preserve failed runs
-# outside the disposable mount for CI artifacts and local diagnosis.
-FAILURE_LOG=
-if [ -n "${TEST_LOG:-}" ]; then
-    LOG="$TEST_LOG"
-elif [ -n "${GATHER_TEST_RAM_ROOT:-}" ]; then
-    LOG="$(mktemp "${TMPDIR%/}/.gather-${TARGET}-tests.XXXXXX")"
-    trap 'rm -f -- "$LOG"' EXIT
-    if [ -n "${RUNNER_TEMP:-}" ]; then
-        FAILURE_LOG="$RUNNER_TEMP/gather-${TARGET}-tests.log"
-    else
-        FAILURE_LOG="$ROOT/.gather/test-logs/gather-${TARGET}-tests-$$.log"
-    fi
-elif [ -n "${RUNNER_TEMP:-}" ]; then
-    LOG="$RUNNER_TEMP/gather-${TARGET}-tests.log"
+if [ "${TEST_PARALLEL:-0}" = "1" ]; then
+    run_swift_batch "$PKG" --parallel "$@"
 else
-    LOG="$(mktemp "${TMPDIR:-/tmp}/.gather-${TARGET}-tests.XXXXXX")"
+    run_swift_batch "$PKG" --no-parallel "$@"
 fi
-
-echo "== gather-${TARGET} tests（日志：${LOG}；看门狗：${TEST_TIMEOUT}s）"
-START=$SECONDS
-if ! "${CMD[@]}" >"$LOG" 2>&1; then
-    echo "::error::gather-${TARGET} tests failed or timed out"
-    if [ -n "$FAILURE_LOG" ]; then
-        if mkdir -p "$(dirname "$FAILURE_LOG")" && cp -- "$LOG" "$FAILURE_LOG"; then
-            echo "失败日志：$FAILURE_LOG"
-        else
-            echo "无法保留失败日志：$FAILURE_LOG" >&2
-        fi
-    fi
-    echo "=== failures ==="
-    grep -nE '✘|recorded an issue|^error:' "$LOG" | head -40 || true
-    echo "=== tail ==="
-    tail -120 "$LOG"
-    exit 1
-fi
-# 成功路径摘要（2026-12-08）：CI 只留 tail-20 时看不到构建耗时与测试构建告警，这里补一行。
-# swift test 不打印 Build complete!，用 wall −「Test run … after Ns」估算构建段；告警只打前 20 条。
-WALL=$((SECONDS - START))
-TEST_S=$(grep -oE 'after [0-9.]+ seconds' "$LOG" | tail -1 | awk '{print $2}' || true)
-TEST_I=$(printf '%s' "${TEST_S:-}" | cut -d. -f1)
-BUILD=$((WALL - ${TEST_I:-0}))
-[ "$BUILD" -lt 0 ] && BUILD=0
-echo "== gather-${TARGET} 摘要：wall=${WALL}s test=${TEST_S:-?}s build=${BUILD}s warnings=$(grep -c 'warning:' "$LOG" || true)"
-grep 'warning:' "$LOG" | head -20 || true
-tail -20 "$LOG"

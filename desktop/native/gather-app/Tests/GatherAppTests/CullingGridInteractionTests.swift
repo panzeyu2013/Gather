@@ -5,25 +5,11 @@ import Foundation
 import Testing
 import GatherProtocol
 @testable import GatherUI
-@testable import GatherHost
-
-@MainActor
-private func makeCullingVM() -> CullingViewModel {
-    makeCullingVMWithStub().vm
-}
 
 @MainActor
 private func makeCullingVMWithStub() -> (vm: CullingViewModel, api: B8CullingAPIStub) {
     let api = B8CullingAPIStub()
-    let vm = CullingViewModel(
-        sessionId: "s1",
-        culling: api,
-        navigation: B8NavigationAPIStub(),
-        metadata: B6bMetadataAPIStub(),
-        jobs: B5bJobAPIStub(),
-        quality: B5bQualityAPIStub(),
-        captureOne: CaptureOneBridge()
-    )
+    let vm = makeCullingTestModel(culling: api)
     return (vm, api)
 }
 
@@ -71,6 +57,28 @@ struct CullingGridInteractionTests {
         #expect(vm.gridWindowStartPhotoId == nil)
     }
 
+    @Test("人物筛选下切布局与静默刷新保留语义定位，锚点消失后只回退一次")
+    func semanticWindowSurvivesProjectionAndRefresh() async {
+        let (vm, api) = makeCullingVMWithStub()
+        api.pageResult = CullingPage(
+            assets: [b8CullingAsset("raw", people: ["Ann"]), b8CullingAsset("other")],
+            total: 5000, startRepresentativeId: "raw")
+        #expect(await vm.locateSemanticHit("jpeg") == .located)
+        await vm.setPersonFilter("Ann")
+        #expect(await vm.locateSemanticHit("other") == .outsideScope)
+        await vm.setPageLimit(750)
+        #expect(vm.loadedPhotoIds == ["raw"] && vm.gridWindowStartPhotoId == "jpeg")
+        #expect(api.pageQueries.map(\.startAtPhotoId) == ["jpeg", "jpeg"])
+
+        api.pageResult = b8CullingPage([b8CullingAsset("first"), b8CullingAsset("next", people: ["Ann"])])
+        vm.refreshSilently(forcePage: true)
+        await vm.refreshTask?.value
+        #expect(api.pageQueries.map(\.startAtPhotoId) == ["jpeg", "jpeg", "jpeg", nil])
+        #expect(vm.gridWindowStartPhotoId == nil && vm.loadedPhotoIds == ["next"])
+        await vm.clearPersonFilter()
+        #expect(vm.page?.assets.map(\.photo.id) == ["first", "next"])
+    }
+
     @Test("键盘映射：评分/决策/色标/全选")
     func keyMapper() {
         #expect(CullingGridKeyMapper.action(characters: "0", command: false, option: false) == .rating(0))
@@ -93,7 +101,7 @@ struct CullingGridInteractionTests {
 
     @Test("页大小约束在 50...1000")
     func pageLimitClamp() {
-        let vm = makeCullingVM()
+        let vm = makeCullingTestModel()
         vm.applyPageLimit(10)
         #expect(vm.pageLimit == 50)
         vm.applyPageLimit(5_000)
@@ -102,7 +110,7 @@ struct CullingGridInteractionTests {
 
     @Test("选择：全选已加载 / ⇧ 范围 / ⌘ 切换 / 单击清空")
     func selectionModel() {
-        let vm = makeCullingVM()
+        let vm = makeCullingTestModel()
         vm.page = CullingPage(assets: (1...3).map { b8CullingAsset("p\($0)") }, total: 3)
         vm.loadedPhotoIds = ["p1", "p2", "p3"]
         vm.currentPhotoId = "p1"
@@ -181,7 +189,7 @@ struct CullingGridInteractionTests {
 
     @Test("方向键移动时同步单选，避免决策落到旧照片")
     func arrowSyncsSelection() {
-        let vm = makeCullingVM()
+        let vm = makeCullingTestModel()
         vm.page = CullingPage(
             assets: [b8CullingAsset("p1"), b8CullingAsset("p2"), b8CullingAsset("p3")],
             total: 3)
@@ -199,7 +207,7 @@ struct CullingGridInteractionTests {
 
     @Test("hasMore：只有 nextCursor 存在才还有下一页")
     func hasMoreUsesNextCursor() {
-        let vm = makeCullingVM()
+        let vm = makeCullingTestModel()
         vm.page = CullingPage(
             assets: [b8CullingAsset("p1")],
             total: 1,

@@ -42,17 +42,12 @@ public struct HashGraphTable: Sendable {
                 words.append(word)
                 continue
             }
-            var chars = Array(hash.utf8)
-            if chars.count % 2 != 0 { chars.insert(48, at: 0) } // '0'
-            let pairs = chars.count / 2
-            let base = index * width
-            // 与 BigInt 大端展开一致：hex 的字节对落在数组高端，低位（低索引）补 0。
-            for byte in 0..<width {
-                let pairIndex = byte - (width - pairs)
-                guard pairIndex >= 0 else { continue }
-                let hi = try Self.hexValue(chars[2 * pairIndex])
-                let lo = try Self.hexValue(chars[2 * pairIndex + 1])
-                bytes[base + byte] = (hi << 4) | lo
+            // 按半字节右对齐：奇数位从低半字节开始，仍按输入顺序报告首个非法字符。
+            var position = (index + 1) * width * 2 - hash.utf8.count
+            for digit in hash.utf8 {
+                let value = try Self.hexValue(digit)
+                bytes[position / 2] |= position.isMultiple(of: 2) ? value << 4 : value
+                position += 1
             }
         }
 
@@ -97,12 +92,22 @@ public struct HashGraphTable: Sendable {
         onProgress: ((Int, Int) -> Void)?,
         _ body: (Int, Int, Int) -> Void
     ) {
+        let step = max(512, count / 50)
+        if threshold == 0, width == 8 {
+            // 零距离只可能出现在同一桶里；同值按原始输入顺序枚举一次。
+            var prior: [UInt64: [Int]] = [:]
+            for (b, word) in words.enumerated() {
+                if (b + 1) % step == 0 || b + 1 == count { onProgress?(b + 1, count) }
+                if let matches = prior[word] { for a in matches { body(a, b, 0) } }
+                prior[word, default: []].append(b)
+            }
+            return
+        }
         if let index = width == 8 ? HammingBucketIndex(words: words, threshold: threshold) : nil {
             index.forEachEdge(onProgress: onProgress, body)
             return
         }
 
-        let step = max(512, count / 50)
         if width == 8 {
             for first in 0..<count {
                 if (first + 1) % step == 0 || first + 1 == count {
@@ -133,15 +138,69 @@ public struct HashGraphTable: Sendable {
         thresholds: [Int],
         onProgress: ((Int, Int) -> Void)? = nil
     ) -> [[Int]] {
-        var result = thresholds.map { _ in [Int](repeating: 0, count: count) }
-        guard let maxTier = thresholds.max(), count > 1 else { return result }
-        forEachEdge(upTo: maxTier, onProgress: onProgress) { first, second, distance in
-            for tier in thresholds.indices where distance <= thresholds[tier] {
-                result[tier][first] += 1
-                result[tier][second] += 1
-            }
+        guard !thresholds.isEmpty, count > 1 else {
+            return thresholds.map { _ in [Int](repeating: 0, count: count) }
         }
+        if width == 8, thresholds == [0] {
+            var counts: [UInt64: Int] = [:]
+            for word in words { counts[word, default: 0] += 1 }
+            onProgress?(count, count)
+            return [words.map { counts[$0, default: 1] - 1 }]
+        }
+        let order = thresholds.indices.sorted { thresholds[$0] < thresholds[$1] }
+        let degrees = scanTiers(sorted: order.map { thresholds[$0] }, onProgress: onProgress) { _, _ in }
+        var result = [[Int]](repeating: [], count: order.count)
+        for (tier, index) in order.enumerated() { result[index] = degrees[tier] }
         return result
+    }
+
+    /// 一条边只在首次命中的档位计数。最后按档做前缀和，得到每档的完整度数。
+    /// 64 位 dHash 只有 65 种距离，查表后总成本为 O(n² + n × 档数)。
+    internal func scanTiers(
+        sorted thresholds: [Int], onProgress: ((Int, Int) -> Void)?, onEdge: (Int, Int) -> Void
+    ) -> [[Int]] {
+        // 全连接档位直接给出度数，不把每一对节点都写入并集，否则低档也会退化成全表扫描。
+        let end = thresholds.firstIndex { $0 >= pairDistanceUpperBound } ?? thresholds.endIndex
+        guard count > 0 else { return thresholds.map { _ in [] } }
+        guard end > 0, thresholds[end - 1] >= 0 else {
+            onProgress?(count, count)
+            return thresholds.map { [Int](repeating: $0 < 0 ? 0 : count - 1, count: count) }
+        }
+        if thresholds.count == 1 {
+            var degrees = [Int](repeating: 0, count: count)
+            forEachEdge(upTo: thresholds[0], onProgress: onProgress) { a, b, _ in
+                degrees[a] += 1
+                degrees[b] += 1
+                onEdge(a, b)
+            }
+            return [degrees]
+        }
+        // 边枚举期间保持一块可变缓冲区，避免每条边都触发嵌套数组的独占检查。
+        var flat = [Int](repeating: 0, count: end * count)
+        let limit = thresholds[end - 1]
+        var tier = 0
+        let firstTier = (0...DHash.bitCount).map { distance in
+            while tier < thresholds.count && thresholds[tier] < distance { tier += 1 }
+            return tier
+        }
+        forEachEdge(upTo: limit, onProgress: onProgress) { a, b, distance in
+            // 超长哈希从 64 位对应档继续找。distance <= limit，必有命中档。
+            var index = firstTier[min(distance, DHash.bitCount)]
+            if distance > DHash.bitCount {
+                while thresholds[index] < distance { index += 1 }
+            }
+            let base = index * count
+            flat[base + a] += 1
+            flat[base + b] += 1
+            onEdge(a, b)
+        }
+        for index in count..<flat.count {
+            flat[index] += flat[index - count]
+        }
+        return thresholds.indices.map { tier in
+            if tier >= end { return [Int](repeating: count - 1, count: count) }
+            return Array(flat[(tier * count)..<((tier + 1) * count)])
+        }
     }
 
     /// Streaming tiers share a distance scan while keeping each tier's own union-find.

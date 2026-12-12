@@ -50,7 +50,7 @@ enum DirectoryFilterRule {
     /// 目录 → 筛选前缀（绝对路径 + 末尾 "/"；空路径返回空串）。
     static func prefix(for path: String) -> String {
         let normalized = normalizedPath(path)
-        guard !normalized.isEmpty else { return "" }
+        guard !normalized.isEmpty, normalized != "/" else { return normalized }
         return normalized + "/"
     }
 

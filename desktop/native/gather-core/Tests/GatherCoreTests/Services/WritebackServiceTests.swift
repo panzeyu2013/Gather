@@ -746,7 +746,8 @@ struct WritebackServiceTests {
             sessionId: fixture.sessionId, module: "similarity",
             keywordAdditions: [fixture.photoIds[0]: ["crash"]])
         let item = try #require(preview.items.first)
-        let sidecar = try #require(item.xmpPath)
+        let sidecar = item.xmpPath
+        try #require(!sidecar.isEmpty)
         let itemId = try #require(item.id)
 
         // 模拟崩溃：另一进程抢租约、写盘成功并 markItem(written)，但没跑到 markWritten。
@@ -798,7 +799,8 @@ struct WritebackServiceTests {
             sessionId: fixture.sessionId, module: "similarity",
             keywordAdditions: [fixture.photoIds[0]: ["manual"]])
         let item = try #require(preview.items.first)
-        let sidecar = try #require(item.xmpPath)
+        let sidecar = item.xmpPath
+        try #require(!sidecar.isEmpty)
 
         // 手动队列的崩溃现场：item 已 written、交付仍 writing、租约已过期。
         let repo = fixture.deliveryRepo

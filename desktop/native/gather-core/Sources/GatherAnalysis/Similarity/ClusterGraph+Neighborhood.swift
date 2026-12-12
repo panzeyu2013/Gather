@@ -1,4 +1,5 @@
 // desktop/native/gather-core/Sources/GatherAnalysis/Similarity/ClusterGraph+Neighborhood.swift
+// 邻接枚举协议 + 位集 / 多档并集 / streaming 图。
 
 import Foundation
 import GatherProtocol
@@ -13,6 +14,15 @@ public protocol NeighborhoodGraph: Sendable {
     func forEachNeighbor(of node: Int, _ body: (Int) -> Void)
 }
 
+/// 度为 0 或 n-1 时邻居集合已确定，三种图均无需查表。
+@inline(__always)
+private func emitTrivialNeighbors(_ node: Int, degree: Int, count: Int, _ body: (Int) -> Void) -> Bool {
+    if degree == 0 { return true }
+    guard degree == count - 1 else { return false }
+    for other in 0..<count where other != node { body(other) }
+    return true
+}
+
 // MARK: - 位集图
 
 /// n <= defaultMaxBitsetEntries（默认 32,768）的默认实现：对称位集邻接 + 度数。
@@ -20,76 +30,22 @@ public struct HashNeighborhoodGraph: NeighborhoodGraph, Sendable {
     public let nodeCount: Int
     public let threshold: Int
 
-    private let rowWords: Int
-    private let rows: [UInt64]
-    private let degrees: [Int]
+    private let tier: MultiThresholdTierGraph
+    public var degreeSequence: [Int] { tier.degrees }
 
-    /// 节点度数序列（升序下标）。供 StreamingNeighborhoodGraph 的调用方复用，
-    /// 避免为同一批输入再做一趟 O(n^2) 的度数预扫。
-    public var degreeSequence: [Int] { degrees }
-
-    /// - Parameter onProgress: 逐行扫描进度（当前行 / 总行数）；仅用于 UI/诊断，
-    ///   不影响分组结果。5b-1 起由 SimilarityService 的聚类相位直接透传。
-    public init(
-        table: HashGraphTable,
-        threshold: Int,
-        onProgress: ((Int, Int) -> Void)? = nil
-    ) {
-        let count = table.count
-        self.nodeCount = count
+    public init(table: HashGraphTable, threshold: Int, onProgress: ((Int, Int) -> Void)? = nil) {
+        self.nodeCount = table.count
         self.threshold = threshold
-        let rowWords = (count + 63) >> 6
-        self.rowWords = rowWords
-
-        var rows = [UInt64](repeating: 0, count: count * rowWords)
-        var degrees = [Int](repeating: 0, count: count)
-        let step = max(512, Int(Double(count) * 0.02))
-
-        if count > 0 {
-            if threshold >= table.maxDistance {
-                // 快路径：阈值不小于理论最大距离 => 任意两点相邻。逐行填满后清掉
-                // 自身位，并屏蔽最后一字中超出 count 的位（否则邻接枚举会越界）。
-                let remainder = count & 63
-                let tailMask: UInt64 = remainder == 0
-                    ? ~UInt64(0)
-                    : (UInt64(1) << UInt64(remainder)) - 1
-                for node in 0..<count {
-                    if (node + 1) % step == 0 || node + 1 == count {
-                        onProgress?(node + 1, count)
-                    }
-                    let base = node * rowWords
-                    for word in 0..<rowWords { rows[base + word] = ~UInt64(0) }
-                    rows[base + rowWords - 1] &= tailMask
-                    rows[base + (node >> 6)] &= ~(UInt64(1) << UInt64(node & 63))
-                    degrees[node] = count - 1
-                }
-            } else if threshold >= 0 {
-                table.forEachEdge(upTo: threshold, onProgress: onProgress) { first, second, _ in
-                    rows[first * rowWords + (second >> 6)] |= UInt64(1) << UInt64(second & 63)
-                    rows[second * rowWords + (first >> 6)] |= UInt64(1) << UInt64(first & 63)
-                    degrees[first] += 1
-                    degrees[second] += 1
-                }
-            }
-            // threshold < 0：空图（度数保持 0）。
-        }
-
-        self.rows = rows
-        self.degrees = degrees
+        self.tier = MultiThresholdHashGraph(
+            table: table, thresholds: [threshold], onProgress: onProgress
+        ).tierGraph(at: 0)
     }
 
-    public func degree(of node: Int) -> Int { degrees[node] }
+    public func degree(of node: Int) -> Int { tier.degree(of: node) }
 
     @inline(__always)
     public func forEachNeighbor(of node: Int, _ body: (Int) -> Void) {
-        let base = node * rowWords
-        for word in 0..<rowWords {
-            var bits = rows[base + word]
-            while bits != 0 {
-                body((word << 6) + bits.trailingZeroBitCount)
-                bits &= bits - 1
-            }
-        }
+        tier.forEachNeighbor(of: node, body)
     }
 
     /// 连通分量（升序成员、按首成员升序）。语义同 DegreeGatedBFS.components。
@@ -105,13 +61,8 @@ public struct HashNeighborhoodGraph: NeighborhoodGraph, Sendable {
 
 // MARK: - 多档位并集位图
 
-/// 多档位共享邻接的位集图（5b-1 的“多档并集行”）：只构造**最高档并集位图**
-/// （低档边是其子集），每个档位用 tierGraph(at:) 得到一张按当前阈值逐位
-/// 二次核验的只读视图。峰值内存与单档位图同阶，避免 4 档各 134 MB。
-///
-/// - 同一趟精确邻接枚举累加各档度数，并写入最高档并集行；
-/// - 档位视图枚举升序（与 waveBfsOverFilteredRows 的位序一致），因此每档
-///   的 DegreeGatedBFS.groups 与逐档独立位图逐位相同（由 parity 测试锁定）。
+/// 一次距离扫描只构造最高非全连接档的位图。低档遍历时复核距离，完全图直接枚举。
+/// 所有档位均按下标升序枚举，峰值内存与单档位图同阶。
 public struct MultiThresholdHashGraph: Sendable {
     public let nodeCount: Int
     /// 升序去重后的档位（构造前提）。
@@ -120,6 +71,7 @@ public struct MultiThresholdHashGraph: Sendable {
     private let table: HashGraphTable
     private let rowWords: Int
     private let unionRows: [UInt64]
+    private let unionThreshold: Int?
     private let degreesByTier: [[Int]]
 
     public init(
@@ -136,28 +88,17 @@ public struct MultiThresholdHashGraph: Sendable {
         self.nodeCount = count
         self.thresholds = thresholds
         self.table = table
-        let rowWords = (count + 63) >> 6
+        // 空图与完全图按度数直接枚举。并集只覆盖需要实际比较的档位。
+        unionThreshold = thresholds.last { (0..<table.pairDistanceUpperBound).contains($0) }
+        let rowWords = unionThreshold == nil ? 0 : (count + 63) >> 6
         self.rowWords = rowWords
 
-        let maxTier = thresholds.last ?? 0
         var unionRows = [UInt64](repeating: 0, count: count * rowWords)
-        // 度数用扁平表累积（tier * count + node）：内层是 O(n^2) 次写，
-        // 二维数组的 COW + 边界双层下标在这里是实测热点（20k 五档 464 ms）。
-        var flatDegrees = [Int](repeating: 0, count: thresholds.count * count)
-        table.forEachEdge(upTo: maxTier, onProgress: onProgress) { first, second, distance in
-            for tier in thresholds.indices where distance <= thresholds[tier] {
-                let base = tier * count
-                flatDegrees[base + first] += 1
-                flatDegrees[base + second] += 1
-            }
-            unionRows[first * rowWords + (second >> 6)] |= UInt64(1) << UInt64(second & 63)
-            unionRows[second * rowWords + (first >> 6)] |= UInt64(1) << UInt64(first & 63)
+        self.degreesByTier = table.scanTiers(sorted: thresholds, onProgress: onProgress) { a, b in
+            unionRows[a * rowWords + (b >> 6)] |= UInt64(1) << UInt64(b & 63)
+            unionRows[b * rowWords + (a >> 6)] |= UInt64(1) << UInt64(a & 63)
         }
-
         self.unionRows = unionRows
-        self.degreesByTier = (0..<thresholds.count).map { tier in
-            Array(flatDegrees[(tier * count)..<((tier + 1) * count)])
-        }
     }
 
     /// 第 index 档的邻接视图（升序枚举并集行中距离 <= thresholds[index] 的位）。
@@ -166,7 +107,7 @@ public struct MultiThresholdHashGraph: Sendable {
         return MultiThresholdTierGraph(
             nodeCount: nodeCount,
             threshold: thresholds[index],
-            table: table,
+            filter: thresholds[index] == unionThreshold ? nil : table,
             rowWords: rowWords,
             rows: unionRows,
             degrees: degreesByTier[index]
@@ -184,38 +125,25 @@ public struct MultiThresholdTierGraph: NeighborhoodGraph, Sendable {
     public let nodeCount: Int
     public let threshold: Int
 
-    private let table: HashGraphTable
-    private let rowWords: Int
-    private let rows: [UInt64]
-    private let degrees: [Int]
-
-    init(
-        nodeCount: Int,
-        threshold: Int,
-        table: HashGraphTable,
-        rowWords: Int,
-        rows: [UInt64],
-        degrees: [Int]
-    ) {
-        self.nodeCount = nodeCount
-        self.threshold = threshold
-        self.table = table
-        self.rowWords = rowWords
-        self.rows = rows
-        self.degrees = degrees
-    }
+    // 最高非全连接档即并集本身（含单档图），无需保留哈希表或逐边复核。
+    fileprivate let filter: HashGraphTable?
+    fileprivate let rowWords: Int
+    fileprivate let rows: [UInt64]
+    fileprivate let degrees: [Int]
 
     public func degree(of node: Int) -> Int { degrees[node] }
 
     @inline(__always)
     public func forEachNeighbor(of node: Int, _ body: (Int) -> Void) {
-        guard threshold >= 0 else { return }
+        guard !emitTrivialNeighbors(node, degree: degrees[node], count: nodeCount, body) else { return }
         let base = node * rowWords
         for word in 0..<rowWords {
             var bits = rows[base + word]
             while bits != 0 {
                 let other = (word << 6) + bits.trailingZeroBitCount
-                if table.distance(node, other) <= threshold {
+                if let filter {
+                    if filter.distance(node, other) <= threshold { body(other) }
+                } else {
                     body(other)
                 }
                 bits &= bits - 1
@@ -299,14 +227,19 @@ public struct StreamingNeighborhoodGraph: NeighborhoodGraph, Sendable {
 
     @inline(__always)
     public func forEachNeighbor(of node: Int, _ body: (Int) -> Void) {
-        guard degrees[node] > 0 else { return }
+        var remaining = degrees[node]
+        guard !emitTrivialNeighbors(node, degree: remaining, count: nodeCount, body) else { return }
         if let adjacency {
             adjacency.forEachNeighbor(of: node, threshold: threshold, body)
             return
         }
         if segmentStarts.isEmpty {
             for other in 0..<nodeCount where other != node {
-                if table.distance(node, other) <= threshold { body(other) }
+                if table.distance(node, other) <= threshold {
+                    body(other)
+                    remaining -= 1
+                    if remaining == 0 { return }
+                }
             }
             return
         }

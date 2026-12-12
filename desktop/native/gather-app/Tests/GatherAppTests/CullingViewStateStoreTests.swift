@@ -180,7 +180,7 @@ struct CullingViewStateStoreTests {
     func throttleFlushIsIdempotent() throws {
         var throttle = CullingViewStateSaveThrottle()
         #expect(throttle.take() == nil)
-        throttle.enqueue(makeState())
+        _ = throttle.enqueue(makeState())
         #expect(throttle.take() != nil)
         #expect(throttle.take() == nil)
     }

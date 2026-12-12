@@ -1,9 +1,6 @@
 // desktop/native/gather-core/Tests/GatherCoreTests/Database/DeliveryRepoTests.swift
 // Cut 2 / S2：delivery 持久化层的行为门禁（只覆盖新表，不碰旧 outbox/writeback）。
 //
-// 建库口径：DBConnection(path: ":memory:") + exec(SchemaCurrent.createSQL)——一次性建齐 55 表/索引/FK，
-// 与 Database.open 的 Cut 2 接线方式一致；不用迁移链（D-003：V1 不做版本升级）。
-//
 // 覆盖面：
 // 1. create/get 幂等（xmp_path UNIQUE 冲突不覆盖首次写入）；
 // 2. revision CAS 成功/失败 + 状态 CAS（迁移表拒绝 documented 非法路径）；
@@ -15,35 +12,11 @@
 
 import Foundation
 import Testing
+import GatherTestSupport
 @testable import GatherProtocol
 @testable import GatherPersistence
 
 // MARK: - V1 内存库 fixtures
-
-private func makeV1DB() throws -> DBConnection {
-    let db = try DBConnection(path: ":memory:")
-    try db.exec(SchemaCurrent.createSQL)
-    return db
-}
-
-private func v1InsertSession(_ db: DBConnection, _ id: String) throws {
-    _ = try db.prepare("""
-        INSERT INTO sessions (id, name, status, created_at, updated_at)
-        VALUES (?, '', 'draft', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
-        """).run([.text(id)])
-}
-
-private func v1InsertPhoto(_ db: DBConnection, id: String, sessionId: String) throws {
-    _ = try db.prepare("""
-        INSERT INTO photos (id, session_id, filepath, filename, created_at, updated_at)
-        VALUES (?, ?, ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
-        """).run([.text(id), .text(sessionId), .text("/photos/" + id + ".jpg"), .text(id + ".jpg")])
-}
-
-private func v1Count(_ db: DBConnection, _ sql: String, _ values: [DBValue?] = []) throws -> Int {
-    guard let row = try db.prepare(sql).get(values) else { return 0 }
-    return Int(row[0].intValue ?? 0)
-}
 
 private func v1ConfirmedAt(_ db: DBConnection, xmpPath: String, sessionId: String) throws -> String {
     let row = try db.prepare("""
@@ -55,27 +28,6 @@ private func v1ConfirmedAt(_ db: DBConnection, xmpPath: String, sessionId: Strin
     return row?[0].textValue ?? ""
 }
 
-private func v1TableSQL(_ db: DBConnection, _ table: String) throws -> String? {
-    try db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
-        .get([.text(table)])?[0].textValue
-}
-
-/// 从 CREATE TABLE 文本里取出 CHECK (column IN ('a','b',...)) 的取值集合。
-private func v1CheckValues(_ sql: String, column: String) throws -> Set<String> {
-    let marker = column + " IN ("
-    guard let range = sql.range(of: marker) else {
-        throw DeliveryRepoError.missingColumn("CHECK " + marker)
-    }
-    let rest = sql[range.upperBound...]
-    guard let end = rest.firstIndex(of: ")") else {
-        throw DeliveryRepoError.invalidArgument("CHECK 未闭合: " + marker)
-    }
-    return Set(rest[..<end].split(separator: ",").map {
-        $0.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "'"))
-    })
-}
-
 // MARK: - 测试
 
 struct DeliveryRepoTests {
@@ -83,9 +35,9 @@ struct DeliveryRepoTests {
     private let photo = "/v/IMG_1.jpg"
 
     private func makeRepo() throws -> (DBConnection, DeliveryRepo) {
-        let db = try makeV1DB()
-        try v1InsertSession(db, "s1")
-        try v1InsertSession(db, "s2")
+        let db = try makeVersionedTestDB()
+        try insertSession(db, "s1")
+        try insertSession(db, "s2")
         return (db, DeliveryRepo(connection: db))
     }
 
@@ -129,7 +81,7 @@ struct DeliveryRepoTests {
         #expect(second.photoPath == self.photo)
         #expect(second.revision == 3)
         #expect(second.baseFingerprint == "fp-a")
-        #expect(try v1Count(db, "SELECT COUNT(*) FROM deliveries") == 1)
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM deliveries") == 1)
 
         let fetched = try #require(try repo.get(self.xmp))
         #expect(fetched.id == first.id)
@@ -187,7 +139,7 @@ struct DeliveryRepoTests {
         } catch {
             Issue.record("错误类型不符: \(error)")
         }
-        #expect(try v1Count(db, "SELECT COUNT(*) FROM deliveries") == 0)
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM deliveries") == 0)
     }
 
     // MARK: 状态迁移 / CAS
@@ -484,17 +436,17 @@ struct DeliveryRepoTests {
     }
 
     @Test func stateEnumsMatchSchemaCheckConstraints() throws {
-        let db = try makeV1DB()
+        let db = try makeVersionedTestDB()
         defer { db.close() }
 
-        let deliveriesSQL = try #require(try v1TableSQL(db, "deliveries"))
-        #expect(try v1CheckValues(deliveriesSQL, column: "status")
+        let deliveriesSQL = try #require(try DeliveryTestSupport.tableSQL(db, "deliveries"))
+        #expect(try DeliveryTestSupport.checkValues(deliveriesSQL, column: "status")
             == Set(DeliveryStatus.allCases.map(\.rawValue)))
 
-        let itemsSQL = try #require(try v1TableSQL(db, "delivery_items"))
-        #expect(try v1CheckValues(itemsSQL, column: "status")
+        let itemsSQL = try #require(try DeliveryTestSupport.tableSQL(db, "delivery_items"))
+        #expect(try DeliveryTestSupport.checkValues(itemsSQL, column: "status")
             == Set(DeliveryItemStatus.allCases.map(\.rawValue)))
-        #expect(try v1CheckValues(itemsSQL, column: "module")
+        #expect(try DeliveryTestSupport.checkValues(itemsSQL, column: "module")
             == Set(DeliveryModule.allCases.map(\.rawValue)))
     }
 
@@ -503,7 +455,7 @@ struct DeliveryRepoTests {
     @Test func itemUpsertUpdatesExistingRowOnUniqueConflict() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(xmpPath: self.xmp, photoPath: self.photo)
 
         let first = try repo.upsertItem(
@@ -519,7 +471,7 @@ struct DeliveryRepoTests {
         #expect(second.typedStatus == .written)
         #expect(second.attributes["rating"] == .number(2))
         #expect(second.keywordList == ["a", "b"])
-        #expect(try v1Count(db, "SELECT COUNT(*) FROM delivery_items") == 1)
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM delivery_items") == 1)
 
         // written → pending：新输入重新打开同一条 item。
         let reopened = try repo.upsertItem(
@@ -532,7 +484,7 @@ struct DeliveryRepoTests {
     @Test func itemIllegalTransitionIsRejected() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(xmpPath: self.xmp, photoPath: self.photo)
         _ = try repo.upsertItem(xmpPath: self.xmp, photoId: "p1", module: .culling, status: .pending)
 
@@ -554,9 +506,9 @@ struct DeliveryRepoTests {
     @Test func listItemsScopesBySessionModuleAndStatus() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
-        try v1InsertPhoto(db, id: "p2", sessionId: "s1")
-        try v1InsertPhoto(db, id: "p3", sessionId: "s2")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p2", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p3", sessionId: "s2")
         _ = try repo.createOrGet(xmpPath: "/v/IMG_1.xmp", photoPath: "/v/IMG_1.jpg")
         _ = try repo.createOrGet(xmpPath: "/v/IMG_2.xmp", photoPath: "/v/IMG_2.jpg")
         _ = try repo.upsertItem(xmpPath: "/v/IMG_1.xmp", photoId: "p1", module: .culling)
@@ -581,8 +533,8 @@ struct DeliveryRepoTests {
     @Test func deleteItemsOnlyRemovesRequestedStatuses() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
-        try v1InsertPhoto(db, id: "p2", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p2", sessionId: "s1")
         _ = try repo.createOrGet(xmpPath: self.xmp, photoPath: self.photo)
         _ = try repo.upsertItem(xmpPath: self.xmp, photoId: "p1", module: .culling, status: .pending)
         _ = try repo.upsertItem(xmpPath: self.xmp, photoId: "p2", module: .culling, status: .written)
@@ -610,18 +562,18 @@ struct DeliveryRepoTests {
             threw = true
         }
         #expect(threw, "FK 必须拒绝不存在的 session")
-        #expect(try v1Count(db, "SELECT COUNT(*) FROM delivery_sessions") == 0)
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM delivery_sessions") == 0)
 
         // 正常链接幂等。
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s1")
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s1")
-        #expect(try v1Count(db, "SELECT COUNT(*) FROM delivery_sessions") == 1)
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM delivery_sessions") == 1)
     }
 
     @Test func applyMetadataMutationRollsBackWhenSessionLinkFails() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
 
         // linkSession 链接不存在的 session：openDelivery + mergeItem 已执行，
         // FK 必须让整个原子入口回滚（而不是留下 revision 已推进的幽灵 pending）。
@@ -635,9 +587,9 @@ struct DeliveryRepoTests {
                 keywords: ["keep"])
         }
         #expect(try repo.get(self.xmp) == nil)
-        #expect(try v1Count(db, "SELECT COUNT(*) FROM deliveries") == 0)
-        #expect(try v1Count(db, "SELECT COUNT(*) FROM delivery_items") == 0)
-        #expect(try v1Count(db, "SELECT COUNT(*) FROM delivery_sessions") == 0)
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM deliveries") == 0)
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM delivery_items") == 0)
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM delivery_sessions") == 0)
         let empty = try DeliverySummaryQuery(connection: db)
             .summary(sessionId: "s1", module: .metadata)
         #expect(empty.isEmpty)
@@ -658,14 +610,14 @@ struct DeliveryRepoTests {
             xmpPath: self.xmp, photoId: "p1", module: .metadata))
         #expect(item.attributes["rating"] == .number(5))
         #expect(item.keywordList == ["keep"])
-        #expect(try v1Count(
+        #expect(try rowCount(
             db, "SELECT COUNT(*) FROM delivery_sessions WHERE session_id = 's1'") == 1)
     }
 
     @Test func confirmSyncsDeliveryItemsAndLinksInOneTransaction() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(xmpPath: self.xmp, photoPath: self.photo)
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s1")
         _ = try repo.upsertItem(xmpPath: self.xmp, photoId: "p1", module: .culling, status: .written)
@@ -690,7 +642,7 @@ struct DeliveryRepoTests {
     @Test func confirmWaitsForAllLinkedSessions() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(xmpPath: self.xmp, photoPath: self.photo)
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s1")
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s2")
@@ -716,7 +668,7 @@ struct DeliveryRepoTests {
     @Test func confirmGateRereadsStatusInsideTheSameTransaction() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(xmpPath: self.xmp, photoPath: self.photo)
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s1")
         _ = try repo.upsertItem(
@@ -749,8 +701,8 @@ struct DeliveryRepoTests {
     @Test func linkSessionAddsNewSessionUnconfirmedAndBlocksConfirm() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertSession(db, "s3")
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try insertSession(db, "s3")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(xmpPath: self.xmp, photoPath: self.photo)
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s1")
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s2")
@@ -770,7 +722,7 @@ struct DeliveryRepoTests {
                 "新链接会话必须从 confirmed_at='' 开始")
         #expect(try v1ConfirmedAt(db, xmpPath: self.xmp, sessionId: "s1") != "",
                 "linkSession 不得替其他会话清确认")
-        #expect(try v1Count(db, "SELECT COUNT(*) FROM delivery_sessions") == 3)
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM delivery_sessions") == 3)
         #expect(try repo.get(self.xmp)?.status == "written", "链接本身不改 delivery.status")
 
         // s1 再确认也不能翻 synced：新链接的 s3（以及 s2）仍未确认。
@@ -791,8 +743,8 @@ struct DeliveryRepoTests {
     @Test func moduleScopeConfirmsOnlyMatchingDeliveries() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
-        try v1InsertPhoto(db, id: "p2", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p2", sessionId: "s1")
 
         _ = try repo.createOrGet(xmpPath: "/v/IMG_1.xmp", photoPath: "/v/IMG_1.jpg")
         _ = try repo.linkSession(xmpPath: "/v/IMG_1.xmp", sessionId: "s1")
@@ -823,7 +775,7 @@ struct DeliveryRepoTests {
     @Test func confirmRollsBackEverythingWhenAMidTransactionWriteFails() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(xmpPath: self.xmp, photoPath: self.photo)
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s1")
         _ = try repo.upsertItem(xmpPath: self.xmp, photoId: "p1", module: .culling, status: .written)
@@ -861,7 +813,7 @@ struct DeliveryRepoTests {
     @Test func confirmRollsBackOnInjectedForeignKeyFailure() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(xmpPath: self.xmp, photoPath: self.photo)
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s1")
         _ = try repo.upsertItem(xmpPath: self.xmp, photoId: "p1", module: .culling, status: .written)
@@ -887,7 +839,7 @@ struct DeliveryRepoTests {
         #expect(try repo.get(self.xmp)?.status == "written", "FK 失败必须回滚 deliveries")
         #expect(try repo.listItems(sessionId: "s1").first?.typedStatus == .written, "FK 失败必须回滚 items")
         #expect(try v1ConfirmedAt(db, xmpPath: self.xmp, sessionId: "s1") == "", "FK 失败必须回滚 links")
-        #expect(try v1Count(db, "SELECT COUNT(*) FROM delivery_sessions") == 1, "触发器插入不得留下幽灵行")
+        #expect(try rowCount(db, "SELECT COUNT(*) FROM delivery_sessions") == 1, "触发器插入不得留下幽灵行")
 
         _ = try db.exec("DROP TRIGGER confirm_fk_fail")
         let summary = try repo.confirm(scope: .session, sessionId: "s1")
@@ -900,7 +852,7 @@ struct DeliveryRepoTests {
     @Test func rowMapperReadsExplicitColumnsByNameNotPosition() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(
             xmpPath: self.xmp, photoPath: self.photo, revision: 7,
             baseFingerprint: "fp-7", baseValues: .object(["rating": .number(4)]))
@@ -966,7 +918,7 @@ struct DeliveryRepoTests {
     @Test func mergeInputAdvancesRevisionPhotoPathAndBaselineWithoutTouchingItems() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(
             xmpPath: self.xmp,
             photoPath: self.photo,
@@ -1066,7 +1018,7 @@ struct DeliveryRepoTests {
     @Test func mergeInputClearsConfirmationOfEveryLinkedSession() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(xmpPath: self.xmp, photoPath: self.photo)
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s1")
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s2")
@@ -1118,7 +1070,7 @@ struct DeliveryRepoTests {
     @Test func repeatedMergeInputIsIdempotentAndStaleCASKeepsConfirmations() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(xmpPath: self.xmp, photoPath: self.photo)
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s1")
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s2")
@@ -1179,7 +1131,7 @@ struct DeliveryRepoTests {
     @Test func resetConfirmationsClearsEveryLinkedSessionForTargetDeliveryOnly() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(xmpPath: self.xmp, photoPath: self.photo)
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s1")
         _ = try repo.linkSession(xmpPath: self.xmp, sessionId: "s2")
@@ -1290,7 +1242,7 @@ struct DeliveryRepoTests {
     @Test func mergeItemKeepsUnmentionedFieldsAndKeywords() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
         _ = try repo.createOrGet(xmpPath: self.xmp, photoPath: self.photo)
 
         _ = try repo.mergeItem(
@@ -1312,7 +1264,7 @@ struct DeliveryRepoTests {
     @Test func conflictAndOrphanQueriesFollowSessionLinks() throws {
         let (db, repo) = try makeRepo()
         defer { db.close() }
-        try v1InsertPhoto(db, id: "p1", sessionId: "s1")
+        try DeliveryTestSupport.insertPhoto(db, id: "p1", sessionId: "s1")
 
         let linked = "/v/Linked.xmp"
         _ = try repo.createOrGet(xmpPath: linked, photoPath: "/v/Linked.jpg")

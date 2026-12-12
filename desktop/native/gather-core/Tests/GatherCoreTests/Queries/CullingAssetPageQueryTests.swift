@@ -2,7 +2,7 @@
 // CullingAssetPageQuery 的 SQL 边界（真实 SQLite）。
 // 服务层 CullingPaginationTests 已覆盖端到端装配；这里只钉 Query 的 SQL 契约：
 // 整组装配/严格游标、空数组与 false 选项不下推、COALESCE 兜底、冲突交付作用域、
-// similarity 成员+首选行、800 参数分块边界。
+// similarity 成员+首选行、大页展开。
 
 import Foundation
 import Testing
@@ -176,6 +176,8 @@ struct CullingAssetPageQueryBoundaryTests {
         try queryInsertPhoto(db, id: "p-other", sessionId: "s", filepath: "/s/other.jpg")
         try queryInsertPhoto(db, id: "p-synced", sessionId: "s", filepath: "/s/synced.jpg")
         try queryInsertDelivery(db, photoPath: "/s/conflict.jpg", status: "conflict", sessionIds: ["s"])
+        // 同一照片可能被不同交付项引用，页、总数和全选都只应出现一次。
+        try queryInsertDelivery(db, photoPath: "/s/conflict.jpg", status: "conflict", sessionIds: ["s", "other"])
         try queryInsertDelivery(db, photoPath: "/s/other.jpg", status: "conflict", sessionIds: ["other"])
         try queryInsertDelivery(db, photoPath: "/s/synced.jpg", status: "synced", sessionIds: ["s"])
 
@@ -184,6 +186,69 @@ struct CullingAssetPageQueryBoundaryTests {
         let page = try query.filtered(sessionId: "s", filter: filter, afterRowId: nil, limit: 10)
         #expect(page.rows.map(\.id) == ["p-conflict"])
         #expect(try query.countFiltered(sessionId: "s", filter: filter) == 1)
+        let selection = try query.representativeIds(
+            sessionId: "s", scope: .filtered, filter: filter, similarity: nil, limit: 1)
+        #expect(selection.ids == ["p-conflict"] && !selection.truncated)
+    }
+
+    @Test("多张 RAW 并列时选本会话最早的可见 RAW，分页游标按代表行推进")
+    func preferredRowTiesAndVisibility() throws {
+        let db = try makeQueryTestDB()
+        try queryInsertSession(db, id: "s")
+        try queryInsertSession(db, id: "other")
+        try queryInsertAsset(db, id: "a")
+        try queryInsertPhoto(db, id: "external", sessionId: "other", filepath: "/other/a.nef", assetId: "a")
+        try queryInsertPhoto(db, id: "jpg", sessionId: "s", filepath: "/s/a.jpg", assetId: "a")
+        try queryInsertPhoto(db, id: "archived", sessionId: "s", filepath: "/s/a.dng", assetId: "a")
+        try db.exec("UPDATE photos SET archived_at = 'now' WHERE id = 'archived'")
+        try queryInsertPhoto(db, id: "single", sessionId: "s", filepath: "/s/single.jpg")
+        try queryInsertPhoto(db, id: "first", sessionId: "s", filepath: "/s/a.NEF", assetId: "a")
+        try queryInsertPhoto(db, id: "second", sessionId: "s", filepath: "/s/a.CR3", assetId: "a")
+
+        let query = CullingAssetPageQuery(connection: db)
+        let selection = try query.representativeIds(
+            sessionId: "s", scope: .filtered, filter: .init(), similarity: nil, limit: 2)
+        #expect(selection.ids == ["single", "first"] && !selection.truncated)
+        #expect(try query.countFiltered(sessionId: "s", filter: .init()) == 2)
+        let first = try query.filtered(sessionId: "s", filter: .init(), afterRowId: nil, limit: 1)
+        #expect(first.rows.map(\.id) == ["single"])
+        let second = try query.filtered(sessionId: "s", filter: .init(), afterRowId: first.cursor, limit: 2)
+        #expect(second.rows.map(\.id) == ["jpg", "first", "second"])
+        #expect(second.cursor == nil)
+
+        let triage = TriageRepo(connection: db)
+        #expect(try triage.loadCandidates(sessionId: "s").candidates.map(\.photoId) == selection.ids)
+        #expect(try triage.loadApplyTargets(sessionId: "s", representativePhotoIds: ["jpg", "second"]).isEmpty)
+        try queryInsertCache(db, photoId: "jpg", sessionId: "s", rating: 4, label: "Red")
+        try queryInsertDecision(db, sessionId: "s", photoId: "archived", decision: "keep")
+        let targets = try triage.loadApplyTargets(
+            sessionId: "s", representativePhotoIds: ["external", "first", "first"])
+        #expect(targets.map(\.representativePhotoId) == ["first"])
+        let variants = try #require(targets.first?.variants)
+        #expect(variants.map(\.photoId) == ["jpg", "archived", "first", "second"])
+        #expect(variants.first?.rating == 4 && variants.first?.colorLabel == "Red")
+        #expect(variants.first { $0.photoId == "archived" }?.decisionSource == "manual")
+    }
+
+    @Test("存储入口限制越界页长，并在总数、全选和分页中一致忽略缺 ID 的历史照片")
+    func limitsAndMissingIDs() throws {
+        let db = try makeQueryTestDB()
+        try queryInsertSession(db, id: "s")
+        try queryInsertPhoto(db, id: "missing", sessionId: "s")
+        try db.exec("UPDATE photos SET id = NULL WHERE id = 'missing'")
+        try queryInsertPhoto(db, id: "valid", sessionId: "s")
+        let query = CullingAssetPageQuery(connection: db)
+        #expect(try query.countFiltered(sessionId: "s", filter: .init()) == 1)
+        for limit in [Int.min, 0, Int.max] {
+            let expected = limit > 0 ? ["valid"] : []
+            let selection = try query.representativeIds(
+                sessionId: "s", scope: .filtered, filter: .init(), similarity: nil, limit: limit)
+            #expect(selection.ids == expected)
+            #expect(selection.truncated == (limit <= 0))
+            let page = try query.filtered(sessionId: "s", filter: .init(), afterRowId: nil, limit: limit)
+            #expect(page.rows.map(\.id) == expected)
+            #expect(page.cursor == nil)
+        }
     }
 
     @Test("similarity 组页限定成员与首选行，latest 选最新非预计算结果")
@@ -268,7 +333,7 @@ struct CullingAssetPageQueryBoundaryTests {
         #expect(try SimilarityResultRepo(connection: db).getLatest(sessionId: "s")?.id == current)
     }
 
-    @Test("资产行装配跨 800 参数分块边界：801 个资产一次取回")
+    @Test("大页展开不受旧版 800 参数分块边界限制：801 个资产一次取回")
     func assetMaterializationChunkBoundary() throws {
         let db = try makeQueryTestDB()
         try queryInsertSession(db, id: "s")
