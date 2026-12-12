@@ -24,6 +24,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # 仅独立验证分支运行需要模型、外部样本和大容量临时库的集成测试。
+  GATHER_FULL_TESTS: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/codex/ci/') && '1' || '0' }}
+
 jobs:
   boundary:
     name: Legacy boundary scan
@@ -171,6 +175,21 @@ jobs:
       - name: Sources warnings
         # P3-5：只对 Sources 开 -warnings-as-errors；测试 target 告警不阻断。
         run: ./scripts/check-warnings.sh core
+      - name: Prepare extended Core tests
+        if: env.GATHER_FULL_TESTS == '1'
+        run: |
+          # NASA 公开样本及 SHA-256 取自 scikit-image v0.24.0 的 data/_registry.py。
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --max-time 45 -o astronaut.png \
+            https://raw.githubusercontent.com/scikit-image/scikit-image/v0.24.0/skimage/data/astronaut.png
+          echo '88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5  astronaut.png' | shasum -a 256 -c -
+          {
+            echo "GATHER_FACE_FIXTURE=$RUNNER_TEMP/astronaut.png"
+            echo "GATHER_MODEL_TESTS=1"
+            echo "GATHER_BACKUP_PERF=1"
+            echo "GATHER_CULLING_PERF=1"
+            echo "GATHER_TEST_MATRIX_STEPS=200"
+          } >> "$GITHUB_ENV"
       - name: Core tests
         # 串行 + 输出落盘 + 1200s 看门狗（2026-10-29 假死复盘）：swift-testing 的
         # --parallel 是同进程并发（worker≈核数），本仓大量阻塞型锁（GatherLogger /
@@ -231,6 +250,8 @@ jobs:
         # P3-5：GatherUI/GatherHost/GatherApp 的 Sources 告警即失败。
         run: ./scripts/check-warnings.sh app
       - name: App tests
+        env:
+          GATHER_UI_PERF: ${{ env.GATHER_FULL_TESTS }}
         # 与 gather-core 同口径：串行 + 输出落盘 + 1200s 看门狗（细节统一在
         # scripts/run-swift-tests.sh）。并行 SIGSEGV 已于 2026-10-29 修掉，但并行仍
         # 会放大阻塞型锁的线程池耗尽风险，故 CI 不启用；本地用 scripts/test.sh app。

@@ -227,7 +227,7 @@ final class Waiter: @unchecked Sendable {
 
 /// 单一后台任务执行器。
 /// 线程安全说明（Swift 6 `Sendable`）：全部可变状态（`executors`/`activeRuns`/
-/// `runStartedAtMs`/`controllers`/`resultWaiters`/`completedResults`/
+/// `runStartedAtMs`/`resultWaiters`/`completedResults`/
 /// `cancelGraceTasks`/`watchdog`/`stopped`/`pumping`/`pumpRequested`/
 /// `progressSink`）只在 `lock`（NSLock）临界区内读写；其余存储属性构造后不可变。
 /// 锁纪律无法被编译器静态验证，故标注 `@unchecked`（与同仓
@@ -281,7 +281,6 @@ public final class JobService: @unchecked Sendable {
 
     struct ActiveRun {
         let controller: JobAbortSignal
-        var task: Task<Void, Never>?
         let weight: Int
     }
 
@@ -301,7 +300,6 @@ public final class JobService: @unchecked Sendable {
     /// 本次 run 的起点（epoch ms，claim 成功时登记；run 收尾时清除）。
     /// 终态日志用它计算 duration_ms；queued 取消没有 run，记 0。
     var runStartedAtMs: [String: Int64] = [:]
-    var controllers: [String: JobAbortSignal] = [:]
     var resultWaiters: [String: [Waiter]] = [:]
     var completedResults: [String: CompletedResult] = [:]
     var cancelGraceTasks: [String: Task<Void, Never>] = [:]
@@ -365,12 +363,17 @@ public final class JobService: @unchecked Sendable {
         handoff.graceTasks.forEach { $0.cancel() }
         handoff.controllers.forEach { $0.abort() }
 
-        let deadline = Date().addingTimeInterval(Double(stopTimeoutMs) / 1000)
-        while Date() < deadline {
-            if activeRunCountLocked() == 0 { return }
-            try? await Task.sleep(for: .milliseconds(50))
-        }
-        forceFinalizeAbandoned()
+        guard !handoff.controllers.isEmpty else { return }
+        // 调用者可能正因窗口关闭而取消。独立等候让 sleep 仍能挂起，避免在宽限期内空转。
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .milliseconds(max(0, stopTimeoutMs)))
+        await Task {
+            while self.activeRunCountLocked() > 0 {
+                let now = clock.now
+                if now >= deadline { self.forceFinalizeAbandoned(); return }
+                try? await clock.sleep(until: min(deadline, now.advanced(by: .milliseconds(50))))
+            }
+        }.value
     }
 
     /// stop() 首段临界区的产物（多值判定 → 私有 struct，同 ScanSlotDecision）。
@@ -388,7 +391,7 @@ public final class JobService: @unchecked Sendable {
         watchdog = nil
         let graceTasks = Array(cancelGraceTasks.values)
         cancelGraceTasks.removeAll()
-        let controllers = Array(self.controllers.values)
+        let controllers = activeRuns.values.map(\.controller)
         return StopHandoff(graceTasks: graceTasks, controllers: controllers)
     }
 
@@ -510,7 +513,7 @@ public final class JobService: @unchecked Sendable {
     private func controller(for id: String) -> JobAbortSignal? {
         lock.lock()
         defer { lock.unlock() }
-        return controllers[id]
+        return activeRuns[id]?.controller
     }
 
     /// WP7b：job 侧关联标识（日志专用，不参与业务判定）。约定 `job:<id>`。

@@ -48,18 +48,18 @@ extension JobService {
     /// 保证 cancelling 永远能离开；执行器稍后自然退出时结果 first-wins 不覆盖。
     func scheduleCancelGrace(id: String) {
         lock.lock()
-        cancelGraceTasks[id]?.cancel()
-        let task = Task { [weak self] in
-            guard let self else { return }
-            try? await Task.sleep(for: .milliseconds(self.cancelGraceMs))
+        defer { lock.unlock() }
+        // 重复取消不得延后原有截止时间。
+        guard !stopped, activeRuns[id] != nil, cancelGraceTasks[id] == nil else { return }
+        cancelGraceTasks[id] = Task { [weak self, cancelGraceMs] in
+            try? await Task.sleep(for: .milliseconds(cancelGraceMs))
             if Task.isCancelled { return }
-            self.forceCancel(id: id)
+            self?.forceCancel(id: id)
         }
-        cancelGraceTasks[id] = task
-        lock.unlock()
     }
 
     private func forceCancel(id: String) {
+        defer { clearGraceTask(id: id) }
         guard let row = try? repo.get(id),
               row.status == .cancelling,
               row.leaseOwner == leaseOwner else { return }
@@ -72,7 +72,6 @@ extension JobService {
             completeResult(id: id, error: JobCancelledError())
             emitTerminal(id: id)
         }
-        clearGraceTask(id: id)
     }
 
     /// 停机超时兜底：按行真实状态迁移（cancelling→cancelled，running→interrupted）。

@@ -36,13 +36,8 @@ public final class CullingViewModel: SessionPageModel {
     /// Cut 3 / 3b-3（E-17）：只持 Protocol 能力面（CaptureOneBridging）。
     let captureOne: any CaptureOneBridging
     public let sessionId: String
-    /// 页内容。`didSet` 完成两件事（perf-ui task-22）：
-    /// 1. `pageAssignmentCount` 自增——**任何赋值路径**（含扩展/测试 internal 赋值、
-    ///    不 bump pageVersion 的直接赋值）都能让 `currentAsset` 索引走一次惰性校验；
-    /// 2. `selectionSummaryCache = nil`——state 变化会影响摘要（必须失效）。
-    ///
-    /// 位置索引**不再盲目清空**：决策回显用同 id 序列的新 page 替换（只改 state），
-    /// 位置索引仍有效，由 `pageAssetIndex` 做 O(n) id 序列比较后复用（见下）。
+    /// 任何页赋值都让派生摘要失效。位置索引按赋值代数校验，只有明确仅写
+    /// 决策字段的 applyDecisionStates 可直接沿用。
     public internal(set) var page: CullingPage? {
         didSet {
             pageAssignmentCount &+= 1
@@ -101,7 +96,7 @@ public final class CullingViewModel: SessionPageModel {
     /// 预览对应的“选择 + 草稿”签名；apply 前必须仍一致（旧预览不能写到新照片）。
     var keywordPreviewSignature = ""
     public internal(set) var keywordResult: MetadataKeywordApplyResult?
-    /// 续页失败后置位：网格底部据此显示重试入口（否则 sentinel 不再 onAppear）。
+    /// 续页失败后保留手动重试入口，避免失败时自动反复请求。
     public internal(set) var loadMoreFailed = false
     public internal(set) var errorMessage: CommandError?
     /// Cut 4 / 4b-2a：延迟提示文案（key/计数，渲染期解析；见 CullingNotice）。
@@ -157,16 +152,8 @@ public final class CullingViewModel: SessionPageModel {
             if !isAutoAdvancing, currentPhotoId != oldValue { commitTargetVersion &+= 1 }
         }
     }
-    /// `currentAsset` 的 O(1) 索引缓存（perf-ui task-10 / P0；task-22 增加复用）。
-    ///
-    /// 旧实现每次读取都线性扫 `page.assets.first(where:)`：CullingInspector 一帧
-    /// 直接/间接读 ~18 次、CullingWorkbenchViewer 25 处、InfoBar/SecondDisplay 等
-    /// 也读，页 500 张时每帧上万次 id 比较。
-    ///
-    /// task-22：缓存键从 `pageVersion` 换成 `pageAssignmentCount`（page.didSet 自增），
-    /// 且 page 被**同 id 序列**替换（决策回显只改 state）时不再重建字典——只做一次
-    /// O(n) id 序列比较（500 张约 1-2µs）后沿用位置索引；重排/换页才重建
-    /// （500 张页实测约 84µs）。返回的资产始终从当前 page 现取，state 不会过期。
+    /// 位置索引只存下标，资产从当前页现取。普通换页先比较 id 序列，
+    /// 重排或增删才重建字典。命中缓存时每次读取 O(1)。
     @ObservationIgnored private var pageAssetIndexCache: PageAssetIndex?
     /// page 的赋值代数（didSet 自增；任何赋值路径都覆盖，包括不 bump pageVersion 的直接赋值）。
     /// 评审 round-2：+Preload.swift 的过期守卫要读它，故改 internal。
@@ -178,7 +165,7 @@ public final class CullingViewModel: SessionPageModel {
     /// - 旧实现 18 次 `first(where:)`：~20µs/帧；
     /// - `[photoId: CullingAsset]` 索引重建 + 18 次读取：~121µs（整页资产复制/释放主导）；
     /// - 位置索引重建 + 18 次读取：~77-84µs；
-    /// - 同 id 序列替换（决策回显）只做 O(n) id 比较（~µs 级）；
+    /// - 同 id 序列整页刷新只做 O(n) id 比较（~µs 级）；
     /// - 命中（同赋值代数）：~0.7µs/帧。
     private struct PageAssetIndex {
         var pageAssignmentCount: Int

@@ -2,7 +2,7 @@
 // P0 / T0：triage_suggestions 的读写 + 候选装配（逻辑资产代表行口径）。
 //
 // 只做 SQL 与 DTO；纯函数评估、决策写入/历史由 Application 的 TriageService 编排。
-// 代表行规则复用 PhotoRepo.preferredRowOrderSQL（与图库/挑片同源）。
+// 代表行规则复用 PhotoRepo.representativeSourceSQL（与图库/挑片同源）。
 import Foundation
 import GatherProtocol
 
@@ -34,7 +34,7 @@ public final class TriageRepo: TriageRepository {
         let reps = try loadRepresentatives(sessionId: sessionId, photos: photos)
         let repByPhoto = reps.repByPhoto
 
-        let fileIds = Array(Set(photos.compactMap(\.assetFileId)))
+        let fileIds = Array(Set(reps.repRows.compactMap(\.assetFileId)))
         let qualityByFile = try loadQuality(assetFileIds: fileIds)
         let modelByFile = includeModelReview
             ? try loadModelReviews(assetFileIds: fileIds)
@@ -59,7 +59,8 @@ public final class TriageRepo: TriageRepository {
 
         var records: [TriageCandidateRecord] = []
         var analyzedCount = 0
-        for rep in reps.repRows.sorted(by: { $0.rowId < $1.rowId }) {
+        // loadPhotos 按 rowid 取数，loadRepresentatives 的 filter 保留导入顺序。
+        for rep in reps.repRows {
             let quality = rep.assetFileId.flatMap { qualityByFile[$0] }
             if quality?.status == .succeeded { analyzedCount += 1 }
             let modelReview = rep.assetFileId.flatMap { modelByFile[$0] }
@@ -220,7 +221,7 @@ public final class TriageRepo: TriageRepository {
             rep AS (
               SELECT COALESCE(NULLIF(p.asset_id, ''), p.id) AS gid
               FROM photos p
-              WHERE p.session_id = ? AND \(PhotoVisibility.visiblePredicate())
+              WHERE p.session_id = ? AND p.id IS NOT NULL AND \(PhotoVisibility.visiblePredicate())
               GROUP BY gid
             )
             SELECT COUNT(*) FROM rep WHERE gid NOT IN (SELECT gid FROM manual_gid)
@@ -336,47 +337,34 @@ public final class TriageRepo: TriageRepository {
         representativePhotoIds: [String]
     ) throws -> [TriageApplyTargetRecord] {
         guard !representativePhotoIds.isEmpty else { return [] }
-        let wanted = Set(representativePhotoIds)
+        let wanted = Set(representativePhotoIds).sorted()
         var variantsByRep: [String: [TriageVariantRecord]] = [:]
         // 目标资产下推 SQL：只返回所选资产（及其 RAW/JPEG 变体），不再把全会话
         // 照片读进 Swift 再过滤。按 800 分块避开 SQLite 变量上限。
-        for chunk in chunks(representativePhotoIds) {
-            let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
+        for chunk in chunks(wanted) {
+            let requested = Set(chunk)
             var params: [DBValue?] = [.text(sessionId), .text(sessionId)]
             params.append(contentsOf: chunk.map { .text($0) })
+            // 代表行须可见；应用决策仍复核同一会话的全部变体，保护任一变体上的人工决定。
             let rows = try connection.prepare("""
-                SELECT COALESCE(NULLIF(p.asset_id, ''), p.id) AS gid,
-                       (SELECT p2.id FROM photos p2
-                         WHERE p2.session_id = p.session_id
-                           AND COALESCE(NULLIF(p2.asset_id, ''), p2.id)
-                               = COALESCE(NULLIF(p.asset_id, ''), p.id)
-                           AND \(PhotoVisibility.visiblePredicate(alias: "p2"))
-                         ORDER BY \(PhotoRepo.preferredRowOrderSQL(alias: "p2"))
-                         LIMIT 1) AS rep_id,
-                       p.id, p.rowid, d.decision, d.decision_source, d.revision, d.group_id,
-                       c.rating, c.label
-                FROM photos p
+                SELECT p.id, v.id, d.decision, d.decision_source, d.revision, d.group_id, c.rating, c.label
+                \(PhotoRepo.representativeSourceSQL(photoIdCount: chunk.count))
+                CROSS JOIN photos v ON v.session_id = p.session_id
+                  AND COALESCE(NULLIF(v.asset_id, ''), v.id) = chosen.gid
                 LEFT JOIN culling_decisions d
-                  ON d.session_id = p.session_id AND d.photo_id = p.id
-                LEFT JOIN photo_metadata_cache c ON c.photo_id = p.id
-                WHERE p.session_id = ?
-                  AND COALESCE(NULLIF(p.asset_id, ''), p.id) IN (
-                    SELECT COALESCE(NULLIF(p3.asset_id, ''), p3.id)
-                    FROM photos p3
-                    WHERE p3.session_id = ? AND p3.id IN (\(placeholders))
-                  )
-                ORDER BY p.rowid
+                  ON d.session_id = v.session_id AND d.photo_id = v.id
+                LEFT JOIN photo_metadata_cache c ON c.photo_id = v.id
+                ORDER BY v.rowid
                 """).query(params)
             for row in rows {
-                let rep = row[1].textValue ?? ""
-                guard wanted.contains(rep) else { continue }
-                let photoId = row[2].textValue ?? ""
-                let decision = row[4].textValue ?? "pending"
-                let source = row[5].textValue
-                let revision = Int(row[6].intValue ?? 0)
-                let groupId = row[7].textValue ?? ""
-                let rating = Int(row[8].intValue ?? 0)
-                let label = row[9].textValue ?? "None"
+                guard let rep = row[0].textValue, requested.contains(rep),
+                      let photoId = row[1].textValue else { continue }
+                let decision = row[2].textValue ?? "pending"
+                let source = row[3].textValue
+                let revision = Int(row[4].intValue ?? 0)
+                let groupId = row[5].textValue ?? ""
+                let rating = Int(row[6].intValue ?? 0)
+                let label = row[7].textValue ?? "None"
                 variantsByRep[rep, default: []].append(TriageVariantRecord(
                     photoId: photoId,
                     decision: decision,
@@ -388,7 +376,7 @@ public final class TriageRepo: TriageRepository {
                 ))
             }
         }
-        return wanted.sorted().compactMap { rep in
+        return wanted.compactMap { rep in
             guard let variants = variantsByRep[rep], !variants.isEmpty else { return nil }
             return TriageApplyTargetRecord(representativePhotoId: rep, variants: variants)
         }
@@ -418,7 +406,7 @@ public final class TriageRepo: TriageRepository {
                    COALESCE(af.file_size, p.checksum_file_size, 0)
             FROM photos p
             LEFT JOIN asset_files af ON af.id = p.asset_file_id
-            WHERE p.session_id = ? AND \(PhotoVisibility.visiblePredicate())
+            WHERE p.session_id = ? AND p.id IS NOT NULL AND \(PhotoVisibility.visiblePredicate())
             ORDER BY p.rowid
             """).query([.text(sessionId)])
         return rows.map {
@@ -436,17 +424,8 @@ public final class TriageRepo: TriageRepository {
 
     private func loadRepresentatives(sessionId: String, photos: [PhotoLite]) throws -> RepSet {
         let rows = try connection.prepare("""
-            SELECT COALESCE(NULLIF(p.asset_id, ''), p.id) AS gid,
-                   (SELECT p2.id FROM photos p2
-                     WHERE p2.session_id = p.session_id
-                       AND COALESCE(NULLIF(p2.asset_id, ''), p2.id)
-                           = COALESCE(NULLIF(p.asset_id, ''), p.id)
-                       AND \(PhotoVisibility.visiblePredicate(alias: "p2"))
-                     ORDER BY \(PhotoRepo.preferredRowOrderSQL(alias: "p2"))
-                     LIMIT 1) AS rep_id
-            FROM photos p
-            WHERE p.session_id = ? AND \(PhotoVisibility.visiblePredicate())
-            GROUP BY gid
+            SELECT chosen.gid, p.id
+            \(PhotoRepo.representativeSourceSQL())
             """).query([.text(sessionId)])
         let repByGid = Dictionary(
             uniqueKeysWithValues: rows.compactMap { row -> (String, String)? in
@@ -713,18 +692,9 @@ public final class TriageRepo: TriageRepository {
             FROM asset_analysis aa
             WHERE aa.analysis_type = 'technical_quality'
               AND aa.asset_file_id IN (
-                SELECT p.asset_file_id FROM photos p
-                WHERE p.session_id = ? AND p.asset_file_id IS NOT NULL
-                  AND \(PhotoVisibility.visiblePredicate(alias: "p"))
-                  AND p.id = (
-                    SELECT p2.id FROM photos p2
-                    WHERE p2.session_id = p.session_id
-                      AND COALESCE(NULLIF(p2.asset_id, ''), p2.id)
-                          = COALESCE(NULLIF(p.asset_id, ''), p.id)
-                      AND \(PhotoVisibility.visiblePredicate(alias: "p2"))
-                    ORDER BY \(PhotoRepo.preferredRowOrderSQL(alias: "p2"))
-                    LIMIT 1
-                  )
+                SELECT p.asset_file_id
+                \(PhotoRepo.representativeSourceSQL())
+                WHERE p.asset_file_id IS NOT NULL
               )
             """).get([.text(sessionId)])
         return (Int(row?[0].intValue ?? 0), row?[1].textValue ?? "")
@@ -756,43 +726,15 @@ public final class TriageRepo: TriageRepository {
 
     private func coverage(sessionId: String) throws -> Double {
         let row = try connection.prepare("""
-            SELECT
-              (SELECT COUNT(*) FROM (
-                 SELECT COALESCE(NULLIF(p.asset_id, ''), p.id) AS gid
-                 FROM photos p
-                 WHERE p.session_id = ? AND \(PhotoVisibility.visiblePredicate(alias: "p"))
-                 GROUP BY gid
-               )),
-              (SELECT COUNT(*) FROM (
-                 SELECT COALESCE(NULLIF(p.asset_id, ''), p.id) AS gid,
-                        (SELECT p2.id FROM photos p2
-                          WHERE p2.session_id = p.session_id
-                            AND COALESCE(NULLIF(p2.asset_id, ''), p2.id)
-                                = COALESCE(NULLIF(p.asset_id, ''), p.id)
-                            AND \(PhotoVisibility.visiblePredicate(alias: "p2"))
-                          ORDER BY \(PhotoRepo.preferredRowOrderSQL(alias: "p2"))
-                          LIMIT 1) AS rep_id
-                 FROM photos p
-                 WHERE p.session_id = ? AND \(PhotoVisibility.visiblePredicate(alias: "p"))
-                 GROUP BY gid
-               ) r
-               JOIN photos p ON p.id = r.rep_id
-               WHERE p.asset_file_id IS NOT NULL
-                 AND EXISTS (
-                   SELECT 1 FROM asset_analysis aa
-                   WHERE aa.asset_file_id = p.asset_file_id
-                     AND aa.analysis_type = 'technical_quality'
-                     AND json_valid(aa.result_json)
-                     AND aa.id = (
-                       SELECT a2.id FROM asset_analysis a2
-                       WHERE a2.asset_file_id = p.asset_file_id
-                         AND a2.analysis_type = 'technical_quality'
-                       ORDER BY a2.updated_at DESC, a2.id DESC
-                       LIMIT 1
-                     )
-                     AND json_extract(aa.result_json, '$.status') = 'succeeded'
-                 ))
-            """).get([.text(sessionId), .text(sessionId)])
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE (
+              SELECT CASE WHEN json_valid(aa.result_json) THEN json_extract(aa.result_json, '$.status') END
+              FROM asset_analysis aa
+              WHERE aa.asset_file_id = p.asset_file_id AND aa.analysis_type = 'technical_quality'
+              ORDER BY aa.updated_at DESC, aa.id DESC
+              LIMIT 1
+            ) = 'succeeded')
+            \(PhotoRepo.representativeSourceSQL())
+            """).get([.text(sessionId)])
         let total = Int(row?[0].intValue ?? 0)
         let analyzed = Int(row?[1].intValue ?? 0)
         return total > 0 ? Double(analyzed) / Double(total) : 0

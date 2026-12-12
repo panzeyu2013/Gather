@@ -157,9 +157,30 @@ public final class PhotoRepo: Sendable {
         "CASE WHEN \(rawVariantSQL(alias: alias)) THEN 1 ELSE 0 END DESC, \(alias).rowid"
     }
 
-    /// 上述排序的分组聚合形式：有 RAW 时取最早 RAW，否则取最早一行。
-    static func preferredRowIdAggregateSQL(alias: String) -> String {
-        "COALESCE(MIN(\(alias).rowid) FILTER (WHERE \(rawVariantSQL(alias: alias))), MIN(\(alias).rowid))"
+    /// 分组查询的 FROM 片段，提供 chosen.gid 和代表行 p。每组只扫描一次，避免逐张回查变体。
+    /// 参数依次为会话、可选的限定会话和照片 ID。限定时仍在整组可见照片中选代表。
+    static func representativeSourceSQL(photoIdCount: Int? = nil) -> String {
+        var sql = """
+            SELECT COALESCE(NULLIF(p2.asset_id, ''), p2.id) AS gid,
+                   COALESCE(MIN(p2.rowid) FILTER (WHERE \(rawVariantSQL(alias: "p2"))),
+                            MIN(p2.rowid)) AS representative
+            FROM photos p2
+            WHERE p2.session_id = ? AND p2.id IS NOT NULL AND \(PhotoVisibility.visiblePredicate(alias: "p2"))
+            """
+        if let photoIdCount {
+            let placeholders = Array(repeating: "?", count: photoIdCount).joined(separator: ",")
+            sql += """
+
+                  AND COALESCE(NULLIF(p2.asset_id, ''), p2.id) IN (
+                    SELECT COALESCE(NULLIF(p3.asset_id, ''), p3.id)
+                    FROM photos p3 WHERE p3.session_id = ? AND p3.id IN (\(placeholders))
+                  )
+                """
+        }
+        return """
+            FROM (\(sql) GROUP BY gid) chosen
+            CROSS JOIN photos p ON p.rowid = chosen.representative
+            """
     }
 
     private let connection: DBConnection

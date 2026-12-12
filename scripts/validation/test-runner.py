@@ -27,6 +27,7 @@ with tempfile.TemporaryDirectory() as work:
     # 拦截 getconf，确保清理测试不触碰 macOS 的真实临时目录。
     swift = """printf swift; printf '\\t%s' "$@"; echo
 if [ "${FAIL:-0}" = 1 ]; then echo 'error: deliberate failure' >&2; exit 3; fi
+if [ -n "${SUMMARY:-}" ]; then printf '%s\\n' "$SUMMARY"; fi
 if [ -n "${LATE_WRITE:-}" ]; then
     (trap '' TERM; sleep 1.6; echo orphan > "$LATE_WRITE") &
     wait
@@ -91,6 +92,10 @@ fi
           "core", "--filter=Beta", script=ci, TEST_EVENT_STREAM=event)
     for script in (ci, runner):
         run("app", script=script, TEST_TIMEOUT="0", status=2)
+    summary = "✔ Test run with 10 tests in 1 suite passed after 1 second."
+    run("core", script=ci, GATHER_FULL_TESTS="1", SUMMARY=summary)
+    for incomplete in ("", "➜ Test fixture() skipped.\n" + summary):
+        run("core", script=ci, GATHER_FULL_TESTS="1", SUMMARY=incomplete, status=1)
 
     # 超时需让整组退出，包含忽略 TERM 的后台写入者。
     late = root / "late"

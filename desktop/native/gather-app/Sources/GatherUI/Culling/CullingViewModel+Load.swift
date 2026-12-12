@@ -291,7 +291,7 @@ extension CullingViewModel {
         } catch {
             guard generation == loadGeneration else { return }
             let cancelled = Task.isCancelled || error is CancellationError
-            // 续页失败要留重试入口：sentinel 已出现不会再 onAppear。
+            // 续页取消不标记为失败，真实错误由网格展示重试入口。
             if !reset {
                 if !cancelled { loadMoreFailed = true }
             } else if !receivedPage, let displayedQuery, page != nil {

@@ -136,6 +136,20 @@ struct CullingPagingPerfTests {
         let first = try query.representativeIds(
             sessionId: "s", scope: .filtered, filter: .init(), similarity: nil, limit: 1)
         #expect(first.ids == ["a02048"] && first.truncated)
-        print("PERF constraint=20k-4096-variants countMs=\(elapsed)")
+        try db.exec("""
+            INSERT INTO asset_files(id, normalized_path, filename, created_at, updated_at)
+            SELECT id, filepath, filename, created_at, updated_at FROM photos WHERE rowid <= 4096;
+            UPDATE photos SET asset_file_id = id WHERE rowid <= 4096;
+            INSERT INTO asset_analysis(asset_file_id, analysis_type, created_at, updated_at)
+            VALUES ('a02048', 'technical_quality', 't', 't');
+            """)
+        let repo = TriageRepo(connection: db)
+        let triageStart = DispatchTime.now().uptimeNanoseconds
+        _ = try repo.fingerprint(sessionId: "s", policyVersion: "v", thresholdsDigest: "h")
+        let targets = try repo.loadApplyTargets(sessionId: "s", representativePhotoIds: first.ids)
+        let triageElapsed = Double(DispatchTime.now().uptimeNanoseconds - triageStart) / 1e6
+        #expect(targets.first?.variants.count == 4096)
+        #expect(triageElapsed < 300, "大组分诊超过 300ms：\(triageElapsed)ms")
+        print("PERF constraint=20k-4096-variants countMs=\(elapsed) triageMs=\(triageElapsed)")
     }
 }

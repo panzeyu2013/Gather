@@ -234,16 +234,7 @@ public final class CullingAssetPageQuery {
         var sql = "FROM photos p"
         var params: [DBValue?] = []
         if scope != .all || sort == nil {
-            // 先按组取最早的可见 RAW，缺失才回退到最早的可见照片。
-            // 每组只扫描一次，再按 rowid 查照片，避免大组逐行重查所有变体。
-            sql = """
-                FROM (
-                  SELECT \(PhotoRepo.preferredRowIdAggregateSQL(alias: "p2")) AS representative
-                  FROM photos p2
-                  WHERE p2.session_id = ? AND p2.id IS NOT NULL AND \(PhotoVisibility.visiblePredicate(alias: "p2"))
-                  GROUP BY COALESCE(NULLIF(p2.asset_id, ''), p2.id)
-                ) chosen CROSS JOIN photos p ON p.rowid = chosen.representative
-                """
+            sql = PhotoRepo.representativeSourceSQL()
             params.append(.text(sessionId))
         }
         if sort?.keyKind == .date || sort == .ratingDesc ||

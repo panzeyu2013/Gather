@@ -218,6 +218,40 @@ struct CullingSortPaginationTests {
         #expect(try repo.summary(sessionId: "s", policyVersion: "triage-v1", fingerprint: "fp").counts == summary.counts)
     }
 
+    @Test("分诊指纹和覆盖率只看代表行，覆盖率按最新分析取值并容忍损坏 JSON")
+    func triageRepresentativeQuality() throws {
+        let db = try makeSortTestDB()
+        try seedAsset(db, assetId: "jpg", date: nil, rating: 5)
+        try queryInsertPhoto(db, id: "raw", sessionId: "s", filepath: "/s/a.NEF", assetId: "jpg")
+        try queryInsertPhoto(db, id: "other", sessionId: "s")
+        try db.exec("""
+            INSERT INTO asset_files(id, normalized_path, filename, created_at, updated_at)
+            SELECT id, filepath, filename, created_at, updated_at FROM photos;
+            UPDATE photos SET asset_file_id = id;
+            """)
+        let triage = TriageRepo(connection: db)
+        func fingerprint() throws -> String {
+            try triage.fingerprint(sessionId: "s", policyVersion: "v", thresholdsDigest: "h")
+        }
+        func coverage() throws -> Double {
+            try triage.summary(sessionId: "s", policyVersion: "v", fingerprint: "fp").counts.coverage
+        }
+        let baseline = try fingerprint()
+        let insert = try db.prepare("""
+            INSERT INTO asset_analysis(asset_file_id, analysis_type, result_json, input_fingerprint, created_at, updated_at)
+            VALUES (?, 'technical_quality', ?, ?, 't', 't')
+            """)
+        let success = DBValue.text(#"{"status":"succeeded"}"#)
+        _ = try insert.run([.text("jpg"), success, .text("v1")])
+        #expect(try fingerprint() == baseline)
+        #expect(try coverage() == 0)
+        _ = try insert.run([.text("raw"), success, .text("v1")])
+        #expect(try fingerprint() != baseline)
+        #expect(try coverage() == 0.5)
+        _ = try insert.run([.text("raw"), .text("invalid"), .text("v2")])
+        #expect(try coverage() == 0)
+    }
+
     @Test("按组翻页：全量取最高分，筛选取首选 RAW 的评分，组内仍按导入序")
     func variantSortAndCursor() throws {
         let db = try makeSortTestDB()

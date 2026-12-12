@@ -769,7 +769,9 @@ struct JobServiceTests {
         try #require(await waitUntilCondition(interval: 0.001) { gate.waitingCount == 1 })
         #expect(try env.service.cancel(job.id))
         #expect(try env.repo.get(job.id)?.status == .cancelling)
+        let timer = try #require(env.service.lock.withLock { env.service.cancelGraceTasks[job.id] })
         #expect(try env.service.cancel(job.id), "cancelling 行的重复取消必须幂等受理")
+        #expect(env.service.lock.withLock { env.service.cancelGraceTasks[job.id] } == timer)
 
         await waitUntil { (try? env.repo.get(job.id)?.status == .cancelled) ?? false }
         #expect(try env.repo.get(job.id)?.status == .cancelled, "重复取消后宽限期仍必须强制收尾")

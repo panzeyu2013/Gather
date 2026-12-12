@@ -30,25 +30,23 @@ run_swift_batch() {
             *) cmd+=("$arg") ;;
         esac
     done
-    if [ -z "${TEST_TIMEOUT:-}" ] && [ -z "${TEST_LOG:-}" ]; then
-        if [ "${RUN_SWIFT_TESTS_DRY_RUN:-0}" = "1" ]; then
-            printf '%q ' "${cmd[@]}"
-            printf '\n'
-            return
+    timeout="${TEST_TIMEOUT:-}"
+    if [ -n "$timeout" ] || [ -n "${TEST_LOG:-}" ]; then
+        timeout="${timeout:-1200}"
+        if [[ ! "$timeout" =~ ^[1-9][0-9]*$ ]] || ! [ "$timeout" -le 2147483647 ]; then
+            echo "TEST_TIMEOUT 必须是正整数秒（当前 '$timeout'）" >&2
+            exit 2
         fi
-        "${cmd[@]}"
-        return
+        # 只向启动器发送 alarm 会留下仍在写日志的子进程。
+        cmd=(python3 "$ROOT/scripts/validation/test-watchdog.py" "$timeout" "${cmd[@]}")
     fi
-    timeout="${TEST_TIMEOUT:-1200}"
-    if [[ ! "$timeout" =~ ^[1-9][0-9]*$ ]] || ! [ "$timeout" -le 2147483647 ]; then
-        echo "TEST_TIMEOUT 必须是正整数秒（当前 '$timeout'）" >&2
-        exit 2
-    fi
-    # swift test 会派生实际的测试进程。只向启动器发送 alarm 会留下仍在写日志的子进程。
-    cmd=(python3 "$ROOT/scripts/validation/test-watchdog.py" "$timeout" "${cmd[@]}")
     if [ "${RUN_SWIFT_TESTS_DRY_RUN:-0}" = "1" ]; then
         printf '%q ' "${cmd[@]}"
         printf '\n'
+        return
+    fi
+    if [ -z "$timeout" ]; then
+        "${cmd[@]}"
         return
     fi
 
@@ -71,6 +69,14 @@ run_swift_batch() {
         exit 1
     fi
     tail -20 "$TEST_RUN_LOG"
+    if [ "${GATHER_FULL_TESTS:-0}" = 1 ]; then
+        grep -E '^(PERF |REAL_PHOTO )' "$TEST_RUN_LOG" || true
+        if grep -E '^➜ (Test|Suite) .* skipped[.:]' "$TEST_RUN_LOG" ||
+           ! grep -Eq 'Test run with [1-9][0-9]* tests? .*passed' "$TEST_RUN_LOG"; then
+            echo "::error::全量验证出现跳过项或缺少测试成功汇总"
+            exit 1
+        fi
+    fi
 }
 
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then

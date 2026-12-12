@@ -125,6 +125,19 @@ struct CullingAssetPageQueryBoundaryTests {
         let second = try query.filtered(sessionId: "s", filter: .init(), afterRowId: first.cursor, limit: 2)
         #expect(second.rows.map(\.id) == ["jpg", "first", "second"])
         #expect(second.cursor == nil)
+
+        let triage = TriageRepo(connection: db)
+        #expect(try triage.loadCandidates(sessionId: "s").candidates.map(\.photoId) == selection.ids)
+        #expect(try triage.loadApplyTargets(sessionId: "s", representativePhotoIds: ["jpg", "second"]).isEmpty)
+        try queryInsertCache(db, photoId: "jpg", sessionId: "s", rating: 4, label: "Red")
+        try queryInsertDecision(db, sessionId: "s", photoId: "archived", decision: "keep")
+        let targets = try triage.loadApplyTargets(
+            sessionId: "s", representativePhotoIds: ["external", "first", "first"])
+        #expect(targets.map(\.representativePhotoId) == ["first"])
+        let variants = try #require(targets.first?.variants)
+        #expect(variants.map(\.photoId) == ["jpg", "archived", "first", "second"])
+        #expect(variants.first?.rating == 4 && variants.first?.colorLabel == "Red")
+        #expect(variants.first { $0.photoId == "archived" }?.decisionSource == "manual")
     }
 
     @Test("存储入口限制越界页长，并在总数、全选和分页中一致忽略缺 ID 的历史照片")
